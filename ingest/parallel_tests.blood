@@ -95,3 +95,36 @@ test "a worker that fails does not stop the others" {
         assert (r.files[1].error.clone() ?? "").contains("UTF-16") && r.files[3].entries == 100
     }
 }
+
+test "a stream gives the same report as a file with its content" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        let text = mixed(300, 3)
+        std.sys.write_text("a.log", text)?
+        let options = logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([1; 16]) }
+        let filter = logforge.engine.filter.FilterSpec {}.compile()?
+        let (file, _) = analyze(["a.log"], logforge.engine.parse.ParseOptions {}, filter, options, RunOptions { jobs: 1 }, { _ => true })?
+        let at: u64 = 0
+        let (stream, _) = analyze_stream("a.log", logforge.engine.parse.ParseOptions {}, filter, options, { mut chunk =>
+            let to = std.num.min(at + 37, text.len())
+            chunk.push_str(text[at..to])
+            at = to
+            if chunk.is_empty() { .End } else { .More }
+        })?
+        assert stream.report == file.report && stream.input == file.input
+    }
+}
+
+test "a stream that fails keeps what came before" {
+    provide { std.sys.Clock.Fixed } {
+        let calls: u64 = 0
+        let filter = logforge.engine.filter.FilterSpec {}.compile()?
+        let options = logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([1; 16]) }
+        let (a, _) = analyze_stream("pipe", logforge.engine.parse.ParseOptions {}, filter, options, { mut chunk =>
+            calls += 1
+            if calls > 1 { return Chunk.Failed { reason: "lost" } }
+            chunk.push_str("2026-01-02T03:04:05Z ERROR one\n")
+            .More
+        })?
+        assert a.report.entries == 1 && a.failed_files == 1 && (a.files[0].error ?? "").contains("lost")
+    }
+}

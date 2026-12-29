@@ -1,36 +1,317 @@
 namespace logforge
 
+/// Files in memory, a clock that moves only on request, and captured output.
+layer Desk = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.Capture, Terminal.Fixed, std.tasks.Tasks.Deterministic }
+
+priv const LOG: str = """
+    2026-01-02T10:00:00Z INFO [api] started
+    2026-01-02T10:00:01Z ERROR [api] connection to 10.0.0.1 refused
+      at Main.run
+    2026-01-02T10:00:02Z ERROR [web] request 7 timed out
+    2026-01-02T10:00:03Z WARN [web] =1+1 slow
+    2026-01-02T10:00:04Z ERROR [web] request 9 timed out
+
+    """
+
+priv const NEWER: str = """
+    2026-01-03T10:00:00Z INFO [api] started
+    2026-01-03T10:00:02Z ERROR [web] request 7 timed out
+    2026-01-03T10:00:03Z FATAL [web] out of memory
+
+    """
+
+fn read_back(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 1_000_000, mut out)?
+    out.to_str()?.clone()
+}
+
+priv struct Ran { code: u8, out: str, err: str }
+
+/// Runs one command with its own output.
+priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = run(args)
+    Ran { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+}
+
+priv fn logs() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("a.log", LOG)?
+    std.sys.write_text("b.log", NEWER)?
+}
+
 test "version prints the name and version" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(["version"]) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "LogForge 0.1.0\n"
+    provide { Desk } {
+        let r = ran(["version"])?
+        assert r.code == 0 && r.out == "${logforge.engine.banner()}\n"
+        assert ran(["--version"])?.code == 0
     }
 }
 
-test "help lists the available commands" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(["help"]) == 0
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("version")
-        assert out.contains("help")
+test "help lists every command and explains each" {
+    provide { Desk } {
+        let r = ran(["help"])?
+        assert r.code == 0
+        for name in ["analyze", "search", "filter", "stats", "export", "watch", "compare", "version", "help"] {
+            assert r.out.contains("\n  $name")
+            let one = ran(["help", name.clone()])?
+            assert one.code == 0 && one.out.contains("Usage: logforge $name")
+        }
+        assert ran(["help", "nope"])?.code == 2
     }
 }
 
-test "an unknown command exits 2 and leaves stdout empty" {
-    provide { std.sys.Stdio.Capture } {
-        assert run(["explode"]) == 2
-        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
-    }
-}
-
-test "a missing command is a usage error" {
-    provide { std.sys.Stdio.Capture } {
-        assert run([]) == 2
+test "wrong usage exits 2 with a reason and leaves stdout empty" {
+    provide { Desk } {
+        logs()?
+        let wrong: Vec<Vec<str>> = [
+            [], ["explode"], ["analyze", "--nope", "a.log"], ["search"], ["compare", "a.log"], ["watch"]
+            ["analyze", "a.log", "--format", "xml"], ["analyze", "a.log", "--format", "csv", "--json"]
+            ["analyze", "a.log", "--level", "LOUD"], ["analyze", "a.log", "--from", "yesterday"], ["analyze", "a.log", "--to", "13:99"]
+            ["analyze", "a.log", "--from", "2026-01-03", "--to", "2026-01-02"], ["analyze", "a.log", "--daily", "9"]
+            ["analyze", "a.log", "--category", "bad"], ["analyze", "a.log", "--zone", "Mars"], ["analyze", "a.log", "--multiline", "x"]
+            ["analyze", "a.log", "--input-format", "xml"], ["analyze", "a.log", "--field", "message"], ["analyze", "a.log", "--field", "colour=x"]
+            ["analyze", "a.log", "--group", "(=x"], ["analyze", "a.log", "--group", "abc"], ["analyze", "a.log", "--similar", "101"]
+            ["analyze", "a.log", "--deviations", "0"], ["analyze", "a.log", "--limit", "many"], ["analyze", "a.log", "--interval", "99999999999"]
+            ["analyze", "a.log", "-"], ["analyze", "a.log", "--quiet", "--verbose"]
+            ["search", "(", "a.log", "--regex"], ["search", "x", "a.log", "--format", "html"], ["search", "x", "a.log", "--regex", "--word"]
+            ["export", "a.log", "--format", "jsonl"], ["export", "a.log", "--records", "--format", "html"]
+            ["analyze", "a.log", "--output", "a.log"], ["analyze", "a.log", "--output", ""], ["watch", "a.log", "--every", "1"]
+        ]
+        for args in wrong {
+            let r = ran(args)?
+            assert r.code == 2
+            assert r.out.is_empty() && !r.err.is_empty()
+        }
+        assert read_back("a.log")? == LOG
     }
 }
 
 test "a closed stdout exits 1" {
-    provide { std.sys.Stdio.BrokenPipe } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.BrokenPipe, Terminal.Fixed, std.tasks.Tasks.Deterministic } {
+        logs()?
         assert run(["version"]) == 1
+        assert run(["analyze", "a.log"]) == 1
+        assert run(["filter", "a.log"]) == 1
+    }
+}
+
+test "a full disk is reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.Full, Terminal.Fixed, std.tasks.Tasks.Deterministic } {
+        logs()?
+        assert run(["analyze", "a.log"]) == 1
+        assert run(["filter", "a.log"]) == 1
+    }
+}
+
+test "analyze reports errors, services and time" {
+    provide { Desk } {
+        logs()?
+        let r = ran(["analyze", "a.log"])?
+        assert r.code == 0 && r.err.is_empty()
+        assert r.out.contains("5 entries, 3 errors (60.0%), 1 warning")
+        assert r.out.contains("request <n> timed out") && r.out.contains("connection to <ip> refused")
+        assert !r.out.contains("\u{1b}")
+        // The most frequent error alone.
+        let one = ran(["analyze", "a.log", "--limit", "1"])?
+        assert one.out.contains("(1 of 2 groups)") && !one.out.contains("connection to <ip>")
+        assert ran(["analyze", "a.log", "--color", "always"])?.out.contains("\u{1b}[")
+    }
+}
+
+test "analyze as JSON has the exact counts of several files" {
+    provide { Desk } {
+        logs()?
+        let r = ran(["analyze", "--json", "a.log", "b.log", "--jobs", "3"])?
+        assert r.code == 0
+        let a = std.json.decode<logforge.ingest.Analysis>(r.out)?
+        assert a.files.len() == 2 && a.failed_files == 0 && !a.interrupted
+        assert a.report.entries == 8 && a.report.error_groups.len() == 3
+        assert a.report.error_groups[0].errors == 3
+    }
+}
+
+test "an unreadable file is reported and the others still count" {
+    provide { Desk } {
+        logs()?
+        let r = ran(["analyze", "--json", "gone.log", "a.log"])?
+        assert r.code == 1 && r.err.contains("gone.log: No such file")
+        let a = std.json.decode<logforge.ingest.Analysis>(r.out)?
+        assert a.failed_files == 1 && a.report.entries == 5
+        let each: Vec<Vec<str>> = [["analyze", "gone.log"], ["stats", "gone.log"], ["export", "gone.log"], ["compare", "a.log", "gone.log"], ["compare", "gone.log", "a.log"]]
+        for args in each {
+            let all = ran(args)?
+            assert all.code == 1 && all.out.is_empty() && all.err.contains("gone.log")
+        }
+        let s = ran(["search", "timed", "gone.log", "a.log"])?
+        assert s.code == 1 && s.out.lines().len() == 2 && s.err.contains("gone.log")
+    }
+}
+
+test "search finds text, words and patterns" {
+    provide { Desk } {
+        logs()?
+        let r = ran(["search", "TIMED OUT", "a.log", "b.log"])?
+        assert r.code == 0 && r.out.lines().len() == 3
+        assert r.out.lines()[0] == "2026-01-02T10:00:02Z ERROR [web] request 7 timed out"
+        assert ran(["search", "TIMED OUT", "a.log", "--case-sensitive"])?.out.is_empty()
+        assert ran(["search", "request [0-8]", "a.log", "--regex"])?.out.lines().len() == 1
+        assert ran(["search", "time", "a.log", "--word"])?.out.is_empty()
+        assert ran(["search", "timed", "a.log", "--exclude", "7"])?.out.contains("request 9")
+        // A stack trace belongs to its entry.
+        assert ran(["search", "Main.run", "a.log"])?.out.contains("ERROR [api] connection")
+        // Nothing found is a success.
+        let none = ran(["search", "zebra", "a.log"])?
+        assert none.code == 0 && none.out.is_empty()
+    }
+}
+
+test "filter applies every kind of filter" {
+    provide { Desk } {
+        logs()?
+        // The arguments and how many entries pass.
+        let cases: Vec<(Vec<str>, u64)> = [
+            (["--level", "WARN"], 4), (["--level", "ERROR", "--service", "web"], 2), (["--service", "web", "--service", "api"], 5)
+            (["--from", "2026-01-02T10:00:03Z"], 2), (["--to", "2026-01-02T10:00:01Z"], 2), (["--to", "2026-01-02"], 5)
+            (["--daily", "10:00-10:01"], 5), (["--daily", "11:00-12:00"], 0), (["--category", "timeout"], 2)
+            (["--match", "request", "--match", "9"], 1), (["--any", "slow", "--any", "started"], 2), (["--source", "b*"], 0)
+            (["--limit", "2"], 2), (["--limit", "0"], 0), (["--zone", "+01:00", "--from", "2026-01-02T11:00:04"], 1)
+        ]
+        for (extra, want) in cases {
+            let args: Vec<str> = ["filter", "a.log", "--json"]
+            for e in extra { args.push(e.clone()) }
+            let r = ran(args)?
+            assert r.code == 0
+            assert r.out.lines().len() == want
+        }
+        assert ran(["filter", "a.log", "--position", "--level", "WARN", "--limit", "1"])?.out.starts_with("a.log:2: ")
+    }
+}
+
+test "stats counts without judging errors" {
+    provide { Desk } {
+        logs()?
+        let r = ran(["stats", "a.log"])?
+        assert r.code == 0 && r.out.contains("Severity") && r.out.contains("Services") && !r.out.contains("Most frequent errors")
+        assert std.json.decode<logforge.ingest.Analysis>(ran(["stats", "--json", "a.log"])?.out)?.report.entries == 5
+    }
+}
+
+test "every export format is valid and they agree" {
+    provide { Desk } {
+        logs()?
+        let a = std.json.decode<logforge.ingest.Analysis>(ran(["export", "a.log"])?.out)?
+        let rows = ran(["export", "a.log", "--format", "csv"])?.out
+        assert rows.lines().len() == a.report.error_groups.len() + 1
+        assert ran(["export", "a.log", "--format", "text"])?.out == ran(["analyze", "a.log"])?.out
+        let page = ran(["export", "a.log", "--format", "html"])?.out
+        assert page.starts_with("<!DOCTYPE html>") && page.trim().ends_with("</html>")
+        assert page.contains("request &lt;n&gt; timed out") && !page.contains("<n>") && !page.contains("<script")
+
+        // Exported entries read back as the same log.
+        for format in ["json", "jsonl", "csv", "text"] {
+            let r = ran(["export", "a.log", "--records", "--format", format.clone(), "--raw-cells"])?
+            assert r.code == 0
+            if format == "json" {
+                let c = std.json.Cursor.new(r.out)
+                c.skip_value()?
+                assert r.out.starts_with("[") && r.out.ends_with("]\n")
+                continue
+            }
+            std.sys.write_text("back.log", r.out)?
+            let b = std.json.decode<logforge.ingest.Analysis>(ran(["analyze", "--json", "back.log"])?.out)?
+            assert b.report.entries == 5 && b.report.severities == a.report.severities && b.report.services == a.report.services
+            assert b.report.error_groups.len() == 2 && b.report.error_groups[0].errors == 2
+        }
+        assert ran(["export", "a.log", "--records", "--level", "FATAL"])?.out == "[\n]\n"
+    }
+}
+
+test "CSV cells that look like formulas are protected unless asked otherwise" {
+    provide { Desk } {
+        logs()?
+        assert ran(["export", "a.log", "--records", "--format", "csv"])?.out.contains(",'=1+1 slow,")
+        assert ran(["export", "a.log", "--records", "--format", "csv", "--raw-cells"])?.out.contains(",=1+1 slow,")
+        assert ran(["filter", "a.log", "--format", "csv"])?.out.contains(",'=1+1 slow,")
+    }
+}
+
+test "output goes to a file that is replaced as a whole" {
+    provide { Desk } {
+        logs()?
+        std.sys.write_text("out.json", "something much older and longer than nothing")?
+        let each: Vec<Vec<str>> = [["analyze", "a.log", "--json", "-o", "out.json"], ["filter", "a.log", "--format", "json", "-o", "out.json"]]
+        for args in each {
+            let r = ran(args)?
+            assert r.code == 0 && r.out.is_empty()
+            let c = std.json.Cursor.new(read_back("out.json")?)
+            c.skip_value()?
+        }
+        // A failure leaves the old file as it was.
+        std.sys.write_text("out.json", "old")?
+        assert ran(["analyze", "gone.log", "-o", "out.json"])?.code == 1
+        assert read_back("out.json")? == "old"
+        assert ran(["analyze", "a.log", "-o", "missing/out.json"])?.code == 1
+    }
+}
+
+test "standard input is read when no file is named" {
+    provide { Desk } {
+        std.sys.Stdio.Capture.feed_text(LOG)
+        assert std.json.decode<logforge.ingest.Analysis>(ran(["analyze", "--json"])?.out)?.report.entries == 5
+        std.sys.Stdio.Capture.feed_text(LOG)
+        assert ran(["search", "timed", "-"])?.out.lines().len() == 2
+        // Waiting for someone to type a log would look like a hang.
+        std.sys.Stdio.Capture.set_tty(true)
+        assert ran(["analyze"])?.code == 2
+    }
+}
+
+test "control characters reach a file but not a terminal" {
+    provide { Desk } {
+        std.sys.write_text("a.log", "2026-01-02T10:00:00Z ERROR \u{1b}]0;title\u{7}evil\n")?
+        assert ran(["filter", "a.log"])?.out.contains("\u{1b}]0;")
+        assert !ran(["analyze", "a.log"])?.out.contains("\u{1b}")
+        std.sys.Stdio.Capture.set_tty(true)
+        let each: Vec<Vec<str>> = [["filter", "a.log"], ["analyze", "a.log"], ["analyze", "a.log", "--color", "never"]]
+        for args in each {
+            let out = ran(args)?.out
+            assert out.contains("evil") && !out.contains("\u{1b}]") && !out.contains("\u{7}")
+        }
+    }
+}
+
+test "compare shows what is new, more frequent and gone" {
+    provide { Desk } {
+        logs()?
+        let r = ran(["compare", "a.log", "b.log"])?
+        assert r.code == 0
+        assert r.out.contains("New errors (1 of 1)") && r.out.contains("out of memory")
+        assert r.out.contains("Errors that stopped (1 of 1)") && r.out.contains("connection to <ip> refused")
+        let c = std.json.Cursor.new(ran(["compare", "a.log", "b.log", "--json"])?.out)
+        c.skip_value()?
+    }
+}
+
+/// Somebody presses Ctrl+C as soon as a command looks.
+priv layer Pressed: std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(_w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } { .Some(.Int) }
+    ..
+}
+
+test "an interruption gives a partial result and exit code 130" {
+    provide { Desk } {
+        logs()?
+        let r = provide { Pressed } { ran(["filter", "a.log", "b.log"])? }
+        assert r.code == 130 && r.err.contains("stopped early")
+        assert r.out.contains("2026-01-02") && !r.out.contains("2026-01-03")
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let a = provide { Pressed } { ran(["analyze", "a.log", "b.log", "--jobs", "1", "--json"])? }
+        assert a.code == 130 && a.err.contains("stopped early")
+        assert std.json.decode<logforge.ingest.Analysis>(a.out)?.interrupted
+        assert std.sys.Signals.Test.open_count() == 0
     }
 }

@@ -1,0 +1,52 @@
+namespace logforge.engine.render
+
+priv const PLAIN: Style = Style { color: false, width: 80 }
+
+priv fn report_of(text: str) -> logforge.engine.analyze.Report fails { logforge.engine.group.BadRule } {
+    let a = logforge.engine.analyze.Analyzer.new(logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([0; 16]) })?
+    for r in logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {}) { a.add(r) }
+    a.report()
+}
+
+priv fn run_of(path: str) -> Run { Run { files: [RunFile { path: path.clone(), entries: 1, error: .Some("<gone> & away") }], input: logforge.engine.parse.ParseStats {}, elapsed_ms: 1, interrupted: true } }
+
+test "numbers, sizes and times read well" {
+    assert number(0) == "0" && number(999) == "999" && number(1_000) == "1,000" && number(1_234_567) == "1,234,567"
+    assert size(224) == "224 B" && size(82_000_000).ends_with(" MB")
+    assert percent(1, 3) == "33.3%" && percent(0, 0) == "0.0%"
+    assert moment("2026-01-02T03:04:05Z") == "2026-01-02 03:04:05"
+}
+
+test "text from a log cannot control the terminal" {
+    let out = clean("a\u{1b}[2J\u{7}\u{9b}b\u{202e}c\u{7f}")
+    for c in ["\u{1b}", "\u{7}", "\u{9b}", "\u{202e}", "\u{7f}"] { assert !out.contains(c) }
+    assert out.contains("a") && out.contains("c")
+    assert !one_line("a\nb\tc").contains("\n")
+}
+
+test "text is cut to the width it has, whole characters at a time" {
+    assert shorten("short", 10) == "short"
+    let cut = shorten("日本語のメッセージ", 7)
+    assert std.text.str_width(cut) <= 7 && cut.starts_with("日本")
+    let long = "2026-01-02T03:04:05Z ERROR ${"word ".repeat(80)}\n"
+    for line in report_text(report_of(long)?, run_of("a.log"), .Full, PLAIN).lines() { assert std.text.str_width(line) <= 80 }
+}
+
+test "an empty log has a report in every format" {
+    let r = report_of("")?
+    assert report_text(r, run_of("a.log"), .Full, PLAIN).contains("0 entries")
+    assert report_text(r, run_of("a.log"), .Statistics, PLAIN).contains("0 entries")
+    assert report_html(r, run_of("a.log")).contains("</html>")
+}
+
+test "nothing from a log becomes markup in the HTML report" {
+    let r = report_of("2026-01-02T03:04:05Z ERROR [<b>x</b>] <script>alert(1)</script> \"'&\n")?
+    let page = report_html(r, run_of("<img src=x>.log"))
+    assert !page.contains("<script") && !page.contains("<img") && !page.contains("<b>") && !page.contains("<gone>")
+    assert page.contains("&lt;script&gt;")
+    assert page.contains("default-src 'none'")
+    // Every element that is opened is closed.
+    for tag in ["table", "tr", "td", "th", "h1", "h2", "p", "body", "html", "code", "div"] {
+        assert page.split("<$tag>").len() + page.split("<$tag ").len() - 1 == page.split("</$tag>").len()
+    }
+}

@@ -1,0 +1,159 @@
+/// `search`, `filter` and `export --records`: print the entries that match.
+namespace logforge
+
+@derive(cli.Command)
+pub struct RecordArgs {
+    @cli.Command(short: "f", section: "Output", default: "text", complete: "text json jsonl csv", help: "text (as written), json (one array), jsonl (one object per line) or csv")
+    format: str
+    @cli.Command(section: "Output", conflicts: "format", help: "Same as --format jsonl")
+    json: bool
+    @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
+    output: Option<str>
+    @cli.Command(short: "n", value_name: "N", section: "Output", help: "Stop after this many entries")
+    limit: Option<u64>
+    @cli.Command(short: "p", section: "Output", help: "Print file and line number before each entry of text output")
+    position: bool
+    @cli.Command(section: "Output", help: "Do not protect CSV cells that a spreadsheet would run as a formula")
+    raw_cells: bool
+}
+
+enum RecordFormat { Text, Json, JsonLines, Csv }
+
+/// Writes entries in one format.
+struct RecordWriter { format: RecordFormat, screen: Screen, position: bool, cells: logforge.engine.export.Cells, count: u64, limit: u64, text: std.bytes.Bytes }
+
+/// A writer that has written nothing yet.
+fn RecordWriter.new(move format: RecordFormat, screen: Screen, position: bool, cells: logforge.engine.export.Cells, limit: u64) -> RecordWriter {
+    RecordWriter { format: move format, screen, position, cells, count: 0, limit, text: std.bytes.Bytes.new() }
+}
+
+fn RecordWriter.begin(mut w: RecordWriter) {
+    match w.format {
+        .Json => w.text.push_str("[\n")
+        .Csv => logforge.engine.export.push_csv_header(mut w.text)
+        _ => ()
+    }
+}
+
+fn RecordWriter.add(mut w: RecordWriter, rec: logforge.engine.LogRecord) {
+    match w.format {
+        .Text => logforge.engine.render.push_record_text(mut w.text, rec, w.screen.style, w.screen.terminal, w.position)
+        .JsonLines => logforge.engine.export.push_record_json(mut w.text, rec)
+        .Json => {
+            if w.count > 0 { w.text.push_byte(',') }
+            logforge.engine.export.push_record_json(mut w.text, rec)
+        }
+        .Csv => logforge.engine.export.push_record_csv(mut w.text, rec, w.cells)
+    }
+    w.count += 1
+}
+
+fn RecordWriter.end(mut w: RecordWriter) { if w.format is .Json { w.text.push_str("]\n") } }
+
+/// Writes every waiting entry that matches, up to the limit.
+fn RecordWriter.add_all(mut w: RecordWriter, mut parser: logforge.engine.parse.Parser, filter: logforge.engine.filter.Condition) {
+    let rec = logforge.engine.LogRecord.new()
+    while w.count < w.limit && parser.next(mut rec) { if filter.matches(rec) { w.add(rec) } }
+}
+
+/// Writes the matching entries of one file. Returns true when interrupted.
+fn copy_matches(path: str, time: logforge.engine.timestamp.Context, mut parser: logforge.engine.parse.Parser, filter: logforge.engine.filter.Condition, mut writer: RecordWriter, mut out: Out, mut meter: Meter, mut progress: logforge.ingest.Progress, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { logforge.ingest.FileError } {
+    let source = logforge.ingest.Source.open(path, mut parser, time)?
+    defer logforge.ingest.Source.close(move source)
+    loop {
+        let n = source.read(mut parser)?
+        writer.add_all(mut parser, filter)
+        progress.bytes += n
+        // Entries and the progress line would mix on a terminal.
+        if !writer.screen.terminal { meter.progress(progress) }
+        if !out.take(mut writer.text) || n == 0 || writer.count >= writer.limit { return false }
+        if was_interrupted(signals) { return true }
+    }
+}
+
+fn records_command(files: Vec<str>, query: Option<str>, args: RecordArgs, screen_args: ScreenArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError } {
+    one_of("--format", args.format, ["text", "json", "jsonl", "csv"])?
+    let filter = filters.compile(query, input)?
+    let options = input.options()?
+    let stdin = reads_stdin(files)?
+    let screen = Screen.new(screen_args, args.output is .Some(_))
+    let format: RecordFormat = if args.json { .JsonLines } else { match args.format { "json" => .Json, "jsonl" => .JsonLines, "csv" => .Csv, _ => .Text } }
+    let limit = args.limit ?? std.u64.MAX
+    let writer = RecordWriter.new(move format, screen, args.position, if args.raw_cells { .Exact } else { .Guarded }, limit)
+    let out = Out.open(args.output, files)?
+    errdefer Out.discard(move out)
+    writer.begin()
+
+    let time = options.time
+    let parser = logforge.engine.parse.Parser.new(move options)
+    let meter = Meter.new(screen)
+    let interrupted = false
+    let failed: u64 = 0
+    if stdin {
+        // Without a signal watcher Ctrl+C ends the program at once, even while it waits for input.
+        let stream = logforge.ingest.Stream.new("<stdin>", mut parser)
+        let chunk = std.bytes.Bytes.new()
+        while writer.count < limit {
+            chunk.clear()
+            let n = try { std.sys.Stdio.read_in(mut chunk)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    failed += 1
+                    complain("<stdin>: ${std.sys.IoKind.message(kind)}")
+                    0
+                }
+            }
+            try { stream.add(mut parser, chunk)? } catch {
+                e => {
+                    failed += 1
+                    complain(e.message())
+                    break
+                }
+            }
+            writer.add_all(mut parser, filter)
+            // Whoever writes to the pipe may be slow, so show what there is.
+            if !out.take(mut writer.text) || n == 0 { break }
+        }
+    } else {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        let total: u64 = 0
+        for f in files { total += (try std.sys.Fs.stat(f)).ok().map({ move s => s.len }) ?? 0 }
+        let progress = logforge.ingest.Progress { bytes: 0, total }
+        for f in files {
+            if interrupted || writer.count >= limit || out.error is .Some(_) { break }
+            try { interrupted = copy_matches(f, time, mut parser, filter, mut writer, mut out, mut meter, mut progress, signals)? } catch {
+                e => {
+                    failed += 1
+                    meter.clear()
+                    complain(e.message())
+                }
+            }
+        }
+        meter.clear()
+    }
+    writer.end()
+    let _ = out.take(mut writer.text)
+    if screen.verbose {
+        let s = parser.stats()
+        screen.remark("${logforge.engine.render.number(writer.count)} of ${logforge.engine.render.number(s.entries)} entries matched, ${logforge.engine.render.size(s.bytes)} in ${(std.sys.Clock.now() - meter.start) / 1_000_000} ms")
+    }
+    if interrupted { screen.remark("stopped early, so entries may be missing") }
+    let code = out_code(move out, failed, interrupted)
+    code
+}
+
+/// Closes the output and chooses the exit code.
+fn out_code(move out: Out, failed: u64, interrupted: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let written = Out.close(move out)
+    if written != 0 || failed > 0 { 1 } else if interrupted { 130 } else { 0 }
+}
+
+fn read_stdin(mut chunk: std.bytes.Bytes) -> logforge.ingest.Chunk needs { std.sys.Stdio } {
+    try { if std.sys.Stdio.read_in(mut chunk)? == 0 { .End } else { .More } } catch {
+        std.sys.IoError { kind, .. } => logforge.ingest.Chunk.Failed { reason: std.sys.IoKind.message(kind) }
+    }
+}
+
+fn was_interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { ((try std.sys.Signals.try_recv(w)).ok() ?? .None) is .Some(_) }
+
+fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }

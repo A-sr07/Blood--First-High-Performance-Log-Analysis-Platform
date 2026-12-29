@@ -1,0 +1,188 @@
+/// Options shared by the commands, and their translation into what the engine expects.
+namespace logforge
+
+@derive(cli.Command)
+pub struct FilterArgs {
+    @cli.Command(short: "l", value_name: "LEVEL", section: "Filters", help: "Lowest severity to include, such as WARN or ERROR")
+    level: Option<str>
+    @cli.Command(value_name: "TIME", section: "Filters", help: "Only entries at or after this time, such as 2026-01-02 or 2026-01-02T15:04:05Z")
+    from: Option<str>
+    @cli.Command(value_name: "TIME", section: "Filters", help: "Only entries at or before this time; a date includes the whole day")
+    to: Option<str>
+    @cli.Command(value_name: "HH:MM-HH:MM", section: "Filters", help: "Only entries in this part of each day; it may pass midnight")
+    daily: Option<str>
+    @cli.Command(short: "s", value_name: "NAME", section: "Filters", help: "Only this service; repeat for several")
+    service: Vec<str>
+    @cli.Command(value_name: "PATTERN", section: "Filters", help: "Only files whose name or path matches, with * and ?")
+    source: Vec<str>
+    @cli.Command(value_name: "NAME", section: "Filters", help: "Only errors of this category, such as timeout, database or network")
+    category: Vec<str>
+    @cli.Command(value_name: "ID", section: "Filters", help: "Only entries with this request identifier")
+    request_id: Option<str>
+    @cli.Command(long: "match", short: "m", value_name: "TEXT", section: "Filters", help: "Only entries with this text; all of them when repeated")
+    matching: Vec<str>
+    @cli.Command(value_name: "TEXT", section: "Filters", help: "Only entries with at least one of these texts")
+    any: Vec<str>
+    @cli.Command(short: "x", value_name: "TEXT", section: "Filters", help: "Leave out entries with this text")
+    exclude: Vec<str>
+    @cli.Command(short: "e", section: "Filters", help: "Read every search text as a regular expression")
+    regex: bool
+    @cli.Command(short: "w", section: "Filters", conflicts: "regex", help: "Match whole words only")
+    word: bool
+    @cli.Command(short: "c", section: "Filters", help: "Tell upper and lower case apart when searching")
+    case_sensitive: bool
+}
+
+@derive(cli.Command)
+pub struct InputArgs {
+    @cli.Command(value_name: "FORMAT", section: "Input", default: "auto", complete: "auto text json csv", help: "Format of the logs: auto, text, json or csv")
+    input_format: str
+    @cli.Command(value_name: "PART=NAME", section: "Input", help: "Read a part from this JSON field or CSV column, such as message=details; parts are timestamp, severity, message, service, thread and request_id")
+    field: Vec<str>
+    @cli.Command(value_name: "OFFSET", section: "Input", default: "UTC", allow_hyphen_values: true, help: "Zone of timestamps and time filters that do not name one, such as +05:30")
+    zone: str
+    @cli.Command(value_name: "RULE", section: "Input", default: "indented", complete: "off indented timestamp", help: "Lines that continue an entry: off, indented, or timestamp for all lines without one")
+    multiline: str
+}
+
+@derive(cli.Command)
+pub struct ScreenArgs {
+    @cli.Command(value_name: "WHEN", section: "Output", default: "auto", help: "Use colour")
+    color: std.sys.ColorMode
+    @cli.Command(short: "q", section: "Output", conflicts: "verbose", help: "Print no progress and no remarks")
+    quiet: bool
+    @cli.Command(short: "v", section: "Output", help: "Also print timing and what was read")
+    verbose: bool
+}
+
+@derive(cli.Command)
+pub struct ReportArgs {
+    @cli.Command(short: "n", value_name: "N", section: "Report", default: "10", help: "Most items in each ranking")
+    limit: u64
+    @cli.Command(value_name: "SECONDS", section: "Report", default: "0", help: "Length of the steps of the timeline; 0 chooses one")
+    interval: u64
+    @cli.Command(value_name: "PERCENT", section: "Report", default: "0", help: "Join error messages of which this share of the words agree, such as 75; 0 joins only messages that differ in numbers, addresses and the like")
+    similar: u64
+    @cli.Command(value_name: "REGEX=NAME", section: "Report", help: "Treat text that matches as the same when grouping, such as 'user \\w+=<user>'")
+    group: Vec<str>
+    @cli.Command(value_name: "N", section: "Report", default: "3", help: "Standard deviations that make a step unusual")
+    deviations: f64
+    @cli.Command(short: "j", value_name: "N", section: "Report", default: "0", help: "Threads to use; 0 uses one for each processor")
+    jobs: u64
+}
+
+/// An option whose value cannot be used.
+@derive(Eq, Show)
+pub struct BadOption { pub option: str, pub value: str, pub reason: str }
+
+fn bad(option: str, value: str, reason: str) -> BadOption { BadOption { option: option.clone(), value: value.clone(), reason: reason.clone() } }
+
+/// Checks that a word is one of those listed.
+fn one_of(option: str, value: str, accepted: Vec<str>) fails { BadOption } {
+    if !accepted.contains(value) { fail bad(option, value, "use ${std.text.join(accepted, ", ")}") }
+}
+
+fn InputArgs.context(a: InputArgs) -> logforge.engine.timestamp.Context fails { BadOption } {
+    let offset = try { logforge.engine.timestamp.parse_offset(a.zone)? } catch { _ => fail bad("--zone", a.zone, "use an offset such as +05:30") }
+    logforge.engine.timestamp.Context { offset_seconds: offset }
+}
+
+fn InputArgs.options(a: InputArgs) -> logforge.engine.parse.ParseOptions fails { BadOption } {
+    one_of("--input-format", a.input_format, ["auto", "text", "json", "csv"])?
+    one_of("--multiline", a.multiline, ["off", "indented", "timestamp"])?
+    let fields = logforge.engine.fields.FieldMap.default()
+    for f in a.field {
+        let at = std.bytes.find_byte(f, 0, f.len(), '=')
+        if at == 0 || at + 1 >= f.len() { fail bad("--field", f, "use PART=NAME, such as message=details") }
+        let name: str = f[at + 1..].clone()
+        // The names given here come before the usual ones.
+        match f[..at].clone() {
+            "timestamp" => put_first(mut fields.timestamp, move name)
+            "severity" => put_first(mut fields.severity, move name)
+            "message" => put_first(mut fields.message, move name)
+            "service" => put_first(mut fields.service, move name)
+            "thread" => put_first(mut fields.thread, move name)
+            "request_id" => put_first(mut fields.request_id, move name)
+            _ => fail bad("--field", f, "the parts are timestamp, severity, message, service, thread and request_id")
+        }
+    }
+    logforge.engine.parse.ParseOptions {
+        format: match a.input_format { "text" => .Only(.Text), "json" => .Only(.Json), "csv" => .Only(.Csv), _ => .Auto }
+        fields: move fields
+        time: a.context()?
+        multiline: match a.multiline { "off" => .Off, "timestamp" => .UntilTimestamp, _ => .Indented }
+    }
+}
+
+fn put_first(mut names: Vec<str>, move name: str) {
+    let old = std.mem.replace(mut names, [move name])
+    for n in move old { names.push(move n) }
+}
+
+fn FilterArgs.terms(a: FilterArgs, texts: Vec<str>) -> Vec<logforge.engine.search.Term> {
+    let kind: logforge.engine.search.Match = if a.regex { .Regex } else if a.word { .Word } else { .Contains }
+    let out: Vec<logforge.engine.search.Term> = []
+    for t in texts { out.push(logforge.engine.search.Term { text: t.clone(), kind, case_sensitive: a.case_sensitive }) }
+    out
+}
+
+/// The filter that the options describe, together with `query` when there is one.
+fn FilterArgs.compile(a: FilterArgs, query: Option<str>, input: InputArgs) -> logforge.engine.filter.Condition fails { BadOption } {
+    let context = input.context()?
+    let spec = logforge.engine.filter.FilterSpec { offset_seconds: context.offset_seconds, sources: a.source.clone(), services: a.service.clone(), request_id: a.request_id.clone() }
+    if a.level is .Some(l) {
+        spec.min_severity = logforge.engine.Severity.parse(l)
+        if spec.min_severity is .None { fail bad("--level", l, "use TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL") }
+    }
+    let time_help = "use a date or a time such as 2026-01-02T15:04:05Z"
+    if a.from is .Some(t) { spec.from = .Some(try { logforge.engine.timestamp.parse_from(t, context)? } catch { _ => fail bad("--from", t, time_help) }) }
+    if a.to is .Some(t) { spec.to = .Some(try { logforge.engine.timestamp.parse_to(t, context)? } catch { _ => fail bad("--to", t, time_help) }) }
+    if spec.from is .Some(x) && spec.to is .Some(y) && x.ns > y.ns { fail bad("--from", a.from ?? "", "it is later than --to") }
+    if a.daily is .Some(d) {
+        let ends = d.split("-")
+        if ends.len() != 2 { fail bad("--daily", d, "use two times, such as 22:00-06:00") }
+        spec.time_of_day = .Some(try { (logforge.engine.timestamp.parse_time_of_day(ends[0])?, logforge.engine.timestamp.parse_time_of_day(ends[1])?) } catch { _ => fail bad("--daily", d, "use two times, such as 22:00-06:00") })
+    }
+    for c in a.category {
+        let .Some(k) = logforge.engine.group.Category.parse(c) else {
+            let names: Vec<str> = []
+            for k in logforge.engine.group.CATEGORIES { names.push(k.name()) }
+            fail bad("--category", c, "use ${std.text.join(names, ", ")}")
+        }
+        spec.categories.push(k)
+    }
+    let all = a.terms(a.matching)
+    if query is .Some(q) { for t in a.terms([q.clone()]) { all.push(t.clone()) } }
+    spec.text = logforge.engine.search.SearchSpec { all: move all, any: a.terms(a.any), none: a.terms(a.exclude) }
+    try { spec.compile()? } catch { logforge.engine.search.BadTerm { text, reason } => fail bad("search text", text, reason) }
+}
+
+fn ReportArgs.options(a: ReportArgs) -> logforge.engine.analyze.AnalyzeOptions needs { std.sys.Random } fails { BadOption, std.os.Errno } {
+    if a.similar > 100 { fail bad("--similar", "${a.similar}", "use 0 to 100") }
+    if !(a.deviations > 0.0) || a.deviations > 1_000_000.0 { fail bad("--deviations", "${a.deviations}", "use a number above 0") }
+    // Longer than any span a timestamp can describe.
+    if a.interval > 31_449_600 { fail bad("--interval", "${a.interval}", "use at most 31449600, which is 364 days") }
+    let rules = logforge.engine.group.GroupingRules {}
+    for g in a.group {
+        // The name comes after the last `=`, because a pattern may contain others.
+        let at = g.len()
+        while at > 0 && g.byte(at - 1) != '=' { at -= 1 }
+        if at < 2 || at == g.len() { fail bad("--group", g, "use REGEX=NAME, such as 'order [A-Z]+=<order>'") }
+        rules.custom.push(logforge.engine.group.CustomRule { pattern: g[..at - 1].clone(), placeholder: g[at..].clone() })
+    }
+    logforge.engine.analyze.AnalyzeOptions {
+        key: logforge.ingest.random_key()?
+        top: a.limit
+        interval_seconds: a.interval
+        similar_percent: a.similar
+        grouping: move rules
+        anomalies: logforge.engine.anomaly.Rules { deviations: a.deviations }
+    }
+}
+
+/// What a list of files means: files, or standard input for none or a single `-`.
+fn reads_stdin(files: Vec<str>) -> bool needs { std.sys.Stdio } fails { BadOption } {
+    for f in files { if f == "-" && files.len() > 1 { fail bad("file", "-", "standard input cannot be combined with files") } }
+    if files.is_empty() && std.sys.Stdio.is_tty(0) { fail bad("file", "", "name a log file, or pipe a log into this command") }
+    files.is_empty() || files[0] == "-"
+}

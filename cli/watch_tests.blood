@@ -1,0 +1,94 @@
+namespace logforge
+
+/// Runs the next step of a story whenever `watch` waits: a line from the file `story`.
+/// `+text` appends an entry to `app.log`, `>text` replaces the file, `-` removes it, `!` presses
+/// Ctrl+C, and `.` lets ten seconds pass.
+priv layer Story: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestControl, std.sys.Clock.TestControl, std.sys.Fs } {
+    let step: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn wait(w: std.sys.SignalWatcher, ns: Option<u64>) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        // Nothing happens while `watch` is catching up.
+        if ns != .Some(0) { tell(step.fetch_add(1, .Relaxed)) }
+        std.sys.Signals.wait(w, ns)?
+    }
+    ..
+}
+
+priv fn tell(step: u64) needs { std.sys.Fs, std.sys.Signals.TestControl, std.sys.Clock.TestControl } {
+    try { do_step(step)? } catch { _ => std.sys.Signals.Test.inject(.Int) }
+}
+
+priv fn do_step(step: u64) needs { std.sys.Fs, std.sys.Signals.TestControl, std.sys.Clock.TestControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Clock.Test.advance(std.time.millis(250))
+    let story = read_back("story")?
+    let lines = story.lines()
+    if step >= lines.len() || lines[step].starts_with("!") {
+        std.sys.Signals.Test.inject(.Int)
+        return
+    }
+    let line = lines[step]
+    if line == "." { std.sys.Clock.Test.advance(std.time.seconds(10)) }
+    if line == "-" { std.sys.Fs.remove("app.log")? }
+    if line.starts_with(">") { std.sys.write_text("app.log", "${line[1..]}\n")? }
+    if line.starts_with("+") {
+        let fd = std.sys.Fs.open("app.log", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${line[1..]}\n")?
+    }
+}
+
+test "watch prints new entries once and ends with a summary" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "2026-01-02T10:00:00Z ERROR old\n")?
+        std.sys.write_text("story", "\n+2026-01-02T10:00:01Z ERROR one\n+2026-01-02T10:00:02Z INFO two\n\n\n\n\n\n!\n")?
+        provide { Story } { assert run(["watch", "app.log"]) == 0 }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("2026-01-02T10:00:01Z ERROR one\n2026-01-02T10:00:02Z INFO two\n\n2 entries, 1 error (50.0%)")
+        assert !out.contains("old")
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+test "watch can begin with what is there, filter it and print JSON" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "2026-01-02T10:00:00Z ERROR old\n2026-01-02T10:00:00Z INFO dull\n")?
+        std.sys.write_text("story", "+2026-01-02T10:00:01Z ERROR one\n+2026-01-02T10:00:01Z INFO two\n\n\n\n\n\n!\n")?
+        provide { Story } { assert run(["watch", "app.log", "--all", "--json", "--level", "ERROR"]) == 0 }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.lines().len() == 2 && out.contains("\"old\"") && out.contains("\"one\"")
+    }
+}
+
+test "watch waits for files, and says when they are replaced" {
+    provide { Desk } {
+        std.sys.write_text("story", "\n>2026-01-02T10:00:01Z ERROR first\n\n\n\n\n\n>2026-01-02T10:00:02Z WARN x\n\n\n\n\n\n!\n")?
+        provide { Story } { assert run(["watch", "app.log"]) == 0 }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert out.contains("ERROR first\n") && out.contains("WARN x\n") && out.contains("\n2 entries")
+        assert err.contains("waiting for it") && err.contains("app.log: reading") && err.contains("read from its start")
+    }
+}
+
+test "watch reports a burst of errors once" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "")?
+        let story: str = "\n"
+        for i in 0u64..12 { story.push("+2026-01-02T10:00:0${i % 10}Z ERROR usual\n.\n") }
+        for _ in 0u64..30 { story.push("+2026-01-02T10:01:00Z ERROR many\n") }
+        story.push(".\n.\n!\n")
+        std.sys.write_text("story", story)?
+        provide { Story } { assert run(["watch", "app.log", "--quiet"]) == 0 }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.lines().len() == 1 && err.contains("burst of errors")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("42 entries, 42 errors")
+    }
+}
+
+test "watch stops by itself after the time asked for" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "")?
+        std.sys.write_text("story", ".\n.\n.\n.\n.\n")?
+        provide { Story } { assert run(["watch", "app.log", "--for", "15"]) == 0 }
+        assert std.sys.Clock.now() < 30_000_000_000
+    }
+}

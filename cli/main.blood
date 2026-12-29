@@ -1,33 +1,193 @@
 /// The `logforge` command line. It parses arguments and prints; shared logic belongs in the engine.
 namespace logforge
 
-/// High-performance log analysis, processing and monitoring.
-@derive(cli.Command, Copy)
+/// Analyse, search and follow application logs.
+@derive(cli.Command)
+@cli.Command(after_help: "Examples:\n  logforge analyze app.log\n  logforge search \"timed out\" app.log --level ERROR\n  logforge filter --level ERROR --from 2026-01-02 app.log\n  logforge export --format html --output report.html app.log\n  logforge watch app.log\n\nExit codes: 0 success, 1 something could not be read or written, 2 wrong usage,\n130 interrupted.")
 pub enum Command {
-    @cli.Command(help: "Print the application name and version")
+    /// Report errors, anomalies, services and activity.
+    ///
+    /// Reads files, or standard input when none are named.
+    Analyze {
+        @cli.Command(positional: true, help: "Log files, or - for standard input", complete: "files")
+        files: Vec<str>
+        @cli.Command(short: "f", section: "Output", default: "text", complete: "text json csv html", help: "text, json, csv (error groups only) or html")
+        format: str
+        @cli.Command(section: "Output", conflicts: "format", help: "Same as --format json")
+        json: bool
+        @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
+        output: Option<str>
+        screen: ScreenArgs
+        report: ReportArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Print the entries that contain a text.
+    ///
+    /// Entries are printed as they were written. Use --format for JSON or CSV.
+    Search {
+        @cli.Command(positional: true, help: "Text to find, in any letter case unless --case-sensitive is given")
+        query: str
+        @cli.Command(positional: true, help: "Log files, or - for standard input", complete: "files")
+        files: Vec<str>
+        records: RecordArgs
+        screen: ScreenArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Print the entries that pass the filters.
+    ///
+    /// Entries are printed as they were written. Use --format for JSON or CSV.
+    Filter {
+        @cli.Command(positional: true, help: "Log files, or - for standard input", complete: "files")
+        files: Vec<str>
+        records: RecordArgs
+        screen: ScreenArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Count entries by severity, service and time.
+    Stats {
+        @cli.Command(positional: true, help: "Log files, or - for standard input", complete: "files")
+        files: Vec<str>
+        @cli.Command(section: "Output", help: "Print JSON, with everything that analyze reports")
+        json: bool
+        @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
+        output: Option<str>
+        screen: ScreenArgs
+        report: ReportArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Write a report or the entries themselves for use elsewhere.
+    ///
+    /// Without --records this writes the report of analyze, as JSON unless --format says otherwise.
+    Export {
+        @cli.Command(positional: true, help: "Log files, or - for standard input", complete: "files")
+        files: Vec<str>
+        @cli.Command(short: "f", section: "Output", default: "json", complete: "json jsonl csv text html", help: "json, csv, text, html for reports only, or jsonl (one JSON object per line) for entries only")
+        format: str
+        @cli.Command(section: "Output", help: "Export the entries instead of a report")
+        records: bool
+        @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
+        output: Option<str>
+        @cli.Command(section: "Output", help: "Do not protect CSV cells that a spreadsheet would run as a formula")
+        raw_cells: bool
+        screen: ScreenArgs
+        report: ReportArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Follow growing files, print new entries and report bursts of errors.
+    ///
+    /// Handles rotation and truncation. Press Ctrl+C to stop and see a summary.
+    Watch {
+        @cli.Command(positional: true, help: "Log files; they may not exist yet", complete: "files")
+        files: Vec<str>
+        @cli.Command(section: "Output", help: "Print each entry as a line of JSON, and no summary")
+        json: bool
+        @cli.Command(section: "Watching", help: "Begin with what is already in the files")
+        all: bool
+        @cli.Command(value_name: "MS", section: "Watching", default: "250", help: "How often to look for new entries, in milliseconds")
+        every: u64
+        @cli.Command(long: "for", value_name: "SECONDS", section: "Watching", help: "Stop after this time")
+        seconds: Option<u64>
+        screen: ScreenArgs
+        report: ReportArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Show which errors are new, changed or gone between two logs.
+    Compare {
+        @cli.Command(positional: true, help: "Older log", complete: "files")
+        old: str
+        @cli.Command(positional: true, help: "Newer log", complete: "files")
+        new: str
+        @cli.Command(section: "Output", help: "Print JSON")
+        json: bool
+        @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
+        output: Option<str>
+        screen: ScreenArgs
+        report: ReportArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// Print the application name and version
     Version
-    @cli.Command(help: "Print this help")
-    Help
+    /// Print this help, or the help of one command
+    Help {
+        @cli.Command(positional: true, help: "Command to explain")
+        command: Option<str>
+    }
 }
 
 /// Runs one command line (without the program name) and returns its exit code:
-/// 0 for success, 1 for a failed write, 2 for a usage error.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+/// 0 for success, 1 for a failure to read or write, 2 for a usage error, 130 when interrupted.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } {
     try {
         match cli.parse_versioned<Command>("logforge", logforge.engine.VERSION, args)? {
-            .Version => std.sys.Stdio.write_out("${logforge.engine.banner()}\n")?
-            .Help => {
-                let spec = cli.describe<Command>("logforge")
-                std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Short))?
+            .Analyze { files, format, json, output, screen, report, filters, input } => {
+                one_of("--format", format, ["text", "json", "csv", "html"])?
+                let job = ReportJob { format: if json { "json" } else { format.clone() }, detail: .Full, output: output.clone(), cells: .Guarded }
+                report_command(files, job, screen, report, filters, input)?
             }
+            .Stats { files, json, output, screen, report, filters, input } => {
+                let job = ReportJob { format: if json { "json" } else { "text" }, detail: .Statistics, output: output.clone(), cells: .Guarded }
+                report_command(files, job, screen, report, filters, input)?
+            }
+            .Search { query, files, records, screen, filters, input } => records_command(files, .Some(query.clone()), records, screen, filters, input)?
+            .Filter { files, records, screen, filters, input } => records_command(files, .None, records, screen, filters, input)?
+            .Export { files, format, records, output, raw_cells, screen, report, filters, input } => {
+                if records {
+                    one_of("--format", format, ["json", "jsonl", "csv", "text"])?
+                    let r = RecordArgs { format: format.clone(), json: false, output: output.clone(), limit: .None, position: false, raw_cells }
+                    records_command(files, .None, r, screen, filters, input)?
+                } else {
+                    one_of("--format", format, ["json", "csv", "text", "html"])?
+                    let job = ReportJob { format: format.clone(), detail: .Full, output: output.clone(), cells: if raw_cells { .Exact } else { .Guarded } }
+                    report_command(files, job, screen, report, filters, input)?
+                }
+            }
+            .Watch { files, json, all, every, seconds, screen, report, filters, input } => watch_command(files, WatchJob { json, all, every_ms: every, seconds }, screen, report, filters, input)?
+            .Compare { old, new, json, output, screen, report, filters, input } => compare_command(old, new, json, output, screen, report, filters, input)?
+            .Version => {
+                std.sys.Stdio.write_out("${logforge.engine.banner()}\n")?
+                0
+            }
+            .Help(command) => help(command)?
         }
-        0
     } catch {
-        std.sys.IoError { .. } => 1
+        std.sys.IoError { kind, path } => {
+            complain("$path: ${std.sys.IoKind.message(kind)}")
+            1
+        }
+        std.os.Errno { .. } => {
+            complain("no random key is available")
+            1
+        }
+        BadOption { option, value, reason } => {
+            complain(if value.is_empty() { "$option: $reason" } else { "$option '$value': $reason" })
+            2
+        }
+        logforge.engine.group.BadRule { pattern, reason } => {
+            complain("--group '$pattern': $reason")
+            2
+        }
         usage => cli.report(usage)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    run(std.os.args())
+priv fn help(command: Option<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, BadOption } {
+    let spec = cli.with_version(cli.describe<Command>("logforge"), logforge.engine.VERSION)
+    let at = cli.ROOT_CMD
+    if command is .Some(name) {
+        let .Some(c) = spec.find_child(cli.ROOT_CMD, name) else { fail bad("command", name, "logforge help lists the commands") }
+        at = c
+    }
+    std.sys.Stdio.write_out(cli.help(spec, at, .Long))?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Signals } {
+    provide { std.tasks.PoolTasks, Terminal.Live } { run(std.os.args()) }
 }

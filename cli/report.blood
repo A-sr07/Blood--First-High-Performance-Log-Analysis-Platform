@@ -1,0 +1,107 @@
+/// `analyze`, `stats`, `export` and `compare`: summarise logs.
+namespace logforge
+
+struct ReportJob { format: str, detail: logforge.engine.render.Detail, output: Option<str>, cells: logforge.engine.export.Cells }
+
+/// Analyses the inputs, with progress, until done or interrupted.
+fn analyze_inputs(files: Vec<str>, stdin: bool, args: ReportArgs, options: logforge.engine.analyze.AnalyzeOptions, filter: logforge.engine.filter.Condition, input: InputArgs, screen: Screen) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, logforge.engine.group.BadRule } {
+    let parse = input.options()?
+    let meter = Meter.new(screen)
+    // Opened before any thread starts, so that every thread leaves the signals to this one.
+    // With standard input, only Ctrl+C is held back: it also ends whatever writes to the pipe, so
+    // the input ends and the report still appears.
+    let signals = std.sys.Signals.open(if stdin { [.Int] } else { [.Int, .Term] })?
+    defer close_signals(move signals)
+    if stdin {
+        let bytes: u64 = 0
+        let result = logforge.ingest.analyze_stream("<stdin>", parse, filter, options, { mut chunk =>
+            let c = read_stdin(mut chunk)
+            // The writer of the pipe ends with the same Ctrl+C, so ask after reading.
+            if was_interrupted(signals) { return .Stop }
+            bytes += chunk.len()
+            meter.progress(logforge.ingest.Progress { bytes, total: 0 })
+            c
+        })?
+        meter.clear()
+        return result
+    }
+    let plan = logforge.ingest.prepare(files, parse, logforge.ingest.RunOptions { jobs: args.jobs })
+    let result = if plan.workers() == 1 {
+        plan.run_here(parse, filter, options, { p =>
+            meter.progress(p)
+            !was_interrupted(signals)
+        })?
+    } else {
+        plan.run_workers(parse, filter, options, { p =>
+            meter.progress(p)
+            !was_interrupted(signals)
+        })?
+    }
+    meter.clear()
+    result
+}
+
+/// Prints what went wrong and, on request, how the work went.
+fn remarks(a: logforge.ingest.Analysis, screen: Screen) needs { std.sys.Stdio } {
+    for f in a.files { if f.error is .Some(e) { complain(e) } }
+    if a.interrupted { screen.remark("stopped early, so the result covers only what was read") }
+    if screen.verbose {
+        let ms = std.num.max(a.elapsed_ms, 1)
+        screen.remark("${logforge.engine.render.number(a.input.entries)} entries, ${logforge.engine.render.size(a.input.bytes)} in ${a.elapsed_ms} ms (${logforge.engine.render.size(a.input.bytes * 1_000 / ms)}/s) on ${a.workers} ${if a.workers == 1 { "thread" } else { "threads" }}; ${logforge.engine.render.number(a.report.entries)} passed the filters")
+    }
+}
+
+fn report_command(files: Vec<str>, job: ReportJob, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule } {
+    let filter = filters.compile(.None, input)?
+    let options = args.options()?
+    let stdin = reads_stdin(files)?
+    let screen = Screen.new(screen_args, job.output is .Some(_))
+    let out = Out.open(job.output, files)?
+    errdefer Out.discard(move out)
+    let (a, _) = analyze_inputs(files, stdin, args, options, filter, input, screen)?
+    remarks(a, screen)
+    if a.failed_files == a.files.len() && a.input.entries == 0 {
+        // Nothing was read, so a report would only look as if the logs were empty.
+        Out.discard(move out)
+        return 1
+    }
+    match job.format {
+        "json" => {
+            out.buffer.push_str(std.json.encode_pretty(a))
+            out.buffer.push_byte('\n')
+        }
+        "csv" => out.buffer.push_str(logforge.engine.export.error_groups_csv(a.report, job.cells))
+        "html" => out.buffer.push_str(logforge.engine.render.report_html(a.report, a.run()))
+        _ => out.buffer.push_str(logforge.engine.render.report_text(a.report, a.run(), job.detail, screen.style))
+    }
+    out_code(move out, a.failed_files, a.interrupted)
+}
+
+fn compare_command(old: str, new: str, json: bool, output: Option<str>, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule } {
+    let filter = filters.compile(.None, input)?
+    // Both analyses need the same options, including the key.
+    let options = args.options()?
+    let screen = Screen.new(screen_args, output is .Some(_))
+    let out = Out.open(output, [old.clone(), new.clone()])?
+    errdefer Out.discard(move out)
+    let (a, before) = analyze_inputs([old.clone()], false, args, options, filter, input, screen)?
+    remarks(a, screen)
+    if a.interrupted || a.failed_files > 0 {
+        Out.discard(move out)
+        return if a.interrupted { 130 } else { 1 }
+    }
+    let (b, after) = analyze_inputs([new.clone()], false, args, options, filter, input, screen)?
+    remarks(b, screen)
+    if b.interrupted || b.failed_files > 0 {
+        Out.discard(move out)
+        return if b.interrupted { 130 } else { 1 }
+    }
+    let c = logforge.engine.analyze.compare(before, after, args.limit)
+    if json {
+        out.buffer.push_str(std.json.encode_pretty(c))
+        out.buffer.push_byte('\n')
+    } else {
+        out.buffer.push_str(logforge.engine.render.comparison_text(c, old, new, screen.style))
+    }
+    out_code(move out, 0, false)
+}

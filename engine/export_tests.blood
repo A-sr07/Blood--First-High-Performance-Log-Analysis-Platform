@@ -56,3 +56,14 @@ test "any text gives valid JSON" (seed: u64, mut t: std.Tape) {
         assert c.at_end()
     }
 }
+
+test "cells that a spreadsheet would run are protected, and only those" {
+    for (message, want) in [("=1+1", "'=1+1"), ("+1", "'+1"), ("-1", "'-1"), ("@x", "'@x"), ("a=1", "a=1")] {
+        let out = std.bytes.Bytes.new()
+        push_record_csv(mut out, record("2026-01-02T03:04:05Z ERROR [api] $message")?, .Guarded)
+        assert out.to_str()?.contains(",$want,")
+        out.clear()
+        push_record_csv(mut out, record("2026-01-02T03:04:05Z ERROR [api] $message")?, .Exact)
+        assert out.to_str()?.contains(",$message,")
+    }
+}

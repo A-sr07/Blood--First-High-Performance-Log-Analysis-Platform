@@ -1,0 +1,174 @@
+/// Where results, remarks and progress go.
+namespace logforge
+
+/// Results go to standard output or a file. Everything else goes to standard error.
+linear struct Out {
+    /// A regular file is written beside its final name and put in place when it is complete.
+    file: Option<std.sys.AtomicFile>
+    /// A device or pipe, such as `/dev/null`, is written directly.
+    device: Option<std.os.Fd>
+    name: str
+    buffer: std.bytes.Bytes
+    error: Option<str>
+}
+
+/// Opens the output. An existing file is replaced, but never one of `inputs`.
+fn Out.open(path: Option<str>, inputs: Vec<str>) -> Out needs { std.sys.Fs } fails { BadOption, std.sys.IoError } {
+    let out = Out { file: .None, device: .None, name: "<stdout>", buffer: std.bytes.Bytes.new(), error: .None }
+    errdefer Out.discard(move out)
+    let .Some(p) = path else { return out }
+    if p.is_empty() { fail bad("--output", p, "name a file") }
+    let target = p.clone()
+    if std.sys.Fs.exists(p)? {
+        // Follow a link, so that the file it leads to is replaced and not the link.
+        target = std.sys.Fs.resolve(p)?
+        for i in inputs {
+            if (std.sys.Fs.resolve(i) ?? "") == target { fail bad("--output", p, "that is one of the logs being read") }
+        }
+        let kind = std.sys.Fs.stat(target)?.kind
+        if kind is .Dir { fail bad("--output", p, "that is a folder") }
+        if !(kind is .File) {
+            let _ = std.mem.replace(mut out.name, p.clone())
+            let old = std.mem.replace(mut out.device, .Some(std.sys.Fs.open(target, .WriteOnly)?))
+            if move old is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            return out
+        }
+    }
+    let _ = std.mem.replace(mut out.name, p.clone())
+    let old = std.mem.replace(mut out.file, .Some(std.sys.AtomicFile.create(target, 0o644)?))
+    if move old is .Some(f) { std.sys.AtomicFile.abort(move f) }
+    out
+}
+
+/// Drops the output without putting a file in place.
+fn Out.discard(move o: Out) needs { std.sys.Fs } {
+    let Out { file, device, .. } = move o
+    if move file is .Some(f) { std.sys.AtomicFile.abort(move f) }
+    if move device is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Writes what is waiting. After a failure nothing more is written.
+fn Out.flush(mut o: Out) needs { std.sys.Fs, std.sys.Stdio } {
+    if o.buffer.is_empty() || o.error is .Some(_) { return }
+    let error: Option<str> = .None
+    try {
+        if o.file is .Some(f) {
+            std.sys.AtomicFile.write_all(f, o.buffer)?
+        } else if o.device is .Some(fd) {
+            std.sys.Fs.write_all(fd, o.buffer)?
+        } else {
+            std.sys.Stdio.write_out_no_sigpipe(o.buffer)?
+        }
+    } catch {
+        // A reader that has seen enough, such as `head`, needs no message.
+        std.sys.IoError { kind, .. } => error = .Some(if kind is .BrokenPipe { "" } else { std.sys.IoKind.message(kind) })
+    }
+    o.error = move error
+    o.buffer.clear()
+}
+
+/// Adds text that is collected elsewhere, and empties it. Returns false once writing has failed.
+fn Out.take(mut o: Out, mut text: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    o.buffer.push_bytes(text)
+    text.clear()
+    o.flush()
+    o.error is .None
+}
+
+/// Writes the rest and puts a file in place. Returns the exit code.
+fn Out.close(move o: Out) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    o.flush()
+    let Out { file, device, name, error, .. } = move o
+    if move device is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if move file is .Some(f) {
+        if error is .Some(_) {
+            std.sys.AtomicFile.abort(move f)
+        } else {
+            try { std.sys.AtomicFile.commit(move f)? } catch { std.sys.IoError { kind, .. } => error = .Some(std.sys.IoKind.message(kind)) }
+        }
+    }
+    let .Some(e) = error else { return 0 }
+    if !e.is_empty() { std.sys.Stdio.eprintln("logforge: cannot write $name: $e") }
+    1
+}
+
+/// What is known about the terminal, and how much the user wants to see on it.
+@derive(Copy)
+struct Screen {
+    style: logforge.engine.render.Style
+    /// Results go to a terminal, so control characters from logs must not reach it.
+    terminal: bool
+    /// Progress can be drawn on standard error.
+    live: bool
+    quiet: bool
+    verbose: bool
+}
+
+/// The width of text that is not for a terminal, where nothing should be cut.
+const WIDE: u64 = 100_000
+
+fn Screen.new(a: ScreenArgs, to_file: bool) -> Screen needs { std.sys.Env, std.sys.Stdio, Terminal } {
+    let terminal = !to_file && std.sys.Stdio.is_tty(1)
+    let color = match a.color {
+        .Always => true
+        .Never => false
+        .Auto => terminal && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() && std.sys.Env.var("TERM") != .Some("dumb")
+    }
+    let width = if terminal { Terminal.width() } else { WIDE }
+    Screen { style: logforge.engine.render.Style { color, width }, terminal, live: !a.quiet && std.sys.Stdio.is_tty(2), quiet: a.quiet, verbose: a.verbose }
+}
+
+/// The size of the terminal.
+pub service Terminal { fn width() -> u64 }
+
+/// Asks the terminal of this process.
+pub layer Terminal.Live: Terminal needs { std.sys.Fs, std.sys.Tty } {
+    fn width() -> u64 {
+        let fd = try { std.sys.Fs.open("/dev/tty", .Read)? } catch { std.sys.IoError { .. } => return 100 }
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = try { std.sys.Tty.winsize(fd)? } catch { std.sys.IoError { .. } => return 100 }
+        if size.cols < 20 { 100 } else { size.cols.to_u64() }
+    }
+}
+
+/// Has the same width everywhere, for tests.
+pub layer Terminal.Fixed: Terminal { fn width() -> u64 { 80 } }
+
+/// A remark, unless the user asked for none.
+fn Screen.remark(s: Screen, text: str) needs { std.sys.Stdio } { if !s.quiet { std.sys.Stdio.eprintln("logforge: $text") } }
+
+/// An error, which is always shown.
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("logforge: ${logforge.engine.render.one_line(text)}") }
+
+/// One line on standard error that is drawn over itself.
+struct Meter { screen: Screen, start: u64, shown: bool, next: u64 }
+
+fn Meter.new(screen: Screen) -> Meter needs { std.sys.Clock } { Meter { screen, start: std.sys.Clock.now(), shown: false, next: 0 } }
+
+fn Meter.draw(mut m: Meter, text: str) needs { std.sys.Stdio } {
+    if !m.screen.live { return }
+    let line = logforge.engine.render.shorten(text, 78)
+    let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K$line")
+    m.shown = true
+}
+
+/// Removes the line, so that other output does not mix with it.
+fn Meter.clear(mut m: Meter) needs { std.sys.Stdio } {
+    if m.shown { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") }
+    m.shown = false
+}
+
+/// Shows how far reading has come. Nothing is drawn for work that ends quickly.
+fn Meter.progress(mut m: Meter, p: logforge.ingest.Progress) needs { std.sys.Stdio, std.sys.Clock } {
+    if !m.screen.live { return }
+    let now = std.sys.Clock.now()
+    let seconds = (now - m.start).to_f64() / 1_000_000_000.0
+    if seconds < 0.3 || now < m.next { return }
+    m.next = now + 100_000_000
+    let speed = p.bytes.to_f64() / seconds
+    let line = "${logforge.engine.render.size(p.bytes)} read, ${logforge.engine.render.size(speed.to_u64())}/s"
+    if p.total > p.bytes && p.bytes > 0 {
+        line = "${logforge.engine.render.percent(p.bytes, p.total)} of ${logforge.engine.render.size(p.total)}, ${logforge.engine.render.size(speed.to_u64())}/s, ${logforge.engine.render.duration(((p.total - p.bytes).to_f64() / speed).to_u64().to_f64() + 1.0)} left"
+    }
+    m.draw(line)
+}

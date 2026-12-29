@@ -84,3 +84,9 @@ test "arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
     let end = match scan(d, 0, ctx) { .Some(f) => f.end, .None => 0 }
     assert end <= d.len()
 }
+
+test "zone offsets" {
+    assert parse_offset("Z")? == 0 && parse_offset("UTC")? == 0
+    assert parse_offset("+05:30")? == 19_800 && parse_offset("-0800")? == -28_800 && parse_offset("+05")? == 18_000
+    for bad in ["", "5", "+99:99", "Mars", "+05:30x", " Z"] { let r = try parse_offset(bad); assert r is .Err(_) }
+}

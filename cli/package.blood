@@ -1,7 +1,10 @@
 Package {
     name: "logforge"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "logforge.main"
-    caps: [.Env, .Stdio]
-    deps: [Dep { name: "logforge.engine", caps: [] }]
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "logforge.engine", caps: [] }
+        Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }
+    ]
 }

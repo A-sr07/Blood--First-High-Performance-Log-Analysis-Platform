@@ -1,0 +1,122 @@
+/// `watch`: follow files, print what is added and point out bursts of errors.
+///
+/// Files are read again at a short interval instead of waiting for file system notifications. A look
+/// at a file that has not changed costs a few system calls. Notifications do not work on network
+/// drives or for Windows drives under WSL, and the `watch` package would need native-call rights and
+/// would observe the whole folder.
+namespace logforge
+
+struct WatchJob { json: bool, all: bool, every_ms: u64, seconds: Option<u64> }
+
+/// Seconds of one step when looking for bursts, and how long an entry waits for a continuation.
+const BURST_STEP: u64 = 10
+const HOLD_MS: u64 = 1_000
+const SECOND: u64 = 1_000_000_000
+
+fn close_tails(move tails: Vec<logforge.ingest.Tail>) needs { std.sys.Fs } { Vec.drain_with(move tails) { move t => logforge.ingest.Tail.close(move t) } }
+
+/// One line about a file, for people.
+fn event_text(path: str, e: logforge.ingest.TailEvent) -> str {
+    match e {
+        .Unavailable(reason) => "$reason; waiting for it"
+        .Back => "$path: reading"
+        .Rotated => "$path: was replaced by a new file, which is read from its start"
+        .Truncated => "$path: became shorter, so it is read from its start"
+    }
+}
+
+fn watch_command(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule } {
+    if files.is_empty() { fail bad("file", "", "name at least one log file to watch") }
+    if job.every_ms < 10 || job.every_ms > 60_000 { fail bad("--every", "${job.every_ms}", "use 10 to 60000") }
+    let filter = filters.compile(.None, input)?
+    let analyzer = logforge.engine.analyze.Analyzer.new(args.options()?)?
+    let parse = input.options()?
+    let screen = Screen.new(screen_args, false)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    let out = Out.open(.None, [])?
+    errdefer Out.discard(move out)
+    let tails = Vec.new_linear<logforge.ingest.Tail>()
+    defer close_tails(move tails)
+    for f in files { tails.push_linear(logforge.ingest.Tail.new(f, if job.all { .Beginning } else { .End }, parse.clone(), HOLD_MS)) }
+
+    let writer = RecordWriter.new(if job.json { .JsonLines } else { .Text }, screen, files.len() > 1, .Guarded, std.u64.MAX)
+    let meter = Meter.new(screen)
+    let detector = logforge.engine.anomaly.Detector.new(logforge.engine.anomaly.Rules { deviations: args.deviations })
+    let start = std.sys.Clock.now()
+    // Entries that were already there arrive at once and are no burst, so counting starts later.
+    let caught_up = false
+    let step_end: u64 = 0
+    let errors_before: u64 = 0
+    let in_burst = false
+    let drawn: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let bytes: u64 = 0
+        let events: Vec<str> = []
+        for i in 0..tails.len() {
+            let path = files[i].clone()
+            bytes += tails[i].poll(now, { rec =>
+                if filter.matches(rec) {
+                    analyzer.add(rec)
+                    if !screen.quiet { writer.add(rec) }
+                }
+            }, { e => events.push(event_text(path, e)) })
+        }
+        if !writer.text.is_empty() || !events.is_empty() { meter.clear() }
+        let _ = out.take(mut writer.text)
+        for e in events { screen.remark(logforge.engine.render.one_line(e)) }
+
+        let totals = analyzer.totals()
+        if !caught_up {
+            if bytes == 0 {
+                caught_up = true
+                step_end = now + BURST_STEP * SECOND
+                errors_before = totals.errors
+            }
+        } else if now >= step_end {
+            let errors = totals.errors - errors_before
+            if detector.push(errors) is .High { usual, .. } {
+                if !in_burst {
+                    meter.clear()
+                    std.sys.Stdio.eprintln(screen.style.paint("logforge: burst of errors: $errors in $BURST_STEP s, usually ${std.text.fmt_f64_fixed(usual, 1)}", .Red))
+                }
+                in_burst = true
+            } else {
+                in_burst = false
+            }
+            errors_before = totals.errors
+            step_end = now + BURST_STEP * SECOND
+        }
+        if now - drawn >= SECOND / 2 || bytes > 0 || drawn == 0 {
+            meter.draw("Watching ${files.len()} ${if files.len() == 1 { "file" } else { "files" }}: ${logforge.engine.render.number(totals.entries)} entries, ${logforge.engine.render.number(totals.errors)} errors, ${logforge.engine.render.number(totals.warnings)} warnings. Ctrl+C stops.")
+            drawn = now
+        }
+        if out.error is .Some(_) { break }
+        if job.seconds is .Some(s) && now - start >= s.saturating_mul(SECOND) { break }
+        // Wait only when there is nothing more to read. A signal ends the wait.
+        let wait = if bytes > 0 { 0 } else { job.every_ms * 1_000_000 }
+        if std.sys.Signals.wait(signals, .Some(wait))? is .Some(_) { break }
+    }
+    for i in 0..tails.len() {
+        tails[i].flush({ rec =>
+            if filter.matches(rec) {
+                analyzer.add(rec)
+                if !screen.quiet { writer.add(rec) }
+            }
+        })
+    }
+    meter.clear()
+    let _ = out.take(mut writer.text)
+    if !job.json {
+        let run = logforge.engine.render.Run { files: [], input: logforge.engine.parse.ParseStats {}, elapsed_ms: (std.sys.Clock.now() - start) / 1_000_000, interrupted: false }
+        for i in 0..tails.len() {
+            let s = tails[i].stats()
+            run.input.add(s)
+            run.files.push(logforge.engine.render.RunFile { path: files[i].clone(), entries: s.entries, error: .None })
+        }
+        if !screen.quiet && writer.count > 0 { out.buffer.push_byte('\n') }
+        out.buffer.push_str(logforge.engine.render.report_text(analyzer.report(), run, .Full, screen.style))
+    }
+    out_code(move out, 0, false)
+}
