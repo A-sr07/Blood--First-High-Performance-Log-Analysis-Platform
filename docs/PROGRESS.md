@@ -2,8 +2,8 @@
 
 Update this file at the end of every work session. Git holds the authoritative version of every file.
 
-**Current phase:** 6 of 7, the browser dashboard. Its tasks are complete and it awaits the owner's review, as do Phases 1 to 5.
-**Next:** Phase 7, testing, hardening and release. The owner has already sent its prompt.
+**Current phase:** 7 of 7, audit, testing, benchmarks and release. **Paused on 29 December 2026 at the owner's request**, until the weekly usage limit resets on 31 December. Phases 1 to 6 are complete and await the owner's review.
+**Next:** go on with the section "Phase 7, where it stopped" below.
 
 The pull requests build on each other: each phase starts from the branch of the one before.
 
@@ -12,6 +12,38 @@ The pull requests build on each other: each phase starts from the branch of the 
 The owner's directive of 29 December 2026 moved development into Claude Projects. VS Code and the owner's own computer are not part of the workflow. Work runs in a cloud Linux container with a real terminal, Blood compiler and Git. If a later session has no compiler, it must label its code unverified and give the exact commands to check it.
 
 Label every result as **verified** (it ran), **statically reviewed** (it was read) or **unverified**.
+
+## Phase 7, where it stopped
+
+The branch starts from the head of Phase 6 (`5ddd1f5`). Nothing is released, and no pull request for this phase exists yet. It belongs on top of the branch of Phase 6.
+
+**Baseline, before any change (verified):** check and lint clean, 319 Blood tests, the 58 end-to-end checks and 20 browser tests in Chromium passed.
+
+**Read so far:** the engine, ingest, most of the store, the CLI except the end of `cli/database.blood`, the server except `server/openapi.blood`, the benchmark tool and all scripts of the dashboard. **Not read yet:** those two files, the end of `store/query.blood` and of `store/index.blood`, `app.css`, the test scripts in Python, and the documents in `docs/` compared with the program.
+
+### Findings
+
+| # | Finding | State |
+|---|---|---|
+| F1 | **Critical.** An `--interval` such as 11 or 3601 ended the program with an integer overflow in `engine/analyze.blood` when an error group had errors in more than 1,000 different seconds. One request, `GET /api/stats?interval=11`, ended the whole server | Fixed in the engine, with a property test. The repeated request to a running server is still to be done, and a test for the API is missing |
+| F1b | The same overflow with `steps=1` and times before and after 1970, found by the new property test | Fixed in the engine, with a test |
+| F2 | "Unexpected token" counted as an authentication error, and `StackOverflowError`, `FileNotFoundException` and `IllegalArgumentException` had no category | Fixed, with tests |
+| F3 | A very long message could be cut inside a character before grouping, which could give two groups with one name when threads were merged | Fixed, with a test |
+| F4 | Gzip logs are not read, although the owner's directive lists them. `std.compress` works, as `tests/capabilities/gzip_tests.blood` shows | **Open.** Needs limits against files that grow enormously when unpacked |
+| F5 | `watch a.log a.log` follows one file twice; `serve` refuses this | Open, minor |
+| F6 | A killed process leaves its session marked `running` | Open, minor |
+| F7 | In RFC 5424 structured data an escaped `\]` ends the data early | Open, minor |
+
+After these changes only the tests of the engine ran (115 passed). The full run is still to be repeated.
+
+### What comes next
+
+1. Finish reading, repeat F1 against a running server, add its API test, then fix F4 to F7 with tests.
+2. Write the comparison program in Python, and compare it with Blood for 10,000, 100,000, 1 million and 10 million entries: time, entries per second, peak memory, processor time, parsing, filtering, search and aggregation. Several repetitions, raw results and scripts go into the repository.
+3. Profile, then optimise with numbers before and after. Candidates: the linear search in `FieldMap.find` for JSON and logfmt, searches without letter case that go through the regular expression engine, and the work per entry for templates, duplicates and timestamps.
+4. Review security and reliability: uploads, paths, malformed and oversized input, interrupted imports, database failures, concurrent requests, rotation, restarts.
+5. Write `SECURITY.md`, the missing parts of `README.md` (features, configuration, supported formats, stack, benchmark results, testing, limitations, roadmap), GitHub Actions with a pinned and checked Blood 0.0.26, templates for issues and pull requests, a demo GIF, the changelog, release notes, test report and the acceptance checklist.
+6. Run everything, open the pull request, and report to the owner.
 
 ## Phase 6 deliverables
 
@@ -295,6 +327,6 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 - Entries exported as `--format json` are one array, which LogForge does not read back. Use `jsonl`.
 - When a file is emptied in place, lines written since the last look are lost to `watch`.
 
-## Remaining in Phase 6
+## Remaining
 
-Owner review.
+Phase 7, as listed at the top, and the owner's review of Phases 1 to 6.
