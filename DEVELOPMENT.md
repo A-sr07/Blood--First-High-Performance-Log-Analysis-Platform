@@ -45,7 +45,7 @@ Run these in the repository root.
 | Check types and ownership | `blood check` | `ok: check` |
 | Run all tests | `blood test` | `failed=0 skipped=0 refused=0`, exit code 0 |
 | Run tests with optimisation | `blood test cli engine --release` | The same |
-| Lint | `blood lint` | No output |
+| Lint | `blood lint` | `ok: 0 lint findings` |
 | Build | `mkdir -p build && blood build logforge.main -o build/logforge` | `ok: built logforge.main` |
 | Run | `./build/logforge version` | `LogForge 0.1.0` |
 | Benchmark | `blood bench` | A table; the current benchmark only shows the format |
