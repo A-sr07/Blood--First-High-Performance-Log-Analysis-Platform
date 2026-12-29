@@ -120,6 +120,52 @@ unset LOGFORGE_DB
 "$bin" export app.log --records --format jsonl | "$bin" stats --json > out
 contains "commands can be combined" '"entries": 2' out
 
+# The server, which needs curl. It picks a free port and says which one.
+if command -v curl > /dev/null; then
+    say() { curl -s --noproxy 127.0.0.1 --max-time 10 "$@"; }
+    serve() { # logforge serve with these arguments, until it answers
+        : > port
+        start serve --port 0 --db served.db "$@" > port 2> err
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -q http port && break; sleep 0.1; done
+        api=$(grep -o 'http://[0-9.:]*/api' port)
+    }
+    echo "2026-01-02T10:00:00Z INFO [api] before" > served.log
+    serve --watch served.log
+    contains "serve answers" '"status":"ok"' "$(say "$api/health" > health; echo health)"
+    number=$(printf '%s' "$api" | sed 's/.*:\([0-9]*\).*/\1/')
+    check "serve listens on this computer only" "0100007F" "$(cat /proc/net/tcp /proc/net/tcp6 2> /dev/null | awk -v p=":$(printf '%04X' "$number")" '$4 == "0A" && index($2, p) { sub(/:.*/, "", $2); print $2 }')"
+    check "only its owner can read the served database" 600 "$(stat -c %a served.db)"
+    curl -sN --noproxy 127.0.0.1 "$api/stream" > events & listener=$!
+    sleep 0.5; echo "2026-01-02T10:00:01Z ERROR [api] while watching password=hunter2" >> served.log
+    check "an upload is stored" 201 "$(say -o uploaded -w '%{http_code}' --data-binary @app.log "$api/logs/upload?name=app.log")"
+    sleep 1.5
+    contains "a listener hears of new entries" "event: entries" events
+    check "events never quote an entry" 0 "$(grep -c 'while watching' events)"
+    say "$api/logs/search?q=watching" > found
+    contains "a watched file is stored without its secrets" 'password=[redacted]' found
+    "$bin" serve --port "$number" --db other.db > out 2> err2
+    check "a port in use exits 1" 1 $?
+    contains "a port in use is reported" "in use" err2
+    "$bin" import live.log --db served.db > out 2> err2
+    check "import works beside a running server" 0 $?
+    kill -INT $pid; wait $pid
+    check "Ctrl+C ends serve with success, with a listener connected" 0 $?
+    wait $listener
+    sed 's/request/again/' part.log > again.log
+    serve
+    say --data-binary @again.log "$api/logs/upload?name=again.log" > uploaded & upload=$!
+    sleep 0.6; kill -KILL $pid; wait $pid 2> /dev/null; wait $upload
+    "$bin" db check --db served.db > out
+    check "a killed server leaves a sound database" 0 $?
+    serve
+    say --max-time 60 --data-binary @again.log "$api/logs/upload?name=again.log" > uploaded
+    kill -TERM $pid; wait $pid
+    check "SIGTERM ends serve with success" 0 $?
+    check "the same upload goes on where the killed one stopped" 300000 "$("$bin" filter --stored --source again.log --db served.db | wc -l | xargs)"
+else
+    echo "skip  the server: curl is not installed"
+fi
+
 cd / && rm -r "$dir"
 echo "$failures failed"
 [ "$failures" = 0 ]

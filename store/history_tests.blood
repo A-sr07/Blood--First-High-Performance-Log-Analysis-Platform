@@ -224,3 +224,12 @@ test "the rarest word is found by counting in steps" {
         }
     }
 }
+
+test "error groups can be listed by their last error" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let _ = load_text("a.log", "2026-01-01T00:00:00Z ERROR often\n2026-01-01T00:00:01Z ERROR often\n2026-01-02T00:00:00Z ERROR later\nERROR undated\n")?
+        assert error_groups([], .None, .None, 10)?.map({ g => g.template.clone() }) == ["often", "later", "undated"]
+        assert error_groups([], .None, .None, 10, .Latest)?.map({ g => g.template.clone() }) == ["later", "often", "undated"]
+    }
+}

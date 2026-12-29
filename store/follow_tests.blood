@@ -1,0 +1,62 @@
+namespace logforge.store
+
+priv fn at(offset: u64) -> Option<logforge.ingest.TailPosition> { .Some(logforge.ingest.TailPosition { file: "1:2:3", offset, line: 2, before: "ab" }) }
+
+priv fn feed(mut k: Keeper, text: str, wanted: bool) {
+    for rec in logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {}) { k.add(rec, wanted) }
+}
+
+test "a followed file is stored with the place where it was read up to" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let session = begin_session("watch", "a.log", "", false)?
+        let k = Keeper.new(session, "a.log", "/logs/a.log")?
+        assert k.position is .None && !k.is_full()
+        k.write(session, at(10), false)?
+        feed(mut k, "ERROR one\nINFO two\n", true)
+        feed(mut k, "INFO unwanted\n", false)
+        // As long as the place is not known the entries wait, because they would be read again.
+        k.write(session, .None, false)?
+        assert k.stored == 0 && totals()?.entries == 0
+        k.write(session, at(30), false)?
+        assert k.stored == 2 && k.position == at(30) && totals()?.entries == 2
+        // Nothing new, so nothing is written twice.
+        k.write(session, at(30), false)?
+        // At the end everything is stored, even without a place.
+        feed(mut k, "ERROR last\n", true)
+        k.write(session, .None, true)?
+        assert k.stored == 3 && totals()?.entries == 3
+        assert sessions(1)?[0].stored == 3 && sessions(1)?[0].entries == 4
+        // A later session goes on from the last place that was known.
+        let next = Keeper.new(begin_session("watch", "a.log", "", false)?, "a.log", "/logs/a.log")?
+        assert next.position == at(30)
+        assert Keeper.new(session, "b.log", "/logs/b.log")?.position is .None
+    }
+}
+
+/// Writes over a second connection, while the first one is in the middle of writing.
+priv fn write_meanwhile(path: str, session: i64, mut k: Keeper) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError, sql.Error } {
+    sql.tx_write { mut _tx =>
+        provide { sql.sqlite.Open(path, trusted: true, busy_ms: 20) } { k.write(session, at(10), false)? }
+    }?
+}
+
+test "entries wait while another program writes, and none is lost" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-keeper")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.db"
+        let _ = create(path)?
+        make_ready(path, true)?
+        provide { sql.sqlite.Open(path, trusted: true) } {
+            let session = begin_session("watch", "a.log", "", false)?
+            let k = Keeper.new(session, "a.log", "/logs/a.log")?
+            feed(mut k, "ERROR one\n", true)
+            write_meanwhile(path, session, mut k)?
+            assert k.waits && k.stored == 0 && k.position is .None
+            feed(mut k, "ERROR two\n", true)
+            k.write(session, at(20), false)?
+            assert !k.waits && k.stored == 2 && k.position == at(20) && totals()?.entries == 2
+        }
+    }
+}

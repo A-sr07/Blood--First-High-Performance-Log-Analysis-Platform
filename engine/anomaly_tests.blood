@@ -49,3 +49,30 @@ test "any series is handled without a trap" (seed: u64, mut t: std.Tape) {
         end = r.to
     }
 }
+
+test "an alarm tells once when a burst begins, and again after a quiet time" {
+    let alarm = Alarm.new(Rules {})
+    let second: u64 = 1_000_000_000
+    let now: u64 = 5
+    // Many errors before the clock starts are no burst.
+    let errors: u64 = 1_000
+    assert alarm.look(now, errors) is .None && !alarm.on
+    let told: Vec<u64> = []
+    let counts: Vec<u64> = [4, 5, 6, 5, 4, 5, 6, 40, 60, 5, 4, 50]
+    for step in 0..counts.len() {
+        let count = counts[step]
+        // Looking often within a step changes nothing.
+        for _ in 0..9 {
+            now += second
+            assert alarm.look(now, errors) is .None
+        }
+        errors += count
+        now += second
+        if alarm.look(now, errors) is .Some(b) {
+            assert b.errors == count && b.usual > 3.0 && b.usual < 7.0
+            told.push(step)
+        }
+        assert alarm.on == (count >= 40)
+    }
+    assert told == [7, 11]
+}
