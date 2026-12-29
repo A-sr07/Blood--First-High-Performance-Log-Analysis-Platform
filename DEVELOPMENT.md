@@ -44,8 +44,8 @@ Run these in the repository root.
 | Fetch locked packages | `blood pkg fetch` | `14 verified dependencies` |
 | Check types and ownership | `blood check` | `ok: check` |
 | Run all tests | `blood test` | `failed=0 skipped=0 refused=0`, exit code 0 |
-| Test LogForge only | `blood test cli server store engine ingest bench` | The same, in less time |
-| Test the server only | `blood test server` | The same. Eight of these tests use a real connection on `127.0.0.1` |
+| Test LogForge only | `blood test cli server store engine ingest web bench` | The same, in less time |
+| Test the server only | `blood test server` | The same. Nine of these tests use a real connection on `127.0.0.1` |
 | Run property tests with more inputs | `blood test engine --seeds 0:300 -k arbitrary` | `failed=0` |
 | Run tests with optimisation | `blood test cli engine --release` | The same |
 | Lint | `blood lint` | `ok: 0 lint findings` |
@@ -55,6 +55,8 @@ Run these in the repository root.
 | Try the server | `./build/logforge serve --db /tmp/dev.db -v`, then `curl http://127.0.0.1:8471/api/health` | `"status":"ok"` |
 | Check the built program | `tests/end_to_end.sh` | `0 failed`. The part for the server needs `curl` |
 | Build the developer tool | `blood build logforge.bench.main -o build/logforge-bench` | `ok: built logforge.bench.main` |
+| Pack the dashboard after changing `web/` | `./build/logforge-bench pack`, then build `logforge` again | `web/packed.blood: ... bytes` |
+| Test the dashboard | [See below](#test-the-dashboard) | `20 passed, 0 failed` |
 | Analyse the samples | `./build/logforge-bench report samples/app.log` | JSON with `"entries": 13` |
 | Measure the engine | See [benchmarks](docs/BENCHMARKS.md) | One line with time and peak memory |
 | Microbenchmark | `blood bench` | A table; the current benchmark only shows the format |
@@ -68,6 +70,26 @@ SQLite needs no installation. It is a Blood package that `blood pkg fetch` downl
 
 `blood profile` needs Linux `perf` to show where time goes. In a container without a matching kernel package, `perf record -e cpu-clock` worked on a program built with `--symbols`.
 
+## Test the dashboard
+
+`tests/browser_test.py` starts the built program with an empty database, uploads invented logs through the page, and uses every page in Chromium. It counts the same logs itself and compares. It is written in Python, which only development needs.
+
+```sh
+python3 -m venv /tmp/venv
+/tmp/venv/bin/pip install playwright
+/tmp/venv/bin/playwright install --with-deps chromium
+/tmp/venv/bin/python tests/browser_test.py
+```
+
+| Option | Purpose |
+|---|---|
+| `--disk` | Take the pages from `web/` and not from the program, to try a change without building |
+| `-k live` | Stop after the test with this word in its name. The tests build on each other |
+| `--browser PATH` | Use a Chromium that is already there |
+| `--shots docs/images` | Take the pictures of the README again |
+
+To try the dashboard by hand with changing data, run `python3 tests/demo_logs.py /tmp/shop --live` beside `./build/logforge serve --db /tmp/dev.db --watch /tmp/shop/shop-live.log`.
+
 ## When something fails
 
 | Message | Meaning |
@@ -77,6 +99,7 @@ SQLite needs no installation. It is a Blood package that `blood pkg fetch` downl
 | `authority approval required` | A new dependency needs capabilities. Review the printed `Dep` and `Grant` lines before adding them |
 | `blood trap: <code>` | The program broke a runtime rule, such as an index out of range |
 | Exit code 2 from `blood test` | No test matched the name |
+| `the program has the files of the dashboard as they are in web/` fails | `web/` was changed. Run `./build/logforge-bench pack` |
 | `the disk is full, or the database is damaged` | Blood's SQLite package reports both the same way. Make room, then run `logforge db check` |
 | `Address already in use` | Another program, perhaps a second `logforge serve`, has the port. Choose another with `--port` |
 | `the database is in use by another program` | Another LogForge has been writing for more than five seconds. Try again |

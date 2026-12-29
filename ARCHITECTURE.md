@@ -7,9 +7,9 @@ Only the parts marked **exists** are built. The rest is a plan.
 Each package is a Blood workspace member with its own list of allowed capabilities (`caps`). The compiler refuses a package that reaches for anything else.
 
 ```text
-        cli  (logforge)            server  (logforge.server)  <--- browser dashboard
-             |                          |                                Phase 6
-             +----- starts ------------>|
+        cli  (logforge)            server  (logforge.server)  <--- requests --- browser
+             |                          |    |                                     ^
+             +----- starts ------------>|    +---> web  (logforge.web)  --- pages --+
              +------------+-------------+
              |            |
              |            v
@@ -29,8 +29,8 @@ An arrow means "uses". The engine knows nothing of the others.
 | `logforge.bench` in `bench/` | Developer tool for invented logs and measurements. Not shipped | `Clock`, `Env`, `Fs`, `Random`, `Scheduler`, `Stdio` | **exists** |
 | `logforge` in `cli/` | Arguments, output, progress, signals, exit codes; starts the server | `Clock`, `Env`, `Fs`, `Net`, `Process` (signals), `Random`, `Scheduler`, `Stdio`, `Tty` | **exists** |
 | `logforge.store` in `store/` | SQLite schema, import, history, text index, retention, backup | `Clock`, `Fs`, `Random`, `Stdio` | **exists** |
-| `logforge.server` in `server/` | REST API, uploads, live events; in Phase 6 also the files of the dashboard | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` | **exists** |
-| `web/` | HTML, CSS and minimal JavaScript | not Blood | Phase 6 |
+| `logforge.server` in `server/` | REST API, uploads, live events, the files of the dashboard | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` | **exists** |
+| `logforge.web` in `web/` | The dashboard: HTML, CSS and JavaScript, as constants in Blood | none | **exists** |
 
 Inside the engine, each concern has its own namespace:
 
@@ -60,7 +60,7 @@ The server has one file for each concern:
 | `service.blood` | What each address does, by calling the store and the engine |
 | `validate.blood` | Checks parameters, and makes the store's selection from them |
 | `problem.blood` | The one form of all errors |
-| `access.blood` | Who may ask, how often, and the security headers |
+| `access.blood` | Who may ask, how often, the security headers, and the files of the dashboard |
 | `desk.blood` | Queues between the HTTP workers and the database |
 | `live.blood` | Events, watched files, retention |
 | `board.blood` | Settings, and what the tasks know in common |
@@ -136,11 +136,21 @@ The server has one file for each concern:
 
 **Server-sent events, not WebSocket.** News flows in one direction. Browsers reconnect on their own and say what they saw last, and `http` supports it directly.
 
+**The dashboard is a part of the program.** Blood cannot read a file while it compiles, so `logforge-bench pack` writes the files of `web/` into `web/packed.blood`: text as raw strings, fonts in Base64. The server needs no folder beside it, and no request can name a file on the disk. A test compares the packed file with the folder.
+
+**The dashboard is a client and nothing more.** It is plain JavaScript modules without a framework or a build step, and asks the same API as any other program. What must be counted, sorted or matched is asked from the server. When a chart needed something the API could not give, the engine got it: `max_span` limits the steps of a timeline, and statistics take the same texts as a search.
+
+**One library, for the charts that need axes.** Chart.js 4.6.3 draws timelines and comparisons. It has no dependencies of its own but a colour helper that it includes, works under a strict policy, and is loaded with the first chart. Rankings are lists with bars, which stay readable and clickable text.
+
+**Colour means severity.** Everything else is grey, so that red is always an error. Red, amber and blue were checked against each other for colour blindness, and a word stands beside every colour.
+
+**The browser guards against log entries too.** Code never makes HTML from text, and `require-trusted-types-for 'script'` makes the browser refuse it if it ever did.
+
 **Signals are opened before any thread starts.** Otherwise a thread that does not expect them ends the process.
 
 ## Data flow
 
-Everything here exists except gzip and the dashboard.
+Everything here exists except gzip.
 
 ```text
 file or stdin -> chunks -> optional gzip decoding -> lines or CSV records -> parser -> record
@@ -157,5 +167,4 @@ upload -> memory -> the import above              totals, twice a second -> even
 
 | Question | Decide in |
 |---|---|
-| The dashboard needs a `Content-Security-Policy` that allows its own scripts and styles. The API forbids all | Phase 6 |
 | Uploads are held in memory, because `http` buffers bodies. Larger logs go through `logforge import` or the import folder | Only if someone needs it |

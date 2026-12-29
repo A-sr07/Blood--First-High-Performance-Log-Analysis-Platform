@@ -2,8 +2,8 @@
 
 Update this file at the end of every work session. Git holds the authoritative version of every file.
 
-**Current phase:** 5 of 7, the HTTP server. Its tasks are complete and it awaits the owner's review, as do Phases 1 to 4.
-**Next:** Phase 6, the dashboard. The owner has already sent the prompts for Phases 2 to 7.
+**Current phase:** 6 of 7, the browser dashboard. Its tasks are complete and it awaits the owner's review, as do Phases 1 to 5.
+**Next:** Phase 7, testing, hardening and release. The owner has already sent its prompt.
 
 The pull requests build on each other: each phase starts from the branch of the one before.
 
@@ -12,6 +12,29 @@ The pull requests build on each other: each phase starts from the branch of the 
 The owner's directive of 29 December 2026 moved development into Claude Projects. VS Code and the owner's own computer are not part of the workflow. Work runs in a cloud Linux container with a real terminal, Blood compiler and Git. If a later session has no compiler, it must label its code unverified and give the exact commands to check it.
 
 Label every result as **verified** (it ran), **statically reviewed** (it was read) or **unverified**.
+
+## Phase 6 deliverables
+
+| Deliverable | Location | State |
+|---|---|---|
+| Pages: overview, explorer, error analytics, live monitoring, datasets, reports with comparison | `web/index.html`, `web/assets/js/pages/` | Verified in Chromium |
+| Requests with loading, empty and error states, retry, debounce, cancellation, live events | `web/assets/js/api.js`, `load.js`, `live.js` | Verified in Chromium |
+| Charts from the server's numbers, each with a table | `web/assets/js/charts.js`, `web/assets/vendor/chart.umd.min.js` | Verified in Chromium |
+| Design for desktop, laptop, tablet and phone | `web/assets/css/app.css` | Verified at 1440, 1180, 820 and 390 pixels |
+| Files of the dashboard inside the program, with their own access rules and policy | `web/site.blood`, `pack.blood`, `packed.blood`, `server/access.blood`, `logforge-bench pack` | Verified |
+| Statistics for charts: `steps`, and filters by text | `engine/analyze.blood`, `server/service.blood`, `api.blood` | Verified |
+| Browser test, invented logs with incidents, pictures for the README | `tests/browser_test.py`, `tests/demo_logs.py`, `docs/images/` | Verified |
+| Guide | `docs/DASHBOARD.md` | Done |
+
+New: everything in `web/`, `docs/images/`, `docs/DASHBOARD.md`, `tests/browser_test.py`, `tests/demo_logs.py`. Modified: `server/access.blood`, `api.blood`, `service.blood`, `validate.blood`, `openapi.blood` and tests; `engine/analyze.blood` and tests; `bench/main.blood`; the message of `cli/serve.blood`; `tests/end_to_end.sh`; `workspace.blood`, two package files, `.gitattributes`, `.gitignore` and the documents. No Blood package was added. Chart.js 4.6.3 and two fonts are copied into `web/assets/`, with their licences in `web/assets/licenses.txt`.
+
+### For Phase 7
+
+- After any change in `web/`, run `./build/logforge-bench pack` and build again. A test in `bench/` fails otherwise.
+- `tests/browser_test.py` needs Playwright for Python and Chromium. In the cloud container it ran with `--browser /opt/pw-browsers/chromium`. It takes about 25 seconds and could run in a CI job.
+- Only Chromium was used. Firefox and Safari are worth a look before a release.
+- The pictures of the README come from `--shots docs/images`. Take them again after a change of the design.
+- Things to decide for a release: whether `serve` should open the browser by itself, and whether times should be shown in the local zone.
 
 ## Phase 5 deliverables
 
@@ -32,7 +55,7 @@ New: every file in `server/`, `cli/serve.blood`, `store/page.blood`, `store/foll
 
 The names of the endpoints are those of the plan. Added to it: `/api/logs/export`, `/api/reports/{id}/export`, `DELETE /api/reports/{id}`, `/api/datasets/{id}`, `/api/datasets/compare`, `/api/monitor` and `/api/openapi.json`, because the dashboard needs them.
 
-### For Phase 6
+### Notes for Phase 6, all used
 
 - `docs/API.md` has everything the dashboard needs, with a short `EventSource` example. The planned pages map to `/api/stats` (overview, timeline, anomalies), `/api/logs` and `/api/logs/search` (explorer), `/api/errors/groups`, `/api/services`, `/api/stream` with `/api/monitor` (live view), `/api/logs/upload` and `/api/datasets` (uploads), `/api/reports` and `/api/datasets/compare`.
 - The files of the dashboard can be served from `Guarded` in `server/access.blood`, or as routes of `Api`. They need their own `Content-Security-Policy`: today every answer says `default-src 'none'`. Keep `'self'` and avoid inline scripts.
@@ -103,6 +126,20 @@ All of these files were new in Phase 1, except `README.md`, which replaced a one
 
 ## Verified results
 
+Phase 6, 29 December 2026, Blood 0.0.26, Ubuntu 24.04, Chromium 1243 of Playwright:
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint` | `ok: check`, no findings |
+| `blood test` | 319 passed, 0 failed, 0 refused: server and store 70, CLI, engine, ingest, web and bench 178, fundamentals and capabilities 71 |
+| `tests/end_to_end.sh` on the built program: also the dashboard and the files it names | 58 passed, 0 failed |
+| `tests/browser_test.py` on the built program: uploads reach the server; counts, charts, every filter, pages, exports, error groups, live counters, reports and comparisons against counts made by the script | 20 passed, 0 failed |
+| The same test: text with HTML and scripts in messages, services, fields and file names | Shown as text, nothing ran, and the browser reported no violation of the policy |
+| The same test: server stopped and started again, a page file that cannot be loaded, refused imports, keyboard, four widths | As described in `docs/DASHBOARD.md` |
+| axe-core 4.10.3 on eight views at 1440 and 390 pixels, WCAG 2.2 AA and good practice | No violations left. It could not judge the contrast of some elements on images or behind others |
+| ESLint 9, once, for undefined and unused names | No findings |
+| A million entries in the browser | Overview 1.4 seconds at first and 0.06 after that, first page of the explorer 0.03, a search without a match 1.6, export of 105 MB without an error |
+
 Phase 5, 29 December 2026, Blood 0.0.26, Ubuntu 24.04:
 
 | Check | Result |
@@ -165,6 +202,18 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 | Decision | Reason |
 |---|---|
+| The dashboard's files are packed into the program | One file to install, nothing on the disk to find or change. Blood cannot include files while compiling, so a developer command writes them into a source file |
+| JavaScript modules without a framework, a build step or Node.js | The owner's rule. The browser loads the files as they are written |
+| Chart.js for timelines and comparisons, lists with bars for rankings | Suggested by the owner, MIT, no dependencies to install, works under a strict policy. Rankings stay text that can be read, copied and clicked |
+| Chart.js 4.6.3 and not 4.6.4 | The newer one was five days old |
+| Only severity has colours, and errors are at the bottom of each column | Red always means errors, and their number can be compared along one line |
+| Dark only | The owner asked for dark first. All colours are in one place, so a light design can follow |
+| The filters are in the address | Views can be bookmarked and shared, and Back works |
+| The engine limits the steps of a chart, not the page | The owner's rule: no processing in JavaScript |
+| Overview does not mark bursts of ordinary entries in its chart | Every morning is one. They are still in the list below it |
+| A link from another site may open the dashboard, nothing else | It would otherwise be refused with an error page. The API stays closed |
+| `/api/logs/search` accepts `exclude` alone | The explorer offers it, and there was no reason to refuse it |
+| The browser test is in Python | The owner allows Python for auxiliary scripts. It also checks LogForge's numbers with separate code |
 | Listening on `127.0.0.1` cannot be changed by an option | The server has no accounts. SSH forwarding reaches it safely from elsewhere |
 | Server-sent events | News flows in one direction, browsers reconnect on their own, and `http` supports them. The owner preferred them |
 | Events never quote entries | The owner's rule. The page asks for entries with its own filters |
@@ -207,7 +256,9 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Not verified
 
-- The server with a real browser. Phase 6 will do that. Requests were made with `curl` and by the tests.
+- The dashboard in Firefox, Safari, and on a real phone. Phones were imitated by the size of the window.
+- The dashboard with a screen reader. Names, roles and keys were checked by programs only.
+- The dashboard open for days, and its memory over time.
 - That a listener which reads too slowly is disconnected. The limits are set, and were only reviewed.
 - The server over days, and on systems with few threads allowed. It uses about 60.
 - The OpenAPI document with other tools.
@@ -222,6 +273,10 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Known issues
 
+- The dashboard exports at most 20 parts of up to 50,000 entries as one file, and says so when there are more.
+- Unusual periods on Overview compare each step with the 20 before it, so a normal morning is listed as "Many entries".
+- Clicking an entry's row opens it, so its text can only be selected in the opened entry.
+- A browser allows about six connections to one server. Each visible page holds one for live events, so a seventh window waits.
 - Every user of the same computer can use the server while it runs.
 - An upload is held in memory up to three times: 83 MB took 420 MB.
 - Refusals that `http` sends before LogForge sees a request are plain text, not JSON.
@@ -240,6 +295,6 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 - Entries exported as `--format json` are one array, which LogForge does not read back. Use `jsonl`.
 - When a file is emptied in place, lines written since the last look are lost to `watch`.
 
-## Remaining in Phase 5
+## Remaining in Phase 6
 
 Owner review.

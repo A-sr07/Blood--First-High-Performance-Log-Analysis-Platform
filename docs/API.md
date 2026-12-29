@@ -1,6 +1,6 @@
 # HTTP API
 
-`logforge serve` answers requests from programs and browsers on the same computer. It is written in Blood and uses the same engine and database as the commands.
+`logforge serve` answers requests from programs and browsers on the same computer. It is written in Blood and uses the same engine and database as the commands. The [dashboard](DASHBOARD.md) at `http://127.0.0.1:8471/` is one of its clients.
 
 ```sh
 logforge serve --watch /var/log/app.log --import-dir ~/logs
@@ -28,7 +28,7 @@ A machine-readable description is at `/api/openapi.json` (OpenAPI 3.1). It is ma
 |---|---|
 | `GET /api/health` | Whether the server and its database work |
 | `GET /api/logs` | [Entries](#entries) with filters, sorting and pages |
-| `GET /api/logs/search` | The same, for entries that contain a text |
+| `GET /api/logs/search` | The same, chosen by a text |
 | `GET /api/logs/{id}` | One entry with its original text |
 | `GET /api/logs/export` | Entries as a JSON Lines, CSV or text file |
 | `POST /api/logs/upload` | [Store a log](#upload-a-log) that is sent as the body |
@@ -122,7 +122,7 @@ These choose by text, everywhere but in `/api/logs`:
 
 | Parameter | Keeps entries |
 |---|---|
-| `q` | With this text. Repeat to require several. `/api/logs/search` needs `q` or `any` |
+| `q` | With this text. Repeat to require several. `/api/logs/search` needs `q`, `any` or `exclude` |
 | `any` | With at least one of these texts |
 | `exclude` | Without this text |
 | `mode` | How texts are meant: `text` (default), `word` or `regex` |
@@ -217,13 +217,14 @@ curl --data-binary @app.log 'http://127.0.0.1:8471/api/logs/upload?name=app.log'
 
 ## Statistics
 
-`GET /api/stats` analyses the entries that the [filters](#filters) choose.
+`GET /api/stats` analyses the entries that the [filters](#filters) choose, including those by text.
 
 | Parameter | Meaning |
 |---|---|
 | `detail` | `totals` gives the totals of everything only, at once and without filters. `full` is the default |
 | `top` | Length of each ranking, 1 to 100. 10 without it |
 | `interval` | Seconds in one step of the timeline. 0 (default) chooses |
+| `steps` | For a chart: steps are made longer until at most this many lie between the first and the last entry, counting empty ones. 1 to 1,000. Without it, or with 0, only the steps with entries are limited, to 1,000 |
 
 ```json
 {
@@ -258,7 +259,7 @@ curl -d '{"name": "Errors in January", "level": "ERROR", "from": "2026-01-01", "
 {"id": 1, "name": "Errors in January", "created": "2026-12-29T16:56:04.179415011Z", "source": "all stored entries; ERROR and above; from 2026-01-01; to 2026-01-31", "entries": 7, "errors": 7}
 ```
 
-Other fields are `datasets`, `severity`, `service`, `source`, `category` and `q` (lists), `zone`, `request_id`, `top` and `interval`, with the meaning of the parameters above. Secrets are always hidden in saved reports.
+Other fields are `datasets`, `severity`, `service`, `source`, `category` and `q` (lists), `zone`, `request_id`, `top`, `interval` and `steps`, with the meaning of the parameters above. Secrets are always hidden in saved reports.
 
 `GET /api/reports/{id}` returns `info`, as above, and `analysis` with the whole report. `/export` takes `format`: `json` (default), `csv` (the error groups), `html` or `text`. `DELETE` answers 204.
 
@@ -343,7 +344,9 @@ What protects the logs now:
 - It refuses requests whose `Origin` or `Sec-Fetch-Site` shows that they come from another page. It sends no CORS permission, so other pages can neither read nor change anything.
 - Files can only be read from the import folder. Uploads never become files.
 - Errors never contain paths of this computer, SQL or internal details.
-- Answers forbid caching, framing and content sniffing.
+- Answers forbid caching, framing and content sniffing. Only the files of the dashboard may be kept by the browser, which asks each time whether they changed.
+- The dashboard's `Content-Security-Policy` allows files and requests of this server only. It forbids scripts and styles inside a page, and HTML made from text, so an entry of a log cannot run anything.
+- A link on another page may open the dashboard, but that page learns nothing from it. It cannot put the dashboard in a frame.
 
 What it does not protect against: **every program and every user of the same computer can use it**, because there are no accounts. Don't run it on a computer that you share with people who may not see the logs.
 

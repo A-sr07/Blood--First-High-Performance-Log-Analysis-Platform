@@ -4,6 +4,9 @@
 
 ### Added
 
+- A dashboard at the address of `logforge serve`: overview, explorer, errors, live view, datasets and reports, for desktops, tablets and phones. Its files are a part of the program.
+- `steps` in statistics and reports, which fits a timeline to a chart, and filters by text in `/api/stats`.
+- `logforge-bench pack`, a browser test with independent counts, and a generator of invented logs with incidents.
 - `logforge serve`, an HTTP server in Blood that listens on this computer only: 23 endpoints for entries, search, errors, statistics, services, reports and datasets, with filters, sorting, pages, exports and an OpenAPI document.
 - Uploads over HTTP that are recognised when they are sent again, and imports from a folder that the user names.
 - Live events for new entries, datasets, watched files and bursts of errors, which continue after a lost connection.
@@ -28,6 +31,11 @@
 - Sixteen tested examples of Blood fundamentals.
 - Capability tests for the regex, gzip, SQLite, HTTP and file-watching packages.
 - Compatibility report, architecture draft, development guide and progress record.
+
+### Changed
+
+- `/api/logs/search` also accepts `exclude` alone.
+- `logforge serve` prints the address of the dashboard and no longer that of the API.
 
 ### Fixed
 

@@ -13,7 +13,7 @@
 | `compare OLD NEW` | Show errors that are new, changed or gone |
 | `import FILES` | Store entries in the database |
 | `sessions`, `groups`, `reports` | List what is stored: imports and watches, errors, saved reports |
-| `serve` | Answer HTTP requests from programs and browsers on this computer |
+| `serve` | Show the dashboard and answer HTTP requests on this computer |
 | `db COMMAND` | Look after the database: size, checks, text index, retention, backup and restore |
 | `version`, `help` | Print the version, or help |
 
@@ -116,7 +116,7 @@ When a file is renamed or deleted, the rest of it is still read. When a file is 
 logforge serve --watch app.log
 ```
 
-Offers the database at `http://127.0.0.1:8471/api/` until Ctrl+C. `--watch` also follows a file, as `watch --store` does. [The HTTP API](API.md) lists all options and addresses. The server cannot be reached from other computers.
+Shows the database at `http://127.0.0.1:8471/`, and offers it to programs under `/api/`, until Ctrl+C. `--watch` also follows a file, as `watch --store` does. [The dashboard](DASHBOARD.md) explains the pages, and [the HTTP API](API.md) lists all options and addresses. The server cannot be reached from other computers.
 
 ## Large files
 
