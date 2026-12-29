@@ -68,6 +68,11 @@ priv struct Piece {
     id: Option<FileId>
 }
 
+/// The size of a file, or of the file that a link leads to, and 0 when there is none.
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok().map({ move s => s.len }) ?? 0
+}
+
 /// Opens a file without waiting for the writer of a named pipe, which is then refused.
 priv fn open_file(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { FileError } {
     let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => fail io_error(path, e) }

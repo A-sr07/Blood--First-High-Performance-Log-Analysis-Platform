@@ -82,6 +82,9 @@ check "every entry is stored once, in order" yes "$(cmp -s part.log back.log && 
 check "the database is sound after that" 0 $?
 check "only its owner can read the database" "600 700" "$(stat -c %a data/l.db data | xargs)"
 
+mkdir links; ln -s ../data/l.db links/l.db
+check "the database can be a link" 300000 "$("$bin" db info --json --db links/l.db | sed -n 's/^ *"entries": \([0-9]*\).*/\1/p')"
+
 "$bin" db delete 1 2 3 > out; echo "2026-01-02T10:00:00Z INFO [api] zero" > live.log
 start watch live.log --store --every 20 -q > out 2> err
 sleep 0.4; for i in 1 2 3 4 5; do echo "2026-01-02T10:00:0${i}Z INFO [api] live $i" >> live.log; sleep 0.05; done
@@ -108,6 +111,8 @@ check "a full disk during import exits 1" 1 "$(cat code)"
 check "the import finishes once there is room" 0 $?
 "$bin" db check --db small.db > out
 check "a full disk does no damage" 0 $?
+"$bin" db prune --entries 120000 --db small.db > out
+check "db prune keeps the newest entries" yes "$(tail -n 120000 part.log > back.log; "$bin" filter --stored --db small.db | cmp -s - back.log && "$bin" db check --db small.db > out && echo yes)"
 "$bin" db backup /dev/full > out 2> err
 check "a backup never overwrites anything" 2 $?
 unset LOGFORGE_DB

@@ -61,7 +61,7 @@ pub fn check(tick: logforge.ingest.Progress -> bool) -> Vec<str> needs { sql.Db,
     // `NULL NOT IN` an empty table is true in SQL, so rows without a reference are left out by name.
     let lost = count_of(sql"SELECT (SELECT count(*) FROM files WHERE session_id NOT IN (SELECT id FROM sessions)) + (SELECT count(*) FROM records WHERE file_id NOT IN (SELECT id FROM files)) + (SELECT count(*) FROM records WHERE service_id IS NOT NULL AND service_id NOT IN (SELECT id FROM services)) + (SELECT count(*) FROM records WHERE group_id IS NOT NULL AND group_id NOT IN (SELECT id FROM error_groups))")?
     if lost > 0 { out.push("$lost rows belong to something that no longer exists") }
-    let wrong = count_of(sql"SELECT count(*) FROM files f LEFT JOIN (SELECT file_id, count(*) AS n, sum(severity >= 6) AS e, sum(severity = 5) AS w FROM records GROUP BY file_id) r ON r.file_id = f.id WHERE f.stored != coalesce(r.n, 0) OR f.errors != coalesce(r.e, 0) OR f.warnings != coalesce(r.w, 0)")?
+    let wrong = count_of(sql"SELECT count(*) FROM files f LEFT JOIN (SELECT file_id, count(*) AS n, sum(severity >= 6) AS e, sum(severity = 5) AS w, min(id) AS low, max(id) AS high FROM records GROUP BY file_id) r ON r.file_id = f.id WHERE r.low < coalesce(f.first_id, r.low + 1) OR r.high > coalesce(f.last_id, 0) OR f.stored != coalesce(r.n, 0) OR f.errors != coalesce(r.e, 0) OR f.warnings != coalesce(r.w, 0)")?
     if wrong > 0 { out.push("the counts of $wrong files are wrong") }
     try { let _ = scan(Selection { index: .Never }, { _ => true }, tick)? } catch {
         StoreError.Damaged => out.push("an entry cannot be read back")
@@ -71,8 +71,8 @@ pub fn check(tick: logforge.ingest.Progress -> bool) -> Vec<str> needs { sql.Db,
     out
 }
 
-/// Entries that one transaction deletes.
-priv const DELETE_STEP: i64 = 20_000
+/// Ids that one transaction goes through to delete records.
+priv const DELETE_STEP: i64 = 50_000
 
 @derive(sql.Row)
 priv struct Removed { file_id: i64, n: i64, e: i64, w: i64 }
@@ -91,9 +91,22 @@ priv fn delete_records(which: sql.Query) -> u64 needs { sql.Db } fails { sql.Err
     total
 }
 
-priv fn delete_step(which: sql.Query) -> u64 needs { sql.Db } fails { StoreError } {
-    try { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { delete_records(which)? } }? } catch { e => fail from_sql(e) }
+/// Deletes the records that meet the condition from `low` to `high`, step by step, and adds their
+/// number to `progress`. Returns false when `tick` stopped it.
+priv fn delete_between(low: i64, high: i64, which: sql.Query, mut progress: logforge.ingest.Progress, tick: logforge.ingest.Progress -> bool) -> bool needs { sql.Db } fails { StoreError } {
+    let last = low - 1
+    while last < high {
+        let end = std.num.min(last + DELETE_STEP, high)
+        let part = sql"id > $last AND id <= $end AND ($which)"
+        progress.bytes += try { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { delete_records(part)? } }? } catch { e => fail from_sql(e) }
+        if !tick(progress) { return false }
+        last = end
+    }
+    true
 }
+
+@derive(sql.Row)
+priv struct Extent { id: i64, first_id: i64, last_id: i64 }
 
 /// Deletes a session with its files and entries. Returns the number of entries. When `tick` stops
 /// it, the session remains with the entries that are left, and can be deleted again.
@@ -102,14 +115,11 @@ pub fn delete_session(id: i64, tick: logforge.ingest.Progress -> bool) -> u64 ne
     // From now on, these files no longer count as imported.
     let _ = lift(try sql"UPDATE files SET digest = NULL WHERE session_id = $id".exec())?
     let progress = logforge.ingest.Progress { bytes: 0, total: count_of(sql"SELECT coalesce(sum(stored), 0) FROM files WHERE session_id = $id")?.to_u64() }
-    for file in lift(try sql"SELECT id FROM files WHERE session_id = $id".query_as<Id>())? {
-        loop {
-            let n = delete_step(sql"id IN (SELECT id FROM records WHERE file_id = ${file.id} LIMIT $DELETE_STEP)")?
-            if n == 0 { break }
-            progress.bytes += n
-            if !tick(progress) { return progress.bytes }
-        }
+    for f in lift(try sql"SELECT id, first_id, last_id FROM files WHERE session_id = $id AND first_id IS NOT NULL".query_as<Extent>())? {
+        if !delete_between(f.first_id, f.last_id, sql"+file_id = ${f.id}", mut progress, tick)? { return progress.bytes }
     }
+    // Entries that a running watch has added in the meantime go together with the session.
+    lift(try index_is_stale())?
     let _ = lift(try sql"DELETE FROM sessions WHERE id = $id".exec())?
     remove_unused()?
     progress.bytes
@@ -159,18 +169,34 @@ pub fn set_retention(r: Retention) needs { sql.Db } fails { StoreError } {
 
 priv const DAY: i64 = 86_400_000_000_000
 
+/// The record that `newer` others were stored after. Counting in steps keeps memory small, because
+/// SQLite's Blood package collects everything that `OFFSET` skips.
+fn nth_newest(newer: i64, step: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let first = sql"SELECT id FROM records ORDER BY id LIMIT 1".scalar_opt<i64>()? ?? 1
+    let high = last_record()?
+    let left = newer
+    while high >= first {
+        let low = high - step
+        let n = sql"SELECT count(*) FROM records WHERE id > $low AND id <= $high".scalar<i64>()?
+        if n > left { return sql"SELECT id FROM records WHERE id > $low AND id <= $high ORDER BY id DESC LIMIT 1 OFFSET $left".scalar_opt<i64>()? }
+        left -= n
+        high = low
+    }
+    .None
+}
+
 /// Conditions that describe the records a retention rule removes.
 priv fn expired(r: Retention) -> Vec<sql.Query> needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let out: Vec<sql.Query> = []
     if r.days is .Some(days) {
         if days < 1 || days > 36_500 { fail StoreError.Refused { reason: "keep between 1 and 36500 days" } }
         let limit = now_ns() - days * DAY
-        out.push(sql"time_ns < $limit")
-        out.push(sql"time_ns IS NULL AND file_id IN (SELECT f.id FROM files f JOIN sessions s ON s.id = f.session_id WHERE s.started_ns < $limit)")
+        out.push(sql"+time_ns < $limit")
+        out.push(sql"+time_ns IS NULL AND +file_id IN (SELECT f.id FROM files f JOIN sessions s ON s.id = f.session_id WHERE s.started_ns < $limit)")
     }
     if r.entries is .Some(n) {
         if n < 1 { fail StoreError.Refused { reason: "keep at least 1 entry" } }
-        if lift(try sql"SELECT id FROM records ORDER BY id DESC LIMIT 1 OFFSET $n".scalar_opt<i64>())? is .Some(id) { out.push(sql"id <= $id") }
+        if lift(try nth_newest(n, DELETE_STEP))? is .Some(id) { out.push(sql"id <= $id") }
     }
     out
 }
@@ -179,23 +205,23 @@ priv fn expired(r: Retention) -> Vec<sql.Query> needs { sql.Db, std.sys.Clock } 
 pub fn count_expired(r: Retention) -> u64 needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let parts = expired(r)?
     if parts.is_empty() { return 0 }
+    count_of(sql"SELECT count(*) FROM records WHERE ${any_of(parts)}")?.to_u64()
+}
+
+priv fn any_of(parts: Vec<sql.Query>) -> sql.Query {
     let any = sql"0"
     for p in parts { any = sql"$any OR ($p)" }
-    count_of(sql"SELECT count(*) FROM records WHERE $any")?.to_u64()
+    any
 }
 
 /// Deletes the entries that a retention rule does not keep and returns their number. Sessions and
 /// files stay in the history, so that the same files are not imported again.
 pub fn prune(r: Retention, tick: logforge.ingest.Progress -> bool) -> u64 needs { sql.Db, std.sys.Clock } fails { StoreError } {
     let progress = logforge.ingest.Progress { bytes: 0, total: 0 }
-    for p in expired(r)? {
-        loop {
-            let n = delete_step(sql"id IN (SELECT id FROM records WHERE $p LIMIT $DELETE_STEP)")?
-            if n == 0 { break }
-            progress.bytes += n
-            if !tick(progress) { return progress.bytes }
-        }
-    }
+    let parts = expired(r)?
+    if parts.is_empty() { return 0 }
+    let first = lift(try sql"SELECT id FROM records ORDER BY id LIMIT 1".scalar_opt<i64>())? ?? 1
+    if !delete_between(first, lift(try last_record())?, any_of(parts), mut progress, tick)? { return progress.bytes }
     if progress.bytes > 0 { remove_unused()? }
     progress.bytes
 }
@@ -319,21 +345,21 @@ pub enum Restored {
 /// `replace`, and is kept beside it. The database must not be open.
 pub fn restore(source: str, path: str, replace: bool, tick: logforge.ingest.Progress -> bool) -> Restored needs { std.sys.Fs, std.sys.Clock } fails { StoreError, std.sys.IoError } {
     if !std.sys.Fs.exists(source)? { fail std.sys.IoError { kind: .NotFound, path: source.clone() } }
-    let size = std.sys.Fs.stat(source)?.len
-    if size == 0 { fail StoreError.Refused { reason: "$source is empty" } }
-    if ((try std.sys.Fs.stat("$source-wal")).ok().map({ move s => s.len }) ?? 0) > 0 {
+    let from = std.sys.Fs.resolve(source)?
+    if logforge.ingest.file_size(from) == 0 { fail StoreError.Refused { reason: "$source is empty" } }
+    if logforge.ingest.file_size("$from-wal") > 0 {
         fail StoreError.Refused { reason: "$source is in use or was not closed; make a copy of it with logforge db backup" }
     }
     let old = std.sys.Fs.exists(path)?
     if old {
-        if std.sys.Fs.resolve(source)? == std.sys.Fs.resolve(path)? { fail StoreError.Refused { reason: "that is the database itself" } }
+        if from == std.sys.Fs.resolve(path)? { fail StoreError.Refused { reason: "that is the database itself" } }
         if !replace { fail StoreError.Refused { reason: "$path exists; --replace puts the backup in its place and keeps the old one" } }
     }
     let partial = "$path.logforge-partial"
     remove_all(partial)
     errdefer remove_all(partial)
     if !old && create(path)? { std.sys.Fs.remove(path)? }
-    if !copy_private(source, partial, tick)? {
+    if !copy_private(from, partial, tick)? {
         remove_all(partial)
         return .Stopped
     }

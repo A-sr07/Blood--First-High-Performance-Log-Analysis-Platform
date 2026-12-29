@@ -216,7 +216,7 @@ priv fn rule_text(r: logforge.store.Retention) -> str {
 fn info_text(path: str, i: logforge.store.Info) -> str {
     let out = "Database:     $path\n"
     out.push("Size:         ${logforge.engine.render.size(std.num.max(i.bytes, 0).to_u64())}, of which ${logforge.engine.render.size(std.num.max(i.free_bytes, 0).to_u64())} are unused\n")
-    out.push("Entries:      ${amount(i.entries)} in ${amount(i.sessions)} sessions and ${amount(i.files)} files\n")
+    out.push("Entries:      ${amount(i.entries)} in ${logforge.engine.render.plural(i.sessions.to_u64(), "session")} and ${logforge.engine.render.plural(i.files.to_u64(), "file")}\n")
     out.push("Time:         ${time_of(i.oldest_ns)} to ${time_of(i.newest_ns)}\n")
     out.push("Services:     ${amount(i.services)}\n")
     out.push("Error groups: ${amount(i.error_groups)}\n")

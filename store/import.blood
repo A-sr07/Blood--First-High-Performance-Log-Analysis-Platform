@@ -80,9 +80,17 @@ pub fn add_file(session: i64, path: str) -> i64 needs { sql.Db } fails { StoreEr
     lift(try sql"INSERT INTO files(session_id, path) VALUES($session, $path) RETURNING id".returning_one<Id>())?.id
 }
 
-/// Adds to the counts of a file.
+/// The highest id of a record, or 0. SQLite's Blood package reads a whole table for `max(id)`.
+fn last_record() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT id FROM records ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? 0 }
+
+/// Adds to the counts of a file what was written in this transaction. Nobody else writes meanwhile,
+/// so the last ids are ours. All records of the file lie between `first_id` and `last_id`.
 fn count_written(file: i64, entries: u64, w: Written) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE files SET entries = entries + ${entries.to_i64()}, stored = stored + ${w.stored.to_i64()}, errors = errors + ${w.errors.to_i64()}, warnings = warnings + ${w.warnings.to_i64()} WHERE id = $file".exec()?
+    if w.stored > 0 {
+        let last = last_record()?
+        let _ = sql"UPDATE files SET first_id = coalesce(first_id, ${last - w.stored.to_i64() + 1}), last_id = $last WHERE id = $file".exec()?
+    }
 }
 
 /// Stores one record by itself. Meant for occasional entries; use [[Recorder]] or [[import_files]]
@@ -264,10 +272,7 @@ priv fn read_batch(mut l: Loader, mut source: logforge.ingest.Source, mut parser
                 // An entry that belongs to the earlier import is not part of this tail. If there is
                 // nothing else, that import remains the one to continue.
                 if l.after_known is .Some(p) { place = if tail_entries > 0 { .Some(p) } else { .None } }
-                if last.stored > 0 {
-                    // Nobody else writes during this transaction, so the last ids are ours.
-                    tail_id = .Some(sql"SELECT max(id) FROM records".scalar<i64>()? - last.stored.to_i64() + 1)
-                }
+                if last.stored > 0 { tail_id = .Some(last_record()? - last.stored.to_i64() + 1) }
             }
             break
         }
@@ -308,7 +313,7 @@ pub fn import_files(paths: [str], filter: logforge.engine.filter.Condition, opti
     let recorder = Recorder.new()?
     let result = ImportResult { session: .None, files: [], stored: 0, interrupted: false, input: logforge.engine.parse.ParseStats {}, elapsed_ms: 0 }
     let progress = logforge.ingest.Progress { bytes: 0, total: 0 }
-    for p in paths { progress.total += file_size(p) }
+    for p in paths { progress.total += logforge.ingest.file_size(p) }
     for path in paths {
         if result.interrupted { break }
         let f = FileImport { path: path.clone(), outcome: .Imported, entries: 0, stored: 0, earlier_session: .None, error: .None }
@@ -323,10 +328,8 @@ pub fn import_files(paths: [str], filter: logforge.engine.filter.Condition, opti
     result
 }
 
-priv fn file_size(path: str) -> u64 needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok().map({ move s => s.len }) ?? 0 }
-
 priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options: ImportOptions, mut parser: logforge.engine.parse.Parser, mut recorder: Recorder, mut result: ImportResult, mut f: FileImport, mut progress: logforge.ingest.Progress, tick: logforge.ingest.Progress -> bool) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let size = file_size(path)
+    let size = logforge.ingest.file_size(path)
     let hashing = Hashing { state: std.hash.Blake3.new(), at: 0, head: std.hash.Blake3.new(), head_bytes: 0 }
     let from: u64 = 0
     let line: u64 = 1

@@ -129,7 +129,7 @@ fn records_command(files: Vec<str>, query: Option<str>, args: RecordArgs, screen
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer close_signals(move signals)
         let total: u64 = 0
-        for f in files { total += (try std.sys.Fs.stat(f)).ok().map({ move s => s.len }) ?? 0 }
+        for f in files { total += logforge.ingest.file_size(f) }
         let progress = logforge.ingest.Progress { bytes: 0, total }
         for f in files {
             if interrupted || writer.count >= limit || out.error is .Some(_) { break }

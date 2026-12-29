@@ -113,14 +113,14 @@ test "the index is built in steps, brought up to date and removed" {
 }
 
 priv fn words_of(text: str, kind: logforge.engine.search.Match) -> str {
-    index_query(logforge.engine.filter.FilterSpec { text: logforge.engine.search.SearchSpec { all: [logforge.engine.search.Term { text: text.clone(), kind }] } }, true)
+    std.text.join(index_words(logforge.engine.filter.FilterSpec { text: logforge.engine.search.SearchSpec { all: [logforge.engine.search.Term { text: text.clone(), kind }] } }, true), " ")
 }
 
 test "only words that the index certainly has are looked up" {
     assert words_of("foo", .Contains) == ""
-    assert words_of("connection to db", .Contains) == "\"to\" AND \"db\"*"
-    assert words_of("foo bar", .Word) == "\"foo\" AND \"bar\""
+    assert words_of("connection to db", .Contains) == "\"to\" \"db\"*"
+    assert words_of("foo bar", .Word) == "\"foo\" \"bar\""
     assert words_of("caf\u{e9} x", .Word) == "\"x\""
     assert words_of("a.*b", .Regex) == ""
-    assert index_query(logforge.engine.filter.FilterSpec { request_id: .Some("req-7") }, false) == "\"req\" AND \"7\""
+    assert index_words(logforge.engine.filter.FilterSpec { request_id: .Some("req-7") }, false) == ["\"req\"", "\"7\""]
 }

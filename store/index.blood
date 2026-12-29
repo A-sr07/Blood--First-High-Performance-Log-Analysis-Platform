@@ -22,7 +22,7 @@ pub fn build_index(tick: logforge.ingest.Progress -> bool) -> u64 needs { sql.Db
         lift(try set_setting("indexed_to", .Some(0)))?
     }
     let last = lift(try indexed_to())?
-    let high = lift(try sql"SELECT max(id) FROM records".scalar_opt<i64>())? ?? 0
+    let high = lift(try last_record())?
     let progress = logforge.ingest.Progress { bytes: 0, total: std.num.max(high - last, 0).to_u64() }
     let added: u64 = 0
     while last < high {
@@ -56,27 +56,47 @@ fn index_is_stale() needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT OR IGNORE INTO settings(name, value) SELECT ${"index_stale"}, 1 FROM settings WHERE name = ${"indexed_to"}".exec()?
 }
 
-/// Whether `words` occur in at most `limit` records.
-fn matches_at_most(words: str, limit: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT count(*) FROM (SELECT rowid FROM search WHERE search MATCH $words LIMIT ${limit + 1})".scalar<i64>()? <= limit
+/// The word that the fewest records have, if that is at most `limit`. The engine checks the others.
+///
+/// Each word is looked up by itself: for several words at once, SQLite's Blood package collects all
+/// records with each of them first, and fails when those need more than 128 MB.
+fn rarest_word(words: Vec<str>, limit: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let out: Option<str> = .None
+    let most = limit
+    for w in words {
+        let n = sql"SELECT count(*) FROM (SELECT rowid FROM search WHERE search MATCH $w LIMIT ${most + 1})".scalar<i64>()?
+        if n <= most {
+            out = .Some(w.clone())
+            most = n - 1
+        }
+        if n == 0 { break }
+    }
+    out
+}
+
+/// The first `limit` records with the word, after `last` and up to `end`.
+fn records_with(word: str, last: i64, end: i64, limit: u64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for r in sql"SELECT rowid AS id FROM search WHERE search MATCH $word AND rowid > $last AND rowid <= $end ORDER BY rowid LIMIT ${limit.to_i64()}".query_as<Id>()? { out.push(r.id) }
+    out
 }
 
 @inline
 priv fn token_byte(c: u8) -> bool { c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'z' }
 
-/// An index query that finds every record the filters can match, and possibly more. Empty when the
-/// index cannot help.
+/// Words for the index that every record has which the filters can match. Empty when the index
+/// cannot help.
 ///
 /// The index knows whole words. A word inside a longer search text is certainly a whole word of the
 /// record too. The first one may be the end of a longer word, which the index cannot find, and the
 /// last one may be the start of one. With whole-word search, all of them count, unless the index can
 /// have a whole word as a part of a longer one. Around a request identifier there is always
 /// punctuation, or it would have been read as a part of it.
-fn index_query(spec: logforge.engine.filter.FilterSpec, whole_words: bool) -> str {
+fn index_words(spec: logforge.engine.filter.FilterSpec, whole_words: bool) -> Vec<str> {
     let out: Vec<str> = []
     for t in spec.text.all { if !(t.kind is .Regex) { push_words(mut out, t.text, whole_words && t.kind is .Word | .Exact) } }
     if spec.request_id is .Some(id) { push_words(mut out, id, true) }
-    std.text.join(out, " AND ")
+    out
 }
 
 /// Only plain ASCII words are used, because the index and the engine compare other letters
@@ -94,7 +114,8 @@ priv fn push_words(mut out: Vec<str>, text: str, whole: bool) {
         let clear_start = if from == 0 { whole } else { d[from - 1] < 128 }
         let clear_end = if i == d.len() { whole } else { d[i] < 128 }
         if clear_start && (clear_end || i == d.len()) {
-            out.push(if clear_end { "\"${text[from..i]}\"" } else { "\"${text[from..i]}\"*" })
+            let word = if clear_end { "\"${text[from..i]}\"" } else { "\"${text[from..i]}\"*" }
+            if !out.contains(word) { out.push(move word) }
         }
     }
 }

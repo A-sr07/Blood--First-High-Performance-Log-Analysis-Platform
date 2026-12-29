@@ -151,3 +151,17 @@ test "info and check describe the database" {
         assert check(go)?.len() == 2
     }
 }
+
+test "the entry to keep up to is found in steps, across gaps" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        assert nth_newest(0, 3)? is .None
+        std.sys.write_text("a.log", "INFO 1\nINFO 2\nINFO 3\nINFO 4\nINFO 5\nINFO 6\nINFO 7\nINFO 8\nINFO 9\n")?
+        let _ = load("a.log", options())?
+        let _ = sql"DELETE FROM records WHERE id IN (1, 4, 5, 6)".exec()?
+        for step in 1i64..12 {
+            for (newer, id) in [(0i64, 9i64), (1, 8), (2, 7), (3, 3), (4, 2)] { assert nth_newest(newer, step)? == .Some(id) }
+            assert nth_newest(5, step)? is .None
+        }
+    }
+}

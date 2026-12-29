@@ -58,7 +58,13 @@ enum Access {
     Create
 }
 
-fn database_path(given: Option<str>) -> str needs { std.sys.Env } fails { BadOption } {
+/// The file that the user means. A link is followed, because SQLite keeps more files beside it.
+fn database_path(given: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { BadOption, std.sys.IoError } {
+    let path = named_database(given)?
+    if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path }
+}
+
+priv fn named_database(given: Option<str>) -> str needs { std.sys.Env } fails { BadOption } {
     if given is .Some(p) {
         if p.is_empty() { fail bad("--db", "", "name a file") }
         return p.clone()

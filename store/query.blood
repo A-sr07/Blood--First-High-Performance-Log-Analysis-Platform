@@ -47,8 +47,6 @@ priv struct Bounds { low: Option<i64>, high: Option<i64> }
 /// let the caller stop soon.
 priv const PAGE: u64 = 1_000
 priv const STEP: i64 = 50_000
-/// With the text index a query passes over most ids, so its steps are longer.
-priv const INDEX_STEP: i64 = 200_000
 
 /// Text that is matched by at most this share of the records is looked up in the index: one in 20.
 priv const RARE: i64 = 20
@@ -105,9 +103,8 @@ priv fn conditions(sel: Selection, files: Vec<StoredFile>) -> Option<Vec<sql.Que
 
 /// The ids between which all wanted records lie.
 priv fn bounds(sel: Selection, files: Vec<StoredFile>) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
-    let all = sql"SELECT min(id) AS low, max(id) AS high FROM records".query_one<Bounds>()?
-    let low = all.low ?? 1
-    let high = all.high ?? 0
+    let low = sql"SELECT id FROM records ORDER BY id LIMIT 1".scalar_opt<i64>()? ?? 1
+    let high = last_record()?
     let spec = sel.spec
     if spec.from is .Some(_) || spec.to is .Some(_) {
         let from = match spec.from { .Some(t) => t.ns, .None => std.i64.MIN }
@@ -119,16 +116,12 @@ priv fn bounds(sel: Selection, files: Vec<StoredFile>) -> (i64, i64) needs { sql
             high = std.num.min(high, b.high ?? 0)
         }
     }
-    if !sel.sessions.is_empty() && files.len() <= MAX_NAMED {
-        let least = std.i64.MAX
-        let most: i64 = 0
-        for f in files {
-            let b = sql"SELECT min(id) AS low, max(id) AS high FROM records WHERE file_id = ${f.id}".query_one<Bounds>()?
-            if b.low is .Some(x) { least = std.num.min(least, x) }
-            if b.high is .Some(x) { most = std.num.max(most, x) }
-        }
-        low = std.num.max(low, least)
-        high = std.num.min(high, most)
+    if !(sel.sessions.is_empty() && spec.sources.is_empty()) && files.len() <= MAX_NAMED {
+        let ids: Vec<i64> = []
+        for f in files { ids.push(f.id) }
+        let b = sql"SELECT min(first_id) AS low, max(last_id) AS high FROM files WHERE id IN ${sql.list(ids)}".query_one<Bounds>()?
+        low = std.num.max(low, b.low ?? 1)
+        high = std.num.min(high, b.high ?? 0)
     }
     (low, high)
 }
@@ -147,9 +140,12 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
     if out.files.is_empty() { return out }
     let (low, high) = lift(try bounds(sel, out.files))?
     let indexed: i64 = 0
-    let words = if sel.index is .Never || sel.redact is .Some(_) { "" } else { index_query(sel.spec, lift(try setting("index_has_private_use"))? is .None) }
+    let words = if sel.index is .Never || sel.redact is .Some(_) { [] } else { index_words(sel.spec, lift(try setting("index_has_private_use"))? is .None) }
     if !words.is_empty() { indexed = lift(try indexed_to())? }
-    if indexed >= low && sel.index is .Auto && !lift(try matches_at_most(words, indexed / RARE))? { indexed = 0 }
+    let word: Option<str> = .None
+    if indexed >= low && (high - low > STEP || sel.index is .Always) {
+        word = lift(try rarest_word(words, if sel.index is .Auto { indexed / RARE } else { indexed }))?
+    }
 
     let rec = logforge.engine.LogRecord.new()
     let redactor: Vec<logforge.engine.redact.Redactor> = []
@@ -157,12 +153,19 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
     let progress = logforge.ingest.Progress { bytes: 0, total: std.num.max(high - low + 1, 0).to_u64() }
     let last = low - 1
     while last < high {
-        let by_index = last < indexed
-        let end = std.num.min(last + (if by_index { INDEX_STEP } else { STEP }), high)
-        if by_index { end = std.num.min(end, indexed) }
+        let end = std.num.min(last + STEP, high)
         let where = sql"id > $last AND id <= $end"
+        if word is .Some(w) && last < indexed {
+            // The index says which records come next.
+            let ids = lift(try records_with(w, last, std.num.min(indexed, high), PAGE))?
+            end = if ids.len() == PAGE { ids[PAGE - 1] } else { std.num.min(indexed, high) }
+            if ids.is_empty() {
+                last = end
+                continue
+            }
+            where = sql"id IN ${sql.list(ids)}"
+        }
         for p in parts { where = sql"$where AND $p" }
-        if by_index { where = sql"$where AND id IN (SELECT rowid FROM search WHERE search MATCH $words AND rowid > $last AND rowid <= $end)" }
         let page = lift(try sql"SELECT id, file_id, line, time_ns, severity, raw, decoded, layout FROM records WHERE $where ORDER BY id LIMIT ${PAGE.to_i64()}".query_as<Found>())?
         for r in page {
             let .Some(i) = place.lookup(r.file_id) else { continue }

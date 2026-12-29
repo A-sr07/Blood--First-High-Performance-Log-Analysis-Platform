@@ -32,6 +32,9 @@ test "entries survive closing the file, which only its owner can read" {
         provide { sql.sqlite.Open(path, trusted: false) } {
             prepare()?
             assert load(dir.join("a.log")?, options())?.files[0].outcome is .Known
+            // Logs that rotate are often reached through a link.
+            std.sys.Fs.symlink("a.log", dir.join("current.log")?)?
+            assert load(dir.join("current.log")?, options())?.files[0].outcome is .Known
             assert info()?.bytes > 0 && check(go)?.is_empty()
         }
     }
@@ -59,7 +62,8 @@ test "a backup can be made while the database is open and put back later" {
         assert restore(copy, path, true, { _ => false })? is .Stopped
         assert restore(copy, path, true, go)? == Restored.Replaced { kept: "$path.before-restore" } && stored_at(path)? == "1:INFO one|2:ERROR two"
         assert stored_at("$path.before-restore")? == ""
-        assert restore(copy, dir.join("new/other.db")?, false, go)? is .Created
+        std.sys.Fs.symlink("copy.db", dir.join("latest.db")?)?
+        assert restore(dir.join("latest.db")?, dir.join("new/other.db")?, false, go)? is .Created
         assert stored_at(dir.join("new/other.db")?)? == "1:INFO one|2:ERROR two"
         // A backup that was stopped leaves nothing behind.
         provide { sql.sqlite.Open(path, trusted: true) } { assert !backup(path, dir.join("half.db")?, { _ => false })? }
