@@ -163,6 +163,7 @@ test "filters and searches choose entries" {
         cases.push(("/api/logs/search?q=request%20%5B0-8%5D&mode=regex", [3]))
         cases.push(("/api/logs/search?any=memory&any=refused&exclude=10.0", [8]))
         cases.push(("/api/logs/search?q=Main.run", [2]))
+        cases.push(("/api/logs/search?exclude=time&exclude=started", [8, 4, 2]))
         cases.push(("/api/errors", [8, 7, 3, 2]))
         cases.push(("/api/errors?level=fatal", [8]))
         cases.push(("/api/errors?level=info&q=out", [8, 7, 3]))
@@ -200,6 +201,15 @@ test "statistics and rankings agree with the entries" {
         // The second time it is not computed again, until something changes.
         assert read<Stats>(board, "/api/stats")? == s
         assert read<Stats>(board, "/api/stats?level=error&dataset=2")?.report.map({ move r => r.entries }) == .Some(2)
+        // A text chooses the same entries as in a search.
+        assert read<Stats>(board, "/api/stats?q=TIMED%20out")?.report.map({ move r => r.entries }) == .Some(2)
+        assert read<Stats>(board, "/api/stats?any=memory&any=refused&exclude=10.0")?.report.map({ move r => r.entries }) == .Some(1)
+        assert read<Stats>(board, "/api/stats?q=request%20%5B0-8%5D&mode=regex")?.report.map({ move r => r.errors }) == .Some(1)
+        assert refused(get(board, "/api/stats?q=(&mode=regex"))? == "400 bad_search"
+        assert refused(get(board, "/api/stats?detail=totals&q=a"))? == "400 bad_parameter"
+        // From the first to the last entry is one day, which needs 25 steps of an hour. When that is too many, a step is longer.
+        assert report.interval_seconds < 3_600
+        assert read<Stats>(board, "/api/stats?steps=24")?.report.map({ move r => (r.interval_seconds, r.timeline.len()) }) == .Some((21_600, 2))
         assert read<Stats>(board, "/api/stats?detail=totals")? == Stats { totals: s.totals, report: .None, complete: true }
         assert refused(get(board, "/api/stats?detail=totals&level=error"))? == "400 bad_parameter"
         assert upload(board, "/api/logs/upload", "2026-02-01T00:00:00Z ERROR new\n").status == 201
@@ -327,11 +337,11 @@ test "wrong parameters are refused with their names" {
         logforge.store.prepare()?
         let board = Board.new()
         defer board.release()
-        for t in ["/api/logs?limit=0", "/api/logs?limit=1001", "/api/logs?cursor=x", "/api/logs?cursor=%C3%A9", "/api/logs?sort=entry&cursor=t1.1", "/api/logs?level=loud", "/api/logs?from=x", "/api/logs/search", "/api/logs/search?exclude=a", "/api/stats?top=0", "/api/services?limit=0", "/api/reports?cursor=-1", "/api/datasets?limit=5000"] {
+        for t in ["/api/logs?limit=0", "/api/logs?limit=1001", "/api/logs?cursor=x", "/api/logs?cursor=%C3%A9", "/api/logs?sort=entry&cursor=t1.1", "/api/logs?level=loud", "/api/logs?from=x", "/api/logs/search", "/api/logs/search?mode=word", "/api/stats?steps=1001", "/api/stats?top=0", "/api/services?limit=0", "/api/reports?cursor=-1", "/api/datasets?limit=5000"] {
             assert refused(get(board, t))? == "400 bad_parameter"
         }
         for t in ["/api/logs/search?q=(&mode=regex", "/api/logs/search?q=a&any=%5B&mode=regex"] { assert refused(get(board, t))? == "400 bad_search" }
-        for t in ["/api/logs?limit=-1", "/api/logs?limit=1e3", "/api/logs?sort=up", "/api/logs?dataset=x", "/api/logs?group=1.5", "/api/logs?limit=1&limit=2", "/api/logs?level=%FF", "/api/logs?level=%zz", "/api/logs/search?q=a&mode=magic", "/api/stats?detail=some"] { assert get(board, t).status == 400 }
+        for t in ["/api/logs?limit=-1", "/api/logs?limit=1e3", "/api/logs?sort=up", "/api/logs?dataset=x", "/api/logs?group=1.5", "/api/logs?limit=1&limit=2", "/api/logs?level=%FF", "/api/logs?level=%zz", "/api/logs/search?q=a&mode=magic", "/api/stats?detail=some", "/api/stats?steps=x"] { assert get(board, t).status == 400 }
         assert get(board, "/api/nothing").status == 404 && call(board, Settings {}, http.TestReq.delete("/api/logs")).status == 405
         // No body where none belongs.
         assert call(board, Settings {}, http.TestReq.get("/api/logs").body_text("x")).status == 413

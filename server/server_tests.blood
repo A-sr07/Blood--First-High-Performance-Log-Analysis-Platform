@@ -118,8 +118,12 @@ test "the server answers over a connection and says how to treat the answer" {
             assert content(fetch(port, "/api/logs")).contains("password=[redacted]")
             // Errors of every origin have one form, and all answers the same protection.
             let answers: Vec<(str, str, str)> = []
-            let add: (str, str, str) = ("404", "not_found", fetch(port, "/"))
+            let add: (str, str, str) = ("404", "not_found", fetch(port, "/assets/js/none.js"))
             answers.push(add)
+            answers.push(("404", "not_found", fetch(port, "/assets/")))
+            answers.push(("404", "not_found", fetch(port, "/index.html")))
+            answers.push(("405", "method_not_allowed", post(port, "/", "")))
+            answers.push(("403", "forbidden", ask(port, "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")))
             answers.push(("404", "not_found", fetch(port, "/api/../etc/passwd")))
             answers.push(("404", "not_found", fetch(port, "/api/logs/abc")))
             answers.push(("404", "no_entry", fetch(port, "/api/logs/2")))
@@ -139,6 +143,38 @@ test "the server answers over a connection and says how to treat the answer" {
             assert !health.contains("Access-Control-Allow")
             // The dataset is still there.
             assert content(fetch(port, "/api/datasets")).contains("\"id\":1")
+        })?
+    }
+}
+
+/// A request as a browser sends it when a page of another site causes it.
+priv fn from_elsewhere(target: str, mode: str, dest: str) -> str { "GET $target HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: $mode\r\nSec-Fetch-Dest: $dest\r\nConnection: close\r\n\r\n" }
+
+test "the dashboard is served from the program itself" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        serving("${dir.path()}/logs.db", settings(), { port =>
+            let page = fetch(port, "/")
+            assert status(page) == "200" && content(page).starts_with("<!doctype html>")
+            for h in ["Content-Type: text/html; charset=utf-8", "Cache-Control: no-cache", "X-Content-Type-Options: nosniff", "X-Frame-Options: DENY", "Content-Security-Policy: ${logforge.web.POLICY}"] { assert page.contains(h) }
+            // Every file arrives as it is, and only once if the browser keeps it.
+            for a in logforge.web.assets() {
+                let r = fetch(port, a.path)
+                assert status(r) == "200" || a.content_type.starts_with("font/")
+                let again = ask(port, "GET ${a.path} HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: ${a.etag}\r\nConnection: close\r\n\r\n")
+                assert status(again) == "304" && content(again).is_empty() && again.contains("ETag: ${a.etag}")
+            }
+            let old = ask(port, "GET / HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"1\"\r\nConnection: close\r\n\r\n")
+            assert status(old) == "200"
+            let head = ask(port, "HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            assert status(head) == "200" && content(head).is_empty()
+            // A link on another site may lead here, but such a site can neither load the files nor
+            // reach the logs.
+            assert status(ask(port, from_elsewhere("/", "navigate", "document"))) == "200"
+            for (target, mode, dest) in [("/", "navigate", "iframe"), ("/", "no-cors", "image"), ("/assets/js/main.js", "cors", "script"), ("/api/logs", "navigate", "document"), ("/api/stats", "cors", "empty")] {
+                assert status(ask(port, from_elsewhere(target, mode, dest))) == "403"
+            }
         })?
     }
 }

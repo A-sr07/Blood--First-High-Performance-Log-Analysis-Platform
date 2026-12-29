@@ -135,6 +135,9 @@ if command -v curl > /dev/null; then
     number=$(printf '%s' "$api" | sed 's/.*:\([0-9]*\).*/\1/')
     check "serve listens on this computer only" "0100007F" "$(cat /proc/net/tcp /proc/net/tcp6 2> /dev/null | awk -v p=":$(printf '%04X' "$number")" '$4 == "0A" && index($2, p) { sub(/:.*/, "", $2); print $2 }')"
     check "only its owner can read the served database" 600 "$(stat -c %a served.db)"
+    say "$site/" > page
+    contains "the dashboard is at the address that serve prints" "<title>LogForge</title>" page
+    check "the files that the page names are there" "200 200 200 200" "$(grep -o '"/assets/[^"]*"' page | tr -d '"' | while read -r file; do say -o /dev/null -w '%{http_code}\n' "$site$file"; done | xargs)"
     curl -sN --noproxy 127.0.0.1 "$api/stream" > events & listener=$!
     sleep 0.5; echo "2026-01-02T10:00:01Z ERROR [api] while watching password=hunter2" >> served.log
     check "an upload is stored" 201 "$(say -o uploaded -w '%{http_code}' --data-binary @app.log "$api/logs/upload?name=app.log")"
