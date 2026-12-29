@@ -8,8 +8,7 @@ namespace logforge
 
 struct WatchJob { json: bool, all: bool, every_ms: u64, seconds: Option<u64>, store: bool, db: Option<str> }
 
-/// Seconds of one step when looking for bursts, and how long an entry waits for a continuation.
-const BURST_STEP: u64 = 10
+/// How long an entry waits for a continuation.
 const HOLD_MS: u64 = 1_000
 const SECOND: u64 = 1_000_000_000
 
@@ -28,65 +27,31 @@ fn event_text(path: str, e: logforge.ingest.TailEvent) -> str {
 /// Where watched entries are kept. Watching works the same without a database.
 service Storage {
     /// Writes the entries of a file together with how far it was read.
-    fn write(session: i64, file: i64, path: str, mut recorder: logforge.store.Recorder, entries: u64, position: Option<logforge.ingest.TailPosition>) fails { logforge.store.StoreError }
+    fn write(session: i64, mut keeper: logforge.store.Keeper, position: Option<logforge.ingest.TailPosition>, last: bool) fails { logforge.store.StoreError }
     /// Deletes what the retention rule does not keep.
     fn prune() fails { logforge.store.StoreError }
 }
 
 layer Storage.Database: Storage needs { sql.Db, std.sys.Clock } {
-    fn write(session: i64, file: i64, path: str, mut recorder: logforge.store.Recorder, entries: u64, position: Option<logforge.ingest.TailPosition>) fails { logforge.store.StoreError } {
-        logforge.store.write_watched(session, file, path, mut recorder, entries, position)?
+    fn write(session: i64, mut keeper: logforge.store.Keeper, position: Option<logforge.ingest.TailPosition>, last: bool) fails { logforge.store.StoreError } {
+        keeper.write(session, position, last)?
     }
     fn prune() fails { logforge.store.StoreError } { let _ = logforge.store.prune(logforge.store.retention()?, { _ => true })? }
 }
 
 layer Storage.Nowhere: Storage {
-    fn write(session: i64, file: i64, path: str, mut recorder: logforge.store.Recorder, entries: u64, position: Option<logforge.ingest.TailPosition>) {}
+    fn write(session: i64, mut keeper: logforge.store.Keeper, position: Option<logforge.ingest.TailPosition>, last: bool) {}
     fn prune() {}
 }
-
-/// Entries of one file on their way into the database.
-struct Kept {
-    file: i64
-    /// The full path, which is the same from wherever the command is run.
-    path: str
-    recorder: logforge.store.Recorder
-    /// Entries read since the last write.
-    seen: u64
-    position: Option<logforge.ingest.TailPosition>
-    stored: u64
-    /// Another program is writing, so the entries wait.
-    waits: bool
-}
-
-/// Text that waits for the database at most, before the file is read no further.
-const MOST_WAITING: u64 = 67_108_864
 
 /// How often the retention rule is applied.
 const PRUNE_EVERY: u64 = 600
 
-/// Writes what is new. Nothing is lost when the database is busy: the next call tries again.
-fn Kept.write(mut k: Kept, session: i64, position: Option<logforge.ingest.TailPosition>, last: bool, screen: Screen) needs { Storage, std.sys.Stdio } fails { logforge.store.StoreError } {
-    let (rows, _) = k.recorder.waiting()
-    if rows == 0 && (position is .None || position == k.position) { return }
-    // Without a position, a later watch would store these entries again.
-    if position is .None && !last { return }
-    let busy = false
-    try { Storage.write(session, k.file, k.path, mut k.recorder, k.seen, position)? } catch {
-        logforge.store.StoreError.Busy => busy = true
-        _ => ?
-    }
-    if busy {
-        // Once writing has begun, the entries have left the recorder.
-        if last || k.recorder.waiting().0 != rows { fail logforge.store.StoreError.Busy }
-        if !k.waits { screen.remark("the database is in use by another program; entries wait until it is free") }
-        k.waits = true
-        return
-    }
-    k.stored += rows
-    k.seen = 0
-    k.waits = false
-    k.position = position.clone()
+/// Writes what is new, and says so when the database is busy.
+fn store_new(mut keeper: logforge.store.Keeper, session: i64, position: Option<logforge.ingest.TailPosition>, last: bool, screen: Screen) needs { Storage, std.sys.Stdio } fails { logforge.store.StoreError } {
+    let waited = keeper.waits
+    Storage.write(session, mut keeper, position, last)?
+    if keeper.waits && !waited { screen.remark("the database is in use by another program; entries wait until it is free") }
 }
 
 /// The full path of a file, whether it exists or not.
@@ -109,12 +74,8 @@ fn watch_command(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: 
     // Watching goes on while another program writes, so there is no need to wait long.
     provide { sql.sqlite.Open(database, trusted: true, busy_ms: 500) } {
         let session = logforge.store.begin_session("watch", std.text.join(files, ", "), choices(filters, input), parse.redact is .Some(_))?
-        let kept: Vec<Kept> = []
-        for f in files {
-            let path = full_path(f)
-            let position = logforge.store.monitor_position(path)?
-            kept.push(Kept { file: logforge.store.add_file(session, f)?, path, recorder: logforge.store.Recorder.new()?, seen: 0, position, stored: 0, waits: false })
-        }
+        let kept: Vec<logforge.store.Keeper> = []
+        for f in files { kept.push(logforge.store.Keeper.new(session, f, full_path(f))?) }
         let code = provide { Storage.Database } { watch_files(files, job, screen_args, args, options, filter, parse, session, move kept)? }
         logforge.store.end_watch(session)?
         code
@@ -122,7 +83,7 @@ fn watch_command(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: 
 }
 
 /// Watches until told to stop. `kept` has an entry for each file when entries are stored.
-fn watch_files(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: ReportArgs, options: logforge.engine.analyze.AnalyzeOptions, filter: logforge.engine.filter.Condition, parse: logforge.engine.parse.ParseOptions, session: i64, move kept: Vec<Kept>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals, Storage } fails { BadOption, std.sys.IoError, logforge.engine.group.BadRule, logforge.store.StoreError } {
+fn watch_files(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: ReportArgs, options: logforge.engine.analyze.AnalyzeOptions, filter: logforge.engine.filter.Condition, parse: logforge.engine.parse.ParseOptions, session: i64, move kept: Vec<logforge.store.Keeper>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals, Storage } fails { BadOption, std.sys.IoError, logforge.engine.group.BadRule, logforge.store.StoreError } {
     let analyzer = logforge.engine.analyze.Analyzer.new(options.clone())?
     let screen = Screen.new(screen_args, false)
     let signals = std.sys.Signals.open([.Int, .Term])?
@@ -139,13 +100,10 @@ fn watch_files(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: Re
 
     let writer = RecordWriter.new(if job.json { .JsonLines } else { .Text }, screen, files.len() > 1, .Guarded, std.u64.MAX)
     let meter = Meter.new(screen)
-    let detector = logforge.engine.anomaly.Detector.new(logforge.engine.anomaly.Rules { deviations: args.deviations })
+    let alarm = logforge.engine.anomaly.Alarm.new(logforge.engine.anomaly.Rules { deviations: args.deviations })
     let start = std.sys.Clock.now()
     // Entries that were already there arrive at once and are no burst, so counting starts later.
     let caught_up = false
-    let step_end: u64 = 0
-    let errors_before: u64 = 0
-    let in_burst = false
     let drawn: u64 = 0
     let next_prune = start
     loop {
@@ -162,44 +120,29 @@ fn watch_files(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: Re
         let events: Vec<str> = []
         for i in 0..tails.len() {
             let path = files[i].clone()
-            if i < kept.len() && kept[i].recorder.waiting().1 >= MOST_WAITING {
-                kept[i].write(session, tails[i].position(), false, screen)?
+            if i < kept.len() && kept[i].is_full() {
+                store_new(mut kept[i], session, tails[i].position(), false, screen)?
                 continue
             }
             bytes += tails[i].poll(now, { rec =>
-                if i < kept.len() { kept[i].seen += 1 }
-                if filter.matches(rec) {
+                let wanted = filter.matches(rec)
+                if i < kept.len() { kept[i].add(rec, wanted) }
+                if wanted {
                     analyzer.add(rec)
                     if !screen.quiet { writer.add(rec) }
-                    if i < kept.len() { kept[i].recorder.add(rec) }
                 }
             }, { e => events.push(event_text(path, e)) })
-            if i < kept.len() { kept[i].write(session, tails[i].position(), false, screen)? }
+            if i < kept.len() { store_new(mut kept[i], session, tails[i].position(), false, screen)? }
         }
         if !writer.text.is_empty() || !events.is_empty() { meter.clear() }
         let _ = out.take(mut writer.text)
         for e in events { screen.remark(logforge.engine.render.one_line(e)) }
 
         let totals = analyzer.totals()
-        if !caught_up {
-            if bytes == 0 {
-                caught_up = true
-                step_end = now + BURST_STEP * SECOND
-                errors_before = totals.errors
-            }
-        } else if now >= step_end {
-            let errors = totals.errors - errors_before
-            if detector.push(errors) is .High { usual, .. } {
-                if !in_burst {
-                    meter.clear()
-                    std.sys.Stdio.eprintln(screen.style.paint("logforge: burst of errors: $errors in $BURST_STEP s, usually ${std.text.fmt_f64_fixed(usual, 1)}", .Red))
-                }
-                in_burst = true
-            } else {
-                in_burst = false
-            }
-            errors_before = totals.errors
-            step_end = now + BURST_STEP * SECOND
+        if bytes == 0 { caught_up = true }
+        if caught_up && alarm.look(now, totals.errors) is .Some(b) {
+            meter.clear()
+            std.sys.Stdio.eprintln(screen.style.paint("logforge: burst of errors: ${b.errors} in ${logforge.engine.anomaly.ALARM_STEP} s, usually ${std.text.fmt_f64_fixed(b.usual, 1)}", .Red))
         }
         if now - drawn >= SECOND / 2 || bytes > 0 || drawn == 0 {
             meter.draw("Watching ${files.len()} ${if files.len() == 1 { "file" } else { "files" }}: ${logforge.engine.render.number(totals.entries)} entries, ${logforge.engine.render.number(totals.errors)} errors, ${logforge.engine.render.number(totals.warnings)} warnings. Ctrl+C stops.")
@@ -213,14 +156,14 @@ fn watch_files(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: Re
     }
     for i in 0..tails.len() {
         tails[i].flush({ rec =>
-            if i < kept.len() { kept[i].seen += 1 }
-            if filter.matches(rec) {
+            let wanted = filter.matches(rec)
+            if i < kept.len() { kept[i].add(rec, wanted) }
+            if wanted {
                 analyzer.add(rec)
                 if !screen.quiet { writer.add(rec) }
-                if i < kept.len() { kept[i].recorder.add(rec) }
             }
         })
-        if i < kept.len() { kept[i].write(session, tails[i].position(), true, screen)? }
+        if i < kept.len() { store_new(mut kept[i], session, tails[i].position(), true, screen)? }
     }
     meter.clear()
     let _ = out.take(mut writer.text)

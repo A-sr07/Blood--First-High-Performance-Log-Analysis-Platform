@@ -132,11 +132,20 @@ pub fn services(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.
     lift(try sql"SELECT s.name AS service, x.entries, x.errors, x.warnings, x.sessions FROM (SELECT r.service_id AS sid, count(*) AS entries, sum(r.severity >= $error) AS errors, sum(r.severity = $warning) AS warnings, count(DISTINCT f.session_id) AS sessions FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.service_id) x LEFT JOIN services s ON s.id = x.sid ORDER BY x.entries DESC, s.name LIMIT ${capped(limit)}".query_as<StoredService>())?
 }
 
-/// Error groups of the given sessions, or of all when there are none, with the most errors first.
-/// They were formed when the entries were stored, so this does not read any message again.
-pub fn error_groups(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>, limit: u64) -> Vec<StoredGroup> needs { sql.Db } fails { StoreError } {
+/// Which error groups come first.
+@derive(Copy, Eq, Show)
+pub enum GroupOrder {
+    /// Those with the most errors.
+    Errors
+    /// Those whose last error is the latest. Groups without any time come last.
+    Latest
+}
+
+/// Error groups of the given sessions, or of all when there are none. They were formed when the
+/// entries were stored, so this does not read any message again.
+pub fn error_groups(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>, limit: u64, order: GroupOrder = .Errors) -> Vec<StoredGroup> needs { sql.Db } fails { StoreError } {
     let where = within(sql"r.severity >= ${logforge.engine.Severity.Error.rank().to_i64()} AND r.group_id IS NOT NULL", ids, from, to)?
-    lift(try sql"SELECT g.id, g.template, g.category, x.errors, x.sessions, x.first_ns, x.last_ns, x.first_session FROM (SELECT r.group_id AS gid, count(*) AS errors, count(DISTINCT f.session_id) AS sessions, min(r.time_ns) AS first_ns, max(r.time_ns) AS last_ns, min(f.session_id) AS first_session FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.group_id) x JOIN error_groups g ON g.id = x.gid ORDER BY x.errors DESC, g.template LIMIT ${capped(limit)}".query_as<StoredGroup>())?
+    lift(try sql"SELECT g.id, g.template, g.category, x.errors, x.sessions, x.first_ns, x.last_ns, x.first_session FROM (SELECT r.group_id AS gid, count(*) AS errors, count(DISTINCT f.session_id) AS sessions, min(r.time_ns) AS first_ns, max(r.time_ns) AS last_ns, min(f.session_id) AS first_session FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.group_id) x JOIN error_groups g ON g.id = x.gid ORDER BY ${if order is .Latest { sql"x.last_ns DESC, " } else { sql"" }}x.errors DESC, g.template LIMIT ${capped(limit)}".query_as<StoredGroup>())?
 }
 
 /// Analyses stored entries just as [[logforge.ingest.analyze]] does with files.

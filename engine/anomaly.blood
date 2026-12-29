@@ -88,6 +88,45 @@ pub fn Detector.push(mut d: Detector, count: u64) -> Verdict {
     verdict
 }
 
+/// Seconds of one step of an [[Alarm]].
+pub const ALARM_STEP: u64 = 10
+
+/// A burst of errors that has just begun: so many in one step, and the average of the steps before.
+@derive(Copy, Eq, Show)
+pub struct Burst { pub errors: u64, pub usual: f64 }
+
+/// Looks at a running number of errors as time passes, and tells when a burst begins.
+pub struct Alarm {
+    priv detector: Detector
+    priv step_end: Option<u64>
+    /// The number when this step began.
+    priv before: u64
+    /// Whether the last full step was a part of a burst.
+    pub on: bool
+}
+
+pub fn Alarm.new(rules: Rules) -> Alarm { Alarm { detector: Detector.new(rules), step_end: .None, before: 0, on: false } }
+
+/// `errors` is the number of errors so far, and `now` a clock in nanoseconds. The first call starts
+/// the clock, so errors before it are never a burst.
+pub fn Alarm.look(mut a: Alarm, now: u64, errors: u64) -> Option<Burst> {
+    let step = ALARM_STEP * 1_000_000_000
+    let .Some(end) = a.step_end else {
+        a.step_end = .Some(now.saturating_add(step))
+        a.before = errors
+        return .None
+    }
+    if now < end { return .None }
+    let count = errors.saturating_sub(a.before)
+    a.before = errors
+    a.step_end = .Some(now.saturating_add(step))
+    let was = a.on
+    let verdict = a.detector.push(count)
+    a.on = verdict is .High
+    if verdict is .High { usual, .. } && !was { return .Some(Burst { errors: count, usual }) }
+    .None
+}
+
 /// Neighbouring steps that are all unusually high, or all unusually low.
 @derive(Copy, Eq, Show)
 pub struct Run {

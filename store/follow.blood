@@ -1,0 +1,60 @@
+/// Stores the entries of a file that is being followed.
+namespace logforge.store
+
+/// Entries of one followed file on their way into the database.
+pub struct Keeper {
+    priv file: i64
+    /// The full path, which is the same from wherever the file is named.
+    priv path: str
+    priv recorder: Recorder
+    /// Entries read since the last write.
+    priv seen: u64
+    /// How far the file was read when it was last written, also in an earlier session.
+    pub position: Option<logforge.ingest.TailPosition>
+    pub stored: u64
+    /// Another program is writing, so the entries wait.
+    pub waits: bool
+}
+
+/// Text that waits for the database at most, before the file is read no further.
+priv const MOST_WAITING: u64 = 67_108_864
+
+/// Adds a file to a session of watching. `name` is shown, and `path` is the full path.
+pub fn Keeper.new(session: i64, name: str, path: str) -> Keeper needs { sql.Db, std.sys.Random } fails { StoreError } {
+    let position = monitor_position(path)?
+    Keeper { file: add_file(session, name)?, path: path.clone(), recorder: Recorder.new()?, seen: 0, position, stored: 0, waits: false }
+}
+
+/// Takes an entry. One that is not `wanted` is only counted.
+pub fn Keeper.add(mut k: Keeper, rec: logforge.engine.LogRecord, wanted: bool) {
+    k.seen += 1
+    if wanted { k.recorder.add(rec) }
+}
+
+/// So much waits that the file should not be read any further.
+pub fn Keeper.is_full(k: Keeper) -> bool { k.recorder.waiting().1 >= MOST_WAITING }
+
+/// Writes what is new together with `position`, up to which the file was read. Nothing is lost when
+/// the database is busy: `waits` is set, and the next call tries again. `last` says that there will
+/// be no next call.
+pub fn Keeper.write(mut k: Keeper, session: i64, position: Option<logforge.ingest.TailPosition>, last: bool) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let (rows, _) = k.recorder.waiting()
+    if rows == 0 && (position is .None || position == k.position) { return }
+    // Without a position, following the file again would store these entries once more.
+    if position is .None && !last { return }
+    let busy = false
+    try { write_watched(session, k.file, k.path, mut k.recorder, k.seen, position)? } catch {
+        StoreError.Busy => busy = true
+        _ => ?
+    }
+    if busy {
+        // Once writing has begun, the entries have left the recorder.
+        if last || k.recorder.waiting().0 != rows { fail StoreError.Busy }
+        k.waits = true
+        return
+    }
+    k.stored += rows
+    k.seen = 0
+    k.waits = false
+    k.position = position.clone()
+}
