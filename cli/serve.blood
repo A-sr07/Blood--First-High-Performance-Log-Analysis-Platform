@@ -1,4 +1,4 @@
-/// `serve`: answer HTTP requests from programs and browsers on this computer.
+/// `serve`: the dashboard, and the HTTP interface, for browsers and programs on this computer.
 namespace logforge
 
 struct ServeJob { port: u64, watch: Vec<str>, max_upload: u64, import_dir: Option<str>, db: Option<str> }
@@ -39,7 +39,7 @@ fn serve_command(job: ServeJob, screen_args: ScreenArgs) -> u8 needs { std.sys.S
     let settings = logforge.server.Settings { port: job.port.to_u16(), max_upload: job.max_upload * 1_048_576, import_dir: move import_dir, watch: move watch, verbose: screen.verbose }
     Serving.start(database, settings, { port =>
         if !screen.quiet {
-            std.sys.Stdio.write_out("LogForge answers at http://127.0.0.1:$port/api/ and only on this computer. Ctrl+C stops it.\n") ?? ()
+            std.sys.Stdio.write_out("Open http://127.0.0.1:$port/ in a browser on this computer. Ctrl+C stops the server.\n") ?? ()
             if !job.watch.is_empty() { screen.remark("watching ${std.text.join(job.watch, ", ")}") }
         }
     })?

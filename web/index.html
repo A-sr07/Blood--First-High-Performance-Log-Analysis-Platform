@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#121416">
+<title>LogForge</title>
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="preload" href="/assets/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/css/app.css">
+<script type="module" src="/assets/js/main.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="side">
+  <a class="brand" href="#/overview" aria-label="LogForge, overview">
+    <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M2 5h20v3H2z"/><path class="hot" d="M7 9.5h13v3H7z"/><path d="M10 14h6v2h-6z"/><path d="M6 17.5h14v3H6z"/></svg>
+    <span>LogForge</span>
+  </a>
+  <nav aria-label="Pages">
+    <ul id="nav">
+      <li><a href="#/overview" data-page="overview"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13.5h12M3.5 11V7M6.5 11V3.5M9.5 11V8.5M12.5 11V5.5"/></svg>Overview</a></li>
+      <li><a href="#/logs" data-page="logs"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3.5h12M2 7h7M2 10.5h4M10.5 9a2 2 0 1 0 0 4 2 2 0 0 0 0-4m1.5 3.5 2 2"/></svg>Explorer</a></li>
+      <li><a href="#/errors" data-page="errors"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5 14.5 13.5h-13zM8 6.5v3.5M8 11.5v.5"/></svg>Errors</a></li>
+      <li><a href="#/live" data-page="live"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></svg>Live</a></li>
+      <li><a href="#/datasets" data-page="datasets"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4c0-2 11-2 11 0v8c0 2-11 2-11 0zM2.5 4c0 2 11 2 11 0M2.5 8c0 2 11 2 11 0"/></svg>Datasets</a></li>
+      <li><a href="#/reports" data-page="reports"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 1.5h6l3 3v10h-9zM9.5 1.5v3h3M5.5 8h5M5.5 11h5"/></svg>Reports</a></li>
+    </ul>
+  </nav>
+  <a class="connection" id="connection" href="#/live" data-state="connecting"><span class="lamp" aria-hidden="true"></span><span id="connection-text" role="status">Connecting</span></a>
+</header>
+
+<div class="work">
+  <div class="scope" id="scope" role="group" aria-label="Which entries the pages show"></div>
+  <main id="main" tabindex="-1"></main>
+</div>
+
+<div id="notes" role="status" aria-live="polite"></div>
+<noscript><p class="blank">The dashboard needs JavaScript. The commands and the HTTP interface of LogForge work without it.</p></noscript>
+</body>
+</html>

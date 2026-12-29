@@ -79,6 +79,8 @@ pub struct StatsOptions {
     pub top: u64 = 10
     /// Seconds in one step of the timeline. 0 chooses.
     pub interval: u64 = 0
+    /// Most steps from the beginning to the end of the timeline, for charts. 0 sets no limit.
+    pub steps: u64 = 0
 }
 
 @derive(Copy, Eq, Show, http.ParamValue)
@@ -130,6 +132,7 @@ pub struct ReportRequest {
     pub q: Vec<str> = []
     pub top: u64 = 10
     pub interval: u64 = 0
+    pub steps: u64 = 0
 }
 
 @derive(http.Api)
@@ -166,8 +169,8 @@ pub service Api {
 
     /// Totals, and a report over the chosen entries: severities, services, error groups, timeline and anomalies.
     @http.get(path: "/stats", body_plan: .Worker, max_body: 0)
-    @http.query_struct(filter, options)
-    fn stats(filter: EntryFilter, options: StatsOptions) -> Stats fails { http.Answered }
+    @http.query_struct(filter, text, options)
+    fn stats(filter: EntryFilter, text: TextFilter, options: StatsOptions) -> Stats fails { http.Answered }
 
     /// Stored errors, newest first unless asked otherwise.
     @http.get(path: "/errors", body_plan: .Worker, max_body: 0)

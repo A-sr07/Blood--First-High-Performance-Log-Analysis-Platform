@@ -4,8 +4,23 @@
 /// Such a page must neither read logs nor change anything, whatever name it uses for this computer.
 namespace logforge.server
 
-/// Larger than the numbers that `http` gives to the other routes.
+/// Larger than the numbers that `http` gives to the other routes. The files of the dashboard have
+/// this number and those after it.
 priv const STREAM_ROUTE: u32 = 1_000_000
+priv const FIRST_FILE: u32 = 1_000_001
+
+/// Which file of the dashboard a route is.
+priv fn file_index(route: u32, files: u64) -> Option<u64> {
+    if route < FIRST_FILE || route == http.NO_ROUTE { return .None }
+    let i = (route - FIRST_FILE).to_u64()
+    if i < files { .Some(i) } else { .None }
+}
+
+/// A file of the dashboard, unless the browser has it already.
+priv fn file_answer(req: http.Request, a: logforge.web.Asset) -> http.Response {
+    if http.check_conditions(req.wire(), req.rx.view_of(), .None, .Some(a.etag.clone())) is .NotModified { return http.Response.empty(304).with_header("ETag", a.etag) }
+    http.Response.bytes(200, a.body.clone()).with_content_type(a.content_type).with_header("ETag", a.etag)
+}
 
 /// The part of a Host header before the port.
 priv fn host_name(host: str) -> str {
@@ -27,13 +42,21 @@ fn intruder(host: Option<str>, origin: Option<str>, site: Option<str>) -> Option
     .None
 }
 
+/// Whether the browser is about to show the answer as a page of its own, as after a click on a link.
+/// The page that has the link learns nothing from it.
+priv fn is_visit(mode: Option<str>, dest: Option<str>) -> bool { mode == .Some("navigate") && dest == .Some("document") }
+
 /// The answer to a request that is not let in.
-priv fn verdict(req: http.Request, settings: Settings, limiter: ratelimit.AtomicLimiter, table: ParamTable) -> Option<http.Response> needs { std.sys.Clock } {
+priv fn verdict(req: http.Request, settings: Settings, limiter: ratelimit.AtomicLimiter, table: ParamTable, files: u64) -> Option<http.Response> needs { std.sys.Clock } {
     if limiter.check(std.sys.Clock.now()) is .Denied { retry_after_ns } {
         return .Some(problem_later(429, "too_many_requests", "too many requests; slow down", retry_after_ns / 1_000_000_000 + 1))
     }
-    if intruder(req.header("Host"), req.header("Origin"), req.header("Sec-Fetch-Site")) is .Some(why) { return .Some(problem(403, "forbidden", why)) }
-    if req.match_status != 200 { return .None }
+    let is_file = req.match_status == 200 && file_index(req.route_id, files) is .Some(_)
+    // The dashboard itself says nothing about the logs, so any page may have a link to it.
+    let site = req.header("Sec-Fetch-Site")
+    if is_file && is_visit(req.header("Sec-Fetch-Mode"), req.header("Sec-Fetch-Dest")) { site = .None }
+    if intruder(req.header("Host"), req.header("Origin"), site) is .Some(why) { return .Some(problem(403, "forbidden", why)) }
+    if req.match_status != 200 || is_file { return .None }
     let pattern = req.route_pattern() ?? ""
     if pattern == "/api/logs/upload" {
         if req.head.content_length > settings.max_upload { return .Some(problem(413, "too_large", "an upload may have at most ${settings.max_upload} bytes")) }
@@ -68,23 +91,26 @@ priv fn close_lines(move m: std.sync.Mutex<Lines>) { let _ = std.sync.Mutex.into
 pub layer Guarded(board: Board, settings: Settings): http.Exchange needs { http.Exchange, http.SseHub, std.sys.Clock, std.sys.Stdio } {
     let limiter: ratelimit.AtomicLimiter = new_limiter(settings)
     let table: ParamTable = ParamTable.new()
+    let files: Vec<logforge.web.Asset> = logforge.web.assets()
     let lines: std.sync.Mutex<Lines> = new_lines()
     defer close_lines(move lines)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.Exchange.routes(mut b)?
         b.add_stream(.Get, "/api/stream", STREAM_ROUTE)?
+        for i in 0..files.len() { b.add(.Get, files[i].path, FIRST_FILE + i.to_u32())? }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if settings.verbose { lines.with({ mut l => let _ = l.waiting.put(meta.conn_id.raw(), describe(req)) }) }
-        match verdict(req, settings, limiter, table) {
+        match verdict(req, settings, limiter, table, files.len()) {
             .Some(answer) => .Reply(move answer)
             .None => .Proceed
         }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.match_status == 200 && file_index(req.route_id, files.len()) is .Some(i) { return .Reply(file_answer(req, files[i])) }
         if req.route_id != STREAM_ROUTE {
             return match http.Exchange.handle(meta, mut req, body) {
                 .Reply(r) => .Reply(in_form(move r))
@@ -103,11 +129,14 @@ pub layer Guarded(board: Board, settings: Settings): http.Exchange needs { http.
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
         set(mut head, "X-Content-Type-Options", "nosniff")
-        set(mut head, "Cache-Control", "no-store")
+        // Only the files of the dashboard have a tag. The browser may keep them, but asks each time
+        // whether they are still the same. Everything else can be from a log and is never kept.
+        let is_file = head.headers.get("ETag") is .Some(_)
+        set(mut head, "Cache-Control", if is_file { "no-cache" } else { "no-store" })
         set(mut head, "Referrer-Policy", "no-referrer")
         set(mut head, "Cross-Origin-Resource-Policy", "same-origin")
         set(mut head, "X-Frame-Options", "DENY")
-        set(mut head, "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        set(mut head, "Content-Security-Policy", if is_file { logforge.web.POLICY } else { "default-src 'none'; frame-ancestors 'none'" })
         if settings.verbose {
             let line = lines.with({ mut l => l.waiting.remove(meta.conn_id.raw()) }) ?? "request"
             std.sys.Stdio.eprintln("$line ${head.status} ${(std.sys.Clock.now().saturating_sub(meta.start_ns)) / 1_000_000} ms")

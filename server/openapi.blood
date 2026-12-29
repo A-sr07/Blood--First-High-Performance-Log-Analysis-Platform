@@ -66,6 +66,7 @@ fn params_of(struct_name: str) -> Vec<Param> {
             one_of("detail", ["full", "totals"], "full", "totals leaves out the report, which takes no time")
             number("top", 1, MAX_TOP, "10", "Items in each ranking")
             number("interval", 0, 31_536_000, "0", "Seconds in one step of the timeline; 0 chooses")
+            number("steps", 0, MAX_STEPS, "0", "Most steps from the beginning to the end of the timeline, for charts; 0 sets no limit")
         ]
         "UploadOptions" => [
             text("name", "Name of the file, without a folder")

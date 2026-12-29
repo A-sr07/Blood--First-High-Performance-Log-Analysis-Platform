@@ -13,6 +13,9 @@ pub struct AnalyzeOptions {
     pub interval_seconds: u64 = 0
     /// Most timeline steps kept. Steps are merged into longer ones when there would be more.
     pub max_steps: u64 = 1_000
+    /// For charts: most steps from the first to the last one in the report, also counting those
+    /// without entries, which `max_steps` does not. 0 sets no such limit. Anomalies do not change.
+    pub max_span: u64 = 0
     /// Most distinct message templates, services and entries (for duplicates) that are tracked.
     pub max_groups: u64 = 50_000
     pub max_services: u64 = 10_000
@@ -245,9 +248,8 @@ priv fn longer(interval: i64) -> i64 {
     interval * 2
 }
 
-/// Merges steps into longer ones of `next` seconds.
-priv fn Analyzer.coarsen(mut a: Analyzer, next: i64) {
-    if next == a.interval { return }
+/// The same steps merged into longer ones of `next` seconds.
+priv fn Analyzer.merged(a: Analyzer, next: i64) -> std.SecureMap<i64, Counts> {
     let merged = std.SecureMap.with_key<i64, Counts>(a.opts.key)
     let counts = a.steps.values_view()
     let i: u64 = 0
@@ -258,7 +260,13 @@ priv fn Analyzer.coarsen(mut a: Analyzer, next: i64) {
         into[j].join(c)
         i += 1
     }
-    a.steps = move merged
+    merged
+}
+
+/// Merges steps into longer ones of `next` seconds.
+priv fn Analyzer.coarsen(mut a: Analyzer, next: i64) {
+    if next == a.interval { return }
+    a.steps = a.merged(next)
     a.interval = next
     a.last_step = (0, std.u64.MAX)
 }
@@ -654,6 +662,7 @@ pub fn Analyzer.report(a: Analyzer) -> Report {
     by_errors.truncate(top)
     by_entries.truncate(top)
     let middle = a.middle()
+    let interval = a.report_interval()
     let error_groups: Vec<MessageGroup> = []
     for i in by_errors { error_groups.push(groups[i].export(middle)) }
     let message_groups: Vec<MessageGroup> = []
@@ -677,8 +686,8 @@ pub fn Analyzer.report(a: Analyzer) -> Report {
         message_group_count: groups.len()
         message_groups: move message_groups
         keywords: a.keywords()
-        interval_seconds: a.interval.to_u64()
-        timeline: a.timeline()
+        interval_seconds: interval.to_u64()
+        timeline: if interval == a.interval { timeline(a.steps) } else { timeline(a.merged(interval)) }
         anomaly_interval_seconds: anomaly_interval.to_u64()
         anomalies: move anomalies
         duplicates: a.duplicates
@@ -819,10 +828,24 @@ priv fn similar(a: Vec<str>, b: Vec<str>, percent: u64) -> bool {
     same * 100 >= a.len() * percent
 }
 
+/// The length of the steps in the report, which `max_span` can make longer than those kept.
+priv fn Analyzer.report_interval(a: Analyzer) -> i64 {
+    let length = a.interval
+    if a.opts.max_span == 0 || a.steps.is_empty() { return length }
+    let first = std.i64.MAX
+    let last = std.i64.MIN
+    for step in a.steps.keys_view() {
+        first = std.num.min(first, step)
+        last = std.num.max(last, step)
+    }
+    while (floor_div(last, length) - floor_div(first, length)).to_u64() >= a.opts.max_span { length = longer(length) }
+    length
+}
+
 /// Steps that have entries, in time order.
-priv fn Analyzer.timeline(a: Analyzer) -> Vec<TimelineStep> {
+priv fn timeline(from: std.SecureMap<i64, Counts>) -> Vec<TimelineStep> {
     let steps: Vec<(i64, Counts)> = []
-    a.steps.for_each { start, c => steps.push((start, c)) }
+    from.for_each { start, c => steps.push((start, c)) }
     steps.sort_by { x, y => x.0.cmp(y.0) }
     let out: Vec<TimelineStep> = []
     for s in steps {

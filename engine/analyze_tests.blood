@@ -68,6 +68,24 @@ test "the timeline grows coarser instead of longer" {
     for s in r.timeline { assert s.entries == 50 }
 }
 
+test "a timeline for a chart also counts the steps without entries" {
+    // Ten seconds of entries, and one entry a day later.
+    let text = "2026-01-03T00:00:00Z ERROR late\n"
+    for s in 0..10u64 { text.push("2026-01-02T00:00:0$s.5Z INFO x\n") }
+    let whole = analyze(text, options())?
+    assert whole.interval_seconds == 1 && whole.timeline.len() == 11
+    let expected: Vec<(u64, u64, u64)> = [(100, 1_800, 2), (25, 3_600, 2), (24, 21_600, 2), (1, 604_800, 1), (86_401, 1, 11)]
+    for (most, seconds, steps) in expected {
+        let r = analyze(text, AnalyzeOptions { max_span: most, ..options() })?
+        assert r.interval_seconds == seconds && r.timeline.len() == steps
+        let sum: u64 = 0
+        for s in r.timeline { sum += s.entries }
+        // Only the timeline is different.
+        assert sum == 11 && r.anomalies == whole.anomalies && r.anomaly_interval_seconds == whole.anomaly_interval_seconds
+    }
+    assert analyze("", AnalyzeOptions { max_span: 1, ..options() })?.timeline.is_empty()
+}
+
 test "a chosen interval is used" {
     let r = analyze(LOG, AnalyzeOptions { interval_seconds: 60, ..options() })?
     assert r.interval_seconds == 60 && r.timeline.len() == 2

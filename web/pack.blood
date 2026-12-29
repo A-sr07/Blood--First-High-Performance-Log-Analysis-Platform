@@ -1,0 +1,30 @@
+/// Turns the files of the dashboard into `packed.blood`. Blood cannot read a file while it
+/// compiles, so the developer tool writes them into a source file.
+namespace logforge.web
+
+/// A file of the dashboard: its path inside `web/`, and what it holds.
+pub struct Source { pub path: str, pub content: Vec<u8> }
+
+/// How many `#` keep `text` from ending a raw string.
+priv fn fence(text: str) -> str {
+    let marks = "#"
+    while text.contains("\"$marks") { marks.push("#") }
+    marks
+}
+
+/// The source file that holds `files`.
+pub fn pack(files: Vec<Source>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/// Made from the files in `web/` by `logforge-bench pack`. Change those, not this file.\nnamespace logforge.web\n\nfn packed() -> Vec<Packed> {\n    [\n")
+    for f in files {
+        let as_text: Option<str> = if f.path.ends_with(".woff2") { .None } else { (try std.text.from_utf8_slice(f.content)).ok() }
+        let is_text = as_text is .Some(_)
+        let body = as_text ?? std.enc.base64_str(f.content, .Standard)
+        let marks = fence(body)
+        out.push_str("        Packed { path: \"${f.path}\", is_text: $is_text, body: r$marks\"")
+        out.push_str(body)
+        out.push_str("\"$marks }\n")
+    }
+    out.push_str("    ]\n}\n")
+    out.into_str_lossy()
+}

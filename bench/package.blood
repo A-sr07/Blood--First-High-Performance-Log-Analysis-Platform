@@ -1,4 +1,4 @@
-/// Developer tool: makes invented logs, measures the engine and prints reports. Not part of LogForge.
+/// Developer tool: makes invented logs, measures the engine, prints reports and packs the dashboard. Not part of LogForge.
 Package {
     name: "logforge.bench"
     version: "0.1.0"
@@ -8,6 +8,7 @@ Package {
         Dep { name: "logforge.engine", caps: [] }
         Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }
         Dep { name: "logforge.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "logforge.web", caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

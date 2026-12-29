@@ -1,1 +1,4 @@
 * text=auto eol=lf
+*.woff2 binary
+web/assets/vendor/** linguist-vendored
+web/packed.blood linguist-generated

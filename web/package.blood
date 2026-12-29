@@ -1,0 +1,6 @@
+/// The browser dashboard. Its files are HTML, CSS and JavaScript; this package puts them into the program.
+Package {
+    name: "logforge.web"
+    version: "0.1.0"
+    caps: []
+}

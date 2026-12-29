@@ -7,6 +7,8 @@ const MAX_PAGE: u64 = 1_000
 const MAX_EXPORT: u64 = 50_000
 /// Most items in each ranking of a report.
 const MAX_TOP: u64 = 100
+/// Most steps that a timeline can be asked to fit.
+const MAX_STEPS: u64 = 1_000
 /// Most values for one parameter that may be repeated, and the length of a value.
 priv const MAX_VALUES: u64 = 50
 priv const MAX_TEXT: u64 = 2_000
@@ -186,3 +188,5 @@ fn title_of(name: str) -> str fails { http.Answered } {
 fn EntryFilter.none() -> EntryFilter {
     EntryFilter { dataset: [], level: .None, severity: [], from: .None, to: .None, zone: .None, service: [], source: [], category: [], request_id: .None, group: .None }
 }
+
+fn TextFilter.none() -> TextFilter { TextFilter { q: [], any: [], exclude: [], mode: .Text, case_sensitive: false } }

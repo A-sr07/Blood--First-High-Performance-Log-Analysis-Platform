@@ -1,0 +1,44 @@
+/// The files of the dashboard, as a part of the program. So `logforge serve` needs no folder beside
+/// it, and no request can name a file on the disk.
+namespace logforge.web
+
+/// A file as the server sends it.
+pub struct Asset {
+    /// The address, such as `/assets/css/app.css`.
+    pub path: str
+    pub content_type: str
+    /// Changes when the content does.
+    pub etag: str
+    pub body: Vec<u8>
+}
+
+/// What the browser may do in the pages of the dashboard: use files and data of this server, and
+/// nothing else. Scripts inside the page, and text that is put into it as HTML, do not run, so a
+/// log entry cannot bring its own.
+pub const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'"
+
+/// A file as [[pack]] writes it: text as it is, anything else in Base64.
+struct Packed { path: str, is_text: bool, body: str }
+
+priv fn content_type(path: str) -> str {
+    for (ending, kind) in [
+        (".html", "text/html; charset=utf-8")
+        (".css", "text/css; charset=utf-8")
+        (".js", "text/javascript; charset=utf-8")
+        (".svg", "image/svg+xml")
+        (".txt", "text/plain; charset=utf-8")
+        (".woff2", "font/woff2")
+    ] { if path.ends_with(ending) { return kind.clone() } }
+    "application/octet-stream"
+}
+
+/// Every file of the dashboard. `/` is its page.
+pub fn assets() -> Vec<Asset> {
+    let out: Vec<Asset> = []
+    for p in packed() {
+        let body = if p.is_text { std.bytes.of_str(p.body) } else { std.enc.base64_decode_vec(p.body, .Standard) ?? [] }
+        let path = if p.path == "index.html" { "/" } else { "/${p.path}" }
+        out.push(Asset { path, content_type: content_type(p.path), etag: "\"${std.text.show(std.hash.xxh64(body, 0))}\"", body: move body })
+    }
+    out
+}

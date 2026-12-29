@@ -127,7 +127,7 @@ if command -v curl > /dev/null; then
         : > port
         start serve --port 0 --db served.db "$@" > port 2> err
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -q http port && break; sleep 0.1; done
-        api=$(grep -o 'http://[0-9.:]*/api' port)
+        site=$(grep -o 'http://[0-9.:]*' port); api=$site/api
     }
     echo "2026-01-02T10:00:00Z INFO [api] before" > served.log
     serve --watch served.log

@@ -330,7 +330,7 @@ test "serve checks its options before it starts" {
         std.sys.Fs.make_dir_all("/logs/old")?
         std.sys.write_text("/logs/a.log", LOG)?
         let r = ran(["serve", "--db", "/data/x.db", "--port", "9000", "--watch", "/logs/a.log", "--watch", "/logs/../b.log", "--max-upload", "5", "--import-dir", "/logs/old/.."])?
-        assert r.code == 0 && r.out == "LogForge answers at http://127.0.0.1:9000/api/ and only on this computer. Ctrl+C stops it.\nwatch /logs/a.log /logs/a.log\nwatch /logs/../b.log /b.log\n/data/x.db 5242880 /logs false\n"
+        assert r.code == 0 && r.out == "Open http://127.0.0.1:9000/ in a browser on this computer. Ctrl+C stops the server.\nwatch /logs/a.log /logs/a.log\nwatch /logs/../b.log /b.log\n/data/x.db 5242880 /logs false\n"
         assert std.sys.Fs.exists("/data/x.db")?
         let mistakes: Vec<Vec<str>> = [["--port", "65536"], ["--max-upload", "0"], ["--max-upload", "1025"], ["--watch", "/a", "--watch", "/./a"], ["--import-dir", "/logs/a.log"]]
         for bad in mistakes {

@@ -58,11 +58,12 @@ priv fn entry_page(board: Board, settings: Settings, sel: logforge.store.Selecti
     EntryPage { entries: move entries, next: move next, searched: page.searched, complete: !page.stopped }
 }
 
-priv fn analyze_options(top: u64, interval: u64) -> logforge.engine.analyze.AnalyzeOptions needs { std.sys.Random } fails { http.Answered } {
+priv fn analyze_options(top: u64, interval: u64, steps: u64) -> logforge.engine.analyze.AnalyzeOptions needs { std.sys.Random } fails { http.Answered } {
     if top == 0 || top > MAX_TOP { fail bad_parameter("top", "use 1 to $MAX_TOP") }
     if interval > 31_536_000 { fail bad_parameter("interval", "use at most 31536000 seconds, or 0") }
+    if steps > MAX_STEPS { fail bad_parameter("steps", "use at most $MAX_STEPS, or 0") }
     let key = try { logforge.ingest.random_key()? } catch { _ => fail refuse(500, "internal", "the system gives no random numbers") }
-    logforge.engine.analyze.AnalyzeOptions { key, top, interval_seconds: interval }
+    logforge.engine.analyze.AnalyzeOptions { key, top, interval_seconds: interval, max_span: steps }
 }
 
 /// Analyses the chosen entries. `finished` is false when time ran out.
@@ -144,7 +145,7 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
     fn logs(filter: EntryFilter, range: EntryRange) -> EntryPage fails { http.Answered } { entry_page(board, settings, guarded(filter.selection(.None)?)?, range)? }
 
     fn search(filter: EntryFilter, text: TextFilter, range: EntryRange) -> EntryPage fails { http.Answered } {
-        if text.q.is_empty() && text.any.is_empty() { fail bad_parameter("q", "name a text to search for") }
+        if text.q.is_empty() && text.any.is_empty() && text.exclude.is_empty() { fail bad_parameter("q", "name a text to search for, or one to leave out with exclude") }
         entry_page(board, settings, guarded(filter.selection(.Some(text.clone()))?)?, range)?
     }
 
@@ -207,15 +208,15 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
         imported(result)?
     }
 
-    fn stats(filter: EntryFilter, options: StatsOptions) -> Stats fails { http.Answered } {
+    fn stats(filter: EntryFilter, text: TextFilter, options: StatsOptions) -> Stats fails { http.Answered } {
         let now = answered(try logforge.store.totals())?
         if options.detail is .Totals {
-            if filter != EntryFilter.none() { fail bad_parameter("detail", "totals are always those of everything, so they cannot be combined with a filter") }
+            if filter != EntryFilter.none() || text != TextFilter.none() { fail bad_parameter("detail", "totals are always those of everything, so they cannot be combined with a filter") }
             return Stats { totals: totals_of(now), report: .None, complete: true }
         }
-        let sel = guarded(filter.selection(.None)?)?
-        let wanted = analyze_options(options.top, options.interval)?
-        let key = "${now.last_entry} ${now.entries} ${now.sessions} ${std.text.show(filter)} ${std.text.show(options)}"
+        let sel = guarded(filter.selection(.Some(text.clone()))?)?
+        let wanted = analyze_options(options.top, options.interval, options.steps)?
+        let key = "${now.last_entry} ${now.entries} ${now.sessions} ${std.text.show(filter)} ${std.text.show(text)} ${std.text.show(options)}"
         if board.kept(key) is .Some(s) { return s }
         let (a, _) = analysis(board, settings, sel, wanted)?
         let out = Stats { totals: totals_of(now), report: .Some(a.report.clone()), complete: !a.interrupted }
@@ -265,7 +266,7 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
         // Examples of messages become a part of the report, so secrets are hidden in any case.
         let sel = filter.selection(.Some(contains))?
         sel.redact = .Some(hiding()?)
-        let (a, _) = analysis(board, settings, sel, analyze_options(wanted.top, wanted.interval)?)?
+        let (a, _) = analysis(board, settings, sel, analyze_options(wanted.top, wanted.interval, wanted.steps)?)?
         if a.interrupted { fail refuse(503, "too_much", "the analysis took too long and was not saved; choose fewer entries, or use logforge analyze --stored --save") }
         let id = answered(try logforge.store.save_report(name, coverage(wanted), a))?
         let info = report_of(answered(try logforge.store.saved_report(id))?)
@@ -314,7 +315,7 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
         let parts: Vec<logforge.engine.analyze.Analyzer> = []
         for id in [old, new] {
             let sel = guarded(logforge.store.Selection { sessions: [id_of(id)] })?
-            let (a, analyzer) = analysis(board, settings, sel, analyze_options(most, 0)?)?
+            let (a, analyzer) = analysis(board, settings, sel, analyze_options(most, 0, 0)?)?
             if a.interrupted { fail refuse(503, "too_much", "the datasets are too large to compare in one request; use logforge compare") }
             parts.push(move analyzer)
         }
