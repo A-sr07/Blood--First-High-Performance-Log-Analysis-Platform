@@ -1,0 +1,84 @@
+/// One JSON object per entry (NDJSON), read with the strict `std.json` cursor.
+namespace logforge.engine.parse
+
+/// Objects nested deeper than this are kept as JSON text.
+priv const MAX_NESTING: u64 = 4
+/// Metadata fields kept per entry. The original entry still holds the rest.
+pub const MAX_FIELDS: u64 = 256
+
+/// Reads `entry` into `rec`, which already holds it as raw text.
+/// Returns false, with `rec` partly filled, when `entry` is not exactly one valid object.
+pub fn read_json(entry: [u8], opts: ParseOptions, mut rec: logforge.engine.LogRecord) -> bool {
+    try {
+        let slots = logforge.engine.fields.Slots.new()
+        if !read_object(entry, 0, "", 0, opts, mut slots, mut rec)? { return false }
+        rec.format = .Json
+        slots.apply(mut rec, opts.time)
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Reads the members of the object `src`, which starts at `base` in the record's data.
+/// `prefix` is the dotted path of the object, with its final dot. Returns whether nothing follows it.
+priv fn read_object(src: [u8], base: u64, prefix: [u8], depth: u64, opts: ParseOptions, mut slots: logforge.engine.fields.Slots, mut rec: logforge.engine.LogRecord) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(src)
+    let before = c.offset()
+    while c.next_field()? is .Some(f) {
+        let after = c.offset()
+        if rec.fields.len() < MAX_FIELDS {
+            let raw = f.value.raw()?
+            // The cursor stops just after the value, so its start follows from its length.
+            let value_from = base + after - raw.len()
+            let kind = f.value.kind()?
+            let key = key_span(src, base, before, f.key_raw, prefix, mut rec)?
+            if kind is .Object && depth < MAX_NESTING && raw.len() > 2 {
+                let path: std.bytes.Bytes = std.bytes.Bytes.new()
+                path.push_bytes(rec.bytes(key))
+                path.push_byte('.')
+                let _ = read_object(raw, value_from, path, depth + 1, opts, mut slots, mut rec)?
+            } else {
+                let field = logforge.engine.Field {
+                    key
+                    value: value_span(f.value, raw, value_from, mut rec)?
+                    kind: kind_of(kind)
+                }
+                slots.offer(opts.fields.find(rec.bytes(key)), field, mut rec)
+            }
+        }
+        before = after
+    }
+    c.at_end()
+}
+
+/// Where a key is in the record. A nested or escaped key is written after the original entry.
+priv fn key_span(src: [u8], base: u64, before: u64, raw: [u8], prefix: [u8], mut rec: logforge.engine.LogRecord) -> logforge.engine.Span fails { std.json.Bad } {
+    let escaped = std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len()
+    if prefix.is_empty() && !escaped {
+        let quote = std.bytes.find_byte(src, before, src.len(), '"')
+        let from = base + quote + 1
+        return logforge.engine.Span { from, to: from + raw.len() }
+    }
+    let from = rec.data.len()
+    rec.data.push_bytes(prefix)
+    if escaped { rec.data.push_str(std.json.key_str(raw)?) } else { rec.data.push_bytes(raw) }
+    logforge.engine.Span { from, to: rec.data.len() }
+}
+
+priv fn value_span(value: std.json.Cursor, raw: [u8], from: u64, mut rec: logforge.engine.LogRecord) -> logforge.engine.Span fails { std.json.Bad } {
+    if raw.len() < 2 || raw[0] != '"' { return logforge.engine.Span { from, to: from + raw.len() } }
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') == raw.len() {
+        return logforge.engine.Span { from: from + 1, to: from + raw.len() - 1 }
+    }
+    let text = value.as_str()?
+    rec.append(text)
+}
+
+priv fn kind_of(k: std.json.Kind) -> logforge.engine.ValueKind {
+    match k {
+        .Str => .Text
+        .Number => .Number
+        .Bool => .Bool
+        .Null => .Null
+        .Array | .Object => .Json
+    }
+}

@@ -1,0 +1,307 @@
+/// Timestamp recognition for the layouts common in logs. `std.time` reads only RFC 3339.
+namespace logforge.engine.timestamp
+
+pub const NS: i64 = 1_000_000_000
+
+/// What a timestamp does not say about itself.
+@derive(Copy)
+pub struct Context {
+    /// Seconds east of UTC, for timestamps without a zone.
+    pub offset_seconds: i64 = 0
+    /// Classic syslog timestamps have no year. The year is chosen so that the event is not more
+    /// than a day after this moment. Without it such timestamps are recognised but have no value.
+    pub reference: Option<std.time.Timestamp> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// `2026-01-02T03:04:05.678Z` and its variants with a space, slashes, a comma or no zone.
+    Iso
+    /// `02/Jan/2026:03:04:05 +0000`
+    AccessLog
+    /// `Jan  2 03:04:05`
+    Syslog
+    /// `Fri Jan 02 03:04:05.678 2026`
+    Ctime
+    /// Seconds, milliseconds, microseconds or nanoseconds since 1970.
+    Epoch
+}
+
+/// A recognised timestamp and the offset just after it.
+@derive(Copy)
+pub struct Found {
+    pub time: Option<std.time.Timestamp>
+    pub end: u64
+    pub layout: Layout
+}
+
+/// The byte at `i`, or 0 past the end.
+@inline
+pub fn byte_at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Two digits at `i`, or 100 when they are not digits.
+@inline
+priv fn two(d: [u8], i: u64) -> i64 {
+    let a = byte_at(d, i)
+    let b = byte_at(d, i + 1)
+    if is_digit(a) && is_digit(b) { (a - '0').to_i64() * 10 + (b - '0').to_i64() } else { 100 }
+}
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// Reads a three-letter English month name.
+priv fn month_at(d: [u8], i: u64) -> i64 {
+    if i + 3 > d.len() { return 0 }
+    let n: i64 = 1
+    for name in MONTHS {
+        if std.bytes.eq_ignore_ascii_case(d, i, i + 3, name) { return n }
+        n += 1
+    }
+    0
+}
+
+/// Days from 1970-01-01, or `None` for a date that does not exist or that a timestamp cannot hold.
+priv fn days(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < 1678 || year > 2261 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let y = year.to_i32()
+    let m = month.to_u8()
+    let dd = day.to_u8()
+    if m >= 1 && m <= 12 && dd >= 1 && dd <= 31 {
+        return try { .Some(std.time.days_from_civil(std.time.date(y, m, dd)?)) } catch { std.Malformed { .. } => .None }
+    }
+    .None
+}
+
+/// A clock reading: nanoseconds since midnight, and where it ends.
+@derive(Copy)
+priv struct Clock { ns: i64, end: u64 }
+
+/// Reads `HH:MM`, `HH:MM:SS` or `HH:MM:SS.fraction`; the fraction may use a comma.
+/// `seconds` makes the seconds mandatory.
+priv fn clock_at(d: [u8], i: u64, seconds: bool) -> Option<Clock> {
+    let h = two(d, i)
+    let m = two(d, i + 3)
+    if h > 23 || m > 59 || byte_at(d, i + 2) != ':' { return .None }
+    let ns = (h * 3600 + m * 60) * NS
+    if byte_at(d, i + 5) != ':' {
+        if seconds || is_digit(byte_at(d, i + 5)) { return .None }
+        return .Some(Clock { ns, end: i + 5 })
+    }
+    let s = two(d, i + 6)
+    if s > 60 { return .None } // 60 is a leap second
+    ns += s * NS
+    let end = i + 8
+    let sep = byte_at(d, end)
+    if (sep == '.' || sep == ',') && is_digit(byte_at(d, end + 1)) {
+        let scale: i64 = 100_000_000
+        end += 1
+        while is_digit(byte_at(d, end)) {
+            ns += (byte_at(d, end) - '0').to_i64() * scale
+            scale = scale / 10
+            end += 1
+        }
+    }
+    .Some(Clock { ns, end })
+}
+
+/// A zone: seconds east of UTC, and where it ends.
+@derive(Copy)
+priv struct Zone { offset: i64, end: u64 }
+
+/// Reads `Z`, `UTC`, `GMT`, `+01:00`, `+0100` or `+01`, optionally after one space.
+/// Without a zone, returns the default offset and does not move.
+priv fn zone_at(d: [u8], i: u64, default: i64) -> Zone {
+    let none = Zone { offset: default, end: i }
+    let c = byte_at(d, i)
+    if c == 'Z' || c == 'z' { return Zone { offset: 0, end: i + 1 } }
+    let spaced = c == ' '
+    let at = if spaced { i + 1 } else { i }
+    let sign = byte_at(d, at)
+    if at + 3 <= d.len() && (std.bytes.eq(d[at..at + 3], "UTC") || std.bytes.eq(d[at..at + 3], "GMT")) {
+        return Zone { offset: 0, end: at + 3 }
+    }
+    if sign != '+' && sign != '-' { return none }
+    let h = two(d, at + 1)
+    if h > 23 { return none }
+    let colon = byte_at(d, at + 3) == ':'
+    let m_at = if colon { at + 4 } else { at + 3 }
+    let m = two(d, m_at)
+    let end = m_at + 2
+    if m > 59 || is_digit(byte_at(d, end)) {
+        // `+01` alone is only trusted directly after the time.
+        if spaced || colon || is_digit(byte_at(d, at + 3)) { return none }
+        m = 0
+        end = at + 3
+    }
+    let seconds = (h * 60 + m) * 60
+    Zone { offset: if sign == '-' { - seconds } else { seconds }, end }
+}
+
+priv fn at(day: i64, ns: i64, offset: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: (day * 86_400 - offset) * NS + ns }
+}
+
+priv fn iso(d: [u8], i: u64, ctx: Context) -> Option<Found> {
+    let sep = byte_at(d, i + 4)
+    if (sep != '-' && sep != '/') || byte_at(d, i + 7) != sep { return .None }
+    let hi = two(d, i)
+    let lo = two(d, i + 2)
+    if hi > 99 || lo > 99 { return .None }
+    let .Some(day) = days(hi * 100 + lo, two(d, i + 5), two(d, i + 8)) else { return .None }
+    let t = byte_at(d, i + 10)
+    if t != 'T' && t != ' ' && t != 't' && t != '_' { return .None }
+    let .Some(c) = clock_at(d, i + 11, false) else { return .None }
+    let z = zone_at(d, c.end, ctx.offset_seconds)
+    .Some(Found { time: .Some(at(day, c.ns, z.offset)), end: z.end, layout: .Iso })
+}
+
+priv fn access_log(d: [u8], i: u64, ctx: Context) -> Option<Found> {
+    if byte_at(d, i + 2) != '/' || byte_at(d, i + 6) != '/' || byte_at(d, i + 11) != ':' { return .None }
+    let hi = two(d, i + 7)
+    let lo = two(d, i + 9)
+    if hi > 99 || lo > 99 { return .None }
+    let .Some(day) = days(hi * 100 + lo, month_at(d, i + 3), two(d, i)) else { return .None }
+    let .Some(c) = clock_at(d, i + 12, true) else { return .None }
+    let z = zone_at(d, c.end, ctx.offset_seconds)
+    .Some(Found { time: .Some(at(day, c.ns, z.offset)), end: z.end, layout: .AccessLog })
+}
+
+/// The year of the latest date `month`/`day` that is not more than a day after `reference`.
+priv fn infer(month: i64, day: i64, ns: i64, ctx: Context) -> Option<std.time.Timestamp> {
+    let .Some(reference) = ctx.reference else { return .None }
+    let latest = reference.ns.checked_add(86_400 * NS) ?? reference.ns
+    let year = std.time.utc(reference).date.year.to_i64() + 1
+    // Eight years back always reaches a leap year, for 29 February.
+    for _ in 0..9 {
+        if days(year, month, day) is .Some(n) {
+            let t = at(n, ns, ctx.offset_seconds)
+            if t.ns <= latest { return .Some(t) }
+        }
+        year -= 1
+    }
+    .None
+}
+
+/// Reads `Jan  2 03:04:05`, `Jan 2 2026 03:04:05` or `Jan 02 03:04:05 2026`.
+priv fn syslog(d: [u8], i: u64, ctx: Context, layout: Layout) -> Option<Found> {
+    let month = month_at(d, i)
+    if month == 0 || byte_at(d, i + 3) != ' ' { return .None }
+    let p = i + 4
+    if byte_at(d, p) == ' ' { p += 1 }
+    if !is_digit(byte_at(d, p)) { return .None }
+    let day = (byte_at(d, p) - '0').to_i64()
+    p += 1
+    if is_digit(byte_at(d, p)) {
+        day = day * 10 + (byte_at(d, p) - '0').to_i64()
+        p += 1
+    }
+    if byte_at(d, p) != ' ' || day < 1 || day > 31 { return .None }
+    p += 1
+    let year: i64 = 0
+    if two(d, p) < 100 && two(d, p + 2) < 100 && byte_at(d, p + 4) == ' ' {
+        year = two(d, p) * 100 + two(d, p + 2)
+        p += 5
+    }
+    let .Some(c) = clock_at(d, p, true) else { return .None }
+    let end = c.end
+    if year == 0 && layout is .Ctime && byte_at(d, end) == ' ' && two(d, end + 1) < 100 && two(d, end + 3) < 100 {
+        year = two(d, end + 1) * 100 + two(d, end + 3)
+        end += 5
+    }
+    if year == 0 { return .Some(Found { time: infer(month, day, c.ns, ctx), end, layout }) }
+    let .Some(n) = days(year, month, day) else { return .None }
+    .Some(Found { time: .Some(at(n, c.ns, ctx.offset_seconds)), end, layout })
+}
+
+/// Reads 10, 13, 16 or 19 digits as seconds, milliseconds, microseconds or nanoseconds.
+/// Seconds may have a fraction. Only 2001 to 2286 is accepted, which has a fixed digit count.
+priv fn epoch(d: [u8], i: u64) -> Option<Found> {
+    let end = i
+    let n: i64 = 0
+    while is_digit(byte_at(d, end)) {
+        if end - i == 18 && n > 922_337_203_685_477_579 { return .None }
+        if end - i > 18 { return .None }
+        n = n * 10 + (byte_at(d, end) - '0').to_i64()
+        end += 1
+    }
+    let scale: i64 = match end - i {
+        10 => NS
+        13 => 1_000_000
+        16 => 1_000
+        19 => 1
+        _ => 0
+    }
+    if scale == 0 || byte_at(d, i) == '0' { return .None }
+    let .Some(ns) = (try n.checked_mul(scale)).ok() else { return .None }
+    if scale == NS && byte_at(d, end) == '.' && is_digit(byte_at(d, end + 1)) {
+        let unit: i64 = 100_000_000
+        end += 1
+        while is_digit(byte_at(d, end)) {
+            ns = ns.checked_add((byte_at(d, end) - '0').to_i64() * unit) ?? ns
+            unit = unit / 10
+            end += 1
+        }
+    }
+    .Some(Found { time: .Some(std.time.Timestamp { ns }), end, layout: .Epoch })
+}
+
+/// Reads a timestamp that starts exactly at `i`.
+pub fn scan(d: [u8], i: u64, ctx: Context) -> Option<Found> {
+    let c = byte_at(d, i)
+    if is_digit(c) {
+        if iso(d, i, ctx) is .Some(f) { return .Some(f) }
+        if access_log(d, i, ctx) is .Some(f) { return .Some(f) }
+        if epoch(d, i) is .Some(f) { return .Some(f) }
+        return .None
+    }
+    let lower = c | 32
+    if lower < 'a' || lower > 'w' { return .None }
+    if syslog(d, i, ctx, .Syslog) is .Some(f) { return .Some(f) }
+    // A weekday, as in `Fri Jan 02 ...`.
+    if byte_at(d, i + 3) == ' ' { return syslog(d, i + 4, ctx, .Ctime) }
+    .None
+}
+
+/// Reads a value that is a timestamp and nothing else.
+pub fn parse(value: [u8], ctx: Context) -> Option<std.time.Timestamp> {
+    let v = std.bytes.trim_ascii(value)
+    if scan(v, 0, ctx) is .Some(f) && f.end == v.len() { return f.time }
+    .None
+}
+
+/// A value given for `from` or `to` that cannot be read.
+@derive(Eq, Show)
+pub struct BadBound { pub text: str }
+
+/// Reads the start of a range. A bare date such as `2026-01-02` means midnight.
+pub fn parse_from(text: str, ctx: Context) -> std.time.Timestamp fails { BadBound } {
+    if parse(text, ctx) is .Some(t) { return t }
+    if date_only(text) is .Some(day) { return at(day, 0, ctx.offset_seconds) }
+    fail BadBound { text: text.clone() }
+}
+
+/// Reads the inclusive end of a range. A bare date includes that whole day.
+pub fn parse_to(text: str, ctx: Context) -> std.time.Timestamp fails { BadBound } {
+    if parse(text, ctx) is .Some(t) { return t }
+    if date_only(text) is .Some(day) { return at(day, 86_400 * NS - 1, ctx.offset_seconds) }
+    fail BadBound { text: text.clone() }
+}
+
+priv fn date_only(text: str) -> Option<i64> {
+    let d: [u8] = text
+    if d.len() != 10 || d[4] != '-' || d[7] != '-' { return .None }
+    let hi = two(d, 0)
+    let lo = two(d, 2)
+    if hi > 99 || lo > 99 { return .None }
+    days(hi * 100 + lo, two(d, 5), two(d, 8))
+}
+
+/// Nanoseconds after midnight for `HH:MM` or `HH:MM:SS`, for daily time windows.
+pub fn parse_time_of_day(text: str) -> i64 fails { BadBound } {
+    let d: [u8] = text
+    if clock_at(d, 0, false) is .Some(c) && c.end == d.len() { return c.ns }
+    fail BadBound { text: text.clone() }
+}

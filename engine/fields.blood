@@ -1,0 +1,118 @@
+/// Which named fields of a JSON object, CSV record or `key=value` line hold the parts of a record.
+namespace logforge.engine.fields
+
+@derive(Copy, Eq, Show)
+pub enum Role { Timestamp, Severity, Message, Service, Thread, RequestId }
+
+/// Field names for each part, in order of preference and in any letter case.
+/// A dotted name also matches a nested JSON object, so `log.level` finds `{"log":{"level":..}}`.
+pub struct FieldMap {
+    pub timestamp: Vec<str>
+    pub severity: Vec<str>
+    pub message: Vec<str>
+    pub service: Vec<str>
+    pub thread: Vec<str>
+    pub request_id: Vec<str>
+}
+
+/// Names used by common loggers.
+pub fn FieldMap.default() -> FieldMap {
+    FieldMap {
+        timestamp: ["timestamp", "@timestamp", "time", "ts", "datetime", "date", "eventtime", "event_time"]
+        severity: ["level", "severity", "loglevel", "log_level", "log.level", "lvl", "levelname", "priority"]
+        message: ["message", "msg", "text", "body", "event", "log"]
+        service: ["service", "service.name", "service_name", "servicename", "svc", "app", "application", "component", "logger", "logger_name", "module", "name"]
+        thread: ["thread", "thread_name", "threadname", "tid", "thread_id", "pid", "process", "process_id", "process.pid"]
+        request_id: ["request_id", "requestid", "req_id", "reqid", "correlation_id", "correlationid", "trace_id", "traceid", "trace.id", "x-request-id"]
+    }
+}
+
+pub fn FieldMap.names(m: FieldMap, role: Role) -> [str] from { m } {
+    match role {
+        .Timestamp => m.timestamp.view_of()
+        .Severity => m.severity.view_of()
+        .Message => m.message.view_of()
+        .Service => m.service.view_of()
+        .Thread => m.thread.view_of()
+        .RequestId => m.request_id.view_of()
+    }
+}
+
+pub const ROLES: [Role; 6] = [.Timestamp, .Severity, .Message, .Service, .Thread, .RequestId]
+
+pub fn Role.index(r: Role) -> u64 {
+    match r { .Timestamp => 0, .Severity => 1, .Message => 2, .Service => 3, .Thread => 4, .RequestId => 5 }
+}
+
+/// A role and the position of the matching name; a lower rank is preferred.
+@derive(Copy, Eq, Show)
+pub struct Match { pub role: Role, pub rank: u64 }
+
+/// The role a field name has, if any.
+pub fn FieldMap.find(m: FieldMap, key: [u8]) -> Option<Match> {
+    for role in ROLES {
+        let rank: u64 = 0
+        for name in m.names(role) {
+            if name.len() == key.len() && std.bytes.eq_ignore_ascii_case(key, 0, key.len(), name) {
+                return .Some(Match { role, rank })
+            }
+            rank += 1
+        }
+    }
+    .None
+}
+
+/// One candidate for a part of the record.
+@derive(Copy)
+pub struct Slot {
+    pub used: bool = false
+    pub rank: u64 = 0
+    pub field: logforge.engine.Field = logforge.engine.Field { key: logforge.engine.Span {}, value: logforge.engine.Span {}, kind: .Null }
+}
+
+/// Collects the named fields of one entry and picks the preferred one for each part.
+@derive(Copy)
+pub struct Slots { pub items: [Slot; 6] }
+
+pub fn Slots.new() -> Slots {
+    let s = Slot {}
+    Slots { items: [s, s, s, s, s, s] }
+}
+
+/// Gives `field` to the part it matches. A field that loses to a preferred name, or that has no
+/// part, stays available as additional metadata.
+pub fn Slots.offer(mut s: Slots, found: Option<Match>, field: logforge.engine.Field, mut rec: logforge.engine.LogRecord) {
+    let .Some(m) = found else {
+        rec.fields.push(field)
+        return
+    }
+    let i = m.role.index()
+    let old = s.items[i]
+    if old.used && old.rank <= m.rank {
+        rec.fields.push(field)
+        return
+    }
+    if old.used { rec.fields.push(old.field) }
+    s.items[i] = Slot { used: true, rank: m.rank, field }
+}
+
+/// Fills the record from the chosen fields. Values that cannot be read are kept as metadata.
+pub fn Slots.apply(s: Slots, mut rec: logforge.engine.LogRecord, ctx: logforge.engine.timestamp.Context) {
+    let time = s.items[0]
+    if time.used {
+        rec.timestamp = logforge.engine.timestamp.parse(rec.bytes(time.field.value), ctx)
+        if rec.timestamp is .None { rec.fields.push(time.field) }
+    }
+    let level = s.items[1]
+    if level.used && !level.field.value.is_empty() && !(level.field.kind is .Null) {
+        rec.label = .Some(level.field.value)
+        rec.severity = logforge.engine.Severity.parse_field(rec.bytes(level.field.value)) ?? .Unknown
+    }
+    let message = s.items[2]
+    if message.used { rec.message = message.field.value }
+    if present(s.items[3]) { rec.service = .Some(s.items[3].field.value) }
+    if present(s.items[4]) { rec.thread = .Some(s.items[4].field.value) }
+    if present(s.items[5]) { rec.request_id = .Some(s.items[5].field.value) }
+}
+
+priv fn present(s: Slot) -> bool { s.used && !s.field.value.is_empty() && !(s.field.kind is .Null) }

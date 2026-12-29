@@ -1,0 +1,434 @@
+/// Turns chunks of bytes into records. The caller reads the input; the parser never does I/O.
+///
+/// ```text
+/// parser.begin("app.log")
+/// parser.feed(chunk)                     // as often as needed
+/// while parser.next(mut record) { .. }   // after every chunk
+/// parser.finish()
+/// while parser.next(mut record) { .. }   // the last entry
+/// ```
+namespace logforge.engine.parse
+
+/// How to choose a parser.
+@derive(Copy, Eq, Show)
+pub enum FormatChoice {
+    /// CSV when the first line is a recognisable header. Otherwise each entry is JSON when it is a
+    /// valid object and plain text when it is not.
+    Auto
+    /// Every entry should have this format. One that does not is read as plain text and reported.
+    Only { format: logforge.engine.Format }
+}
+
+/// Which lines belong to the entry before them. Only plain text uses this.
+@derive(Copy, Eq, Show)
+pub enum Multiline {
+    /// Every line is an entry.
+    Off
+    /// Indented lines, `Caused by:` and the end of a Python traceback.
+    Indented
+    /// Every line that has no timestamp, once an entry with a timestamp has been seen.
+    UntilTimestamp
+}
+
+pub struct ParseOptions {
+    pub format: FormatChoice = .Auto
+    pub fields: logforge.engine.fields.FieldMap = logforge.engine.fields.FieldMap.default()
+    pub time: logforge.engine.timestamp.Context = logforge.engine.timestamp.Context {}
+    pub multiline: Multiline = .Indented
+    /// Read `payments:` or `[payments]` after a timestamp or severity as the service.
+    pub guess_service: bool = true
+    /// The CSV delimiter, used when the format is CSV. `None` finds it from the header.
+    pub csv_delimiter: Option<u8> = .None
+    /// Column names for CSV without a header line. When empty, the first line is the header.
+    pub csv_columns: Vec<str> = []
+    /// Longest entry kept. The rest of a longer one is dropped and the entry is marked.
+    pub max_entry_bytes: u64 = 1_048_576
+    pub max_entry_lines: u64 = 1_000
+}
+
+/// What the parser has seen since [[Parser.new]].
+@derive(Copy, Eq, Show, std.Json)
+pub struct ParseStats {
+    pub bytes: u64 = 0
+    pub lines: u64 = 0
+    pub blank_lines: u64 = 0
+    pub entries: u64 = 0
+    /// Entries that did not fit their format, each kept as plain text or with its columns.
+    pub malformed: u64 = 0
+    pub invalid_utf8: u64 = 0
+    pub truncated: u64 = 0
+    /// Continuation lines dropped after an entry reached its size limit.
+    pub dropped_lines: u64 = 0
+}
+
+/// Adds the counts of another parser.
+pub fn ParseStats.add(mut a: ParseStats, b: ParseStats) {
+    a.bytes += b.bytes
+    a.lines += b.lines
+    a.blank_lines += b.blank_lines
+    a.entries += b.entries
+    a.malformed += b.malformed
+    a.invalid_utf8 += b.invalid_utf8
+    a.truncated += b.truncated
+    a.dropped_lines += b.dropped_lines
+}
+
+/// Reusable storage for decoding.
+pub struct Scratch {
+    pub bytes: std.bytes.Bytes
+    pub spans: Vec<csv.FieldSpan>
+}
+
+@derive(Copy, Eq)
+priv enum Skip { Nothing, RestOfLine, Continuations }
+
+pub struct Parser {
+    priv opts: ParseOptions
+    priv source: str
+    priv buffer: std.bytes.Bytes
+    /// Start of the first line not yet returned.
+    priv at: u64
+    /// No line break exists in `buffer[at..searched]`.
+    priv searched: u64
+    /// 1-based number of the line at `at`.
+    priv line: u64
+    priv finished: bool
+    priv started: bool
+    priv skip: Skip
+    priv csv: Option<CsvLayout>
+    /// An entry of this input started with a timestamp. Only `Multiline.UntilTimestamp` sets it.
+    priv timed: bool
+    priv scratch: Scratch
+    priv stats: ParseStats
+}
+
+pub fn Parser.new(move opts: ParseOptions) -> Parser {
+    Parser {
+        opts: move opts
+        source: ""
+        buffer: std.bytes.Bytes.new()
+        at: 0
+        searched: 0
+        line: 1
+        finished: false
+        started: false
+        skip: .Nothing
+        csv: .None
+        timed: false
+        scratch: Scratch { bytes: std.bytes.Bytes.new(), spans: [] }
+        stats: ParseStats {}
+    }
+}
+
+pub fn Parser.stats(p: Parser) -> ParseStats { p.stats }
+
+/// Bytes waiting for the rest of their entry.
+pub fn Parser.buffered(p: Parser) -> u64 { p.buffer.len() - p.at }
+
+/// Starts a new input. Line numbers restart at 1; counts continue. Anything unread is discarded.
+pub fn Parser.begin(mut p: Parser, source: str) {
+    p.source = source.clone()
+    p.buffer.clear()
+    p.at = 0
+    p.searched = 0
+    p.line = 1
+    p.finished = false
+    p.started = false
+    p.skip = .Nothing
+    p.csv = .None
+    p.timed = false
+}
+
+/// Changes how timestamps without a year or zone are read, for example for each file.
+pub fn Parser.set_time_context(mut p: Parser, time: logforge.engine.timestamp.Context) { p.opts.time = time }
+
+/// Adds input. Call [[Parser.next]] until it returns false before adding more.
+pub fn Parser.feed(mut p: Parser, chunk: [u8]) {
+    if p.at > 0 {
+        p.buffer.consume(p.at)
+        p.searched = if p.searched > p.at { p.searched - p.at } else { 0 }
+        p.at = 0
+    }
+    p.buffer.push_bytes(chunk)
+    p.stats.bytes += chunk.len()
+}
+
+/// Marks the end of the input, so that a last line without a line break is an entry too.
+pub fn Parser.finish(mut p: Parser) { p.finished = true }
+
+/// One line in the buffer: `[from..to]` without its line break, and where the next one starts.
+@derive(Copy)
+priv struct Line { from: u64, to: u64, next: u64 }
+
+/// The complete line at `from`, or `None` when more input is needed.
+priv fn line_at(d: [u8], from: u64, searched: u64, finished: bool) -> Option<Line> {
+    let n = d.len()
+    if from >= n { return .None }
+    let nl = std.bytes.find_byte(d, if searched > from { searched } else { from }, n, '\n')
+    if nl == n && !finished { return .None }
+    let to = if nl > from && d[nl - 1] == '\r' { nl - 1 } else { nl }
+    .Some(Line { from, to, next: if nl < n { nl + 1 } else { n } })
+}
+
+priv fn is_blank(d: [u8], l: Line) -> bool {
+    for i in l.from..l.to { if !std.bytes.is_space(d[i]) { return false } }
+    true
+}
+
+/// Moves to the line after `l`.
+priv fn Parser.advance(mut p: Parser, next: u64, lines: u64) {
+    p.at = next
+    p.searched = next
+    p.line += lines
+    p.stats.lines += lines
+}
+
+/// Reads the next entry into `rec`. Returns false when more input is needed, or at the end.
+pub fn Parser.next(mut p: Parser, mut rec: logforge.engine.LogRecord) -> bool {
+    loop {
+        if !p.started && !p.start() { return false }
+        let n = p.buffer.len()
+        if p.skip is .RestOfLine {
+            let nl = std.bytes.find_byte(p.buffer, p.at, n, '\n')
+            if nl == n && !p.finished {
+                p.at = n
+                p.searched = n
+                return false
+            }
+            p.skip = .Continuations
+            p.advance(if nl < n { nl + 1 } else { n }, 1)
+        } else {
+            let limit = p.opts.max_entry_bytes
+            let .Some(l) = line_at(p.buffer, p.at, p.searched, p.finished) else {
+                p.searched = n
+                if n - p.at <= limit { return false }
+                // A line longer than the limit: return its start and skip the rest as it arrives.
+                p.emit(p.at, p.at + limit, 1, true, .None, mut rec)
+                p.skip = .RestOfLine
+                p.at = n
+                return true
+            }
+            if is_blank(p.buffer, l) {
+                p.stats.blank_lines += 1
+                p.skip = .Nothing
+                p.advance(l.next, 1)
+            } else if p.skip is .Continuations && p.continues(l, false) {
+                p.stats.dropped_lines += 1
+                p.advance(l.next, 1)
+            } else {
+                p.skip = .Nothing
+                if p.csv is .Some(_) { return p.csv_entry(l, mut rec) }
+                return p.line_entry(l, mut rec)
+            }
+        }
+    }
+}
+
+/// Handles a byte order mark and chooses between CSV and line formats.
+/// Returns false when more input is needed.
+priv fn Parser.start(mut p: Parser) -> bool {
+    if p.at == 0 && p.line == 1 {
+        if p.buffer.len() < 3 && !p.finished { return false }
+        if std.bytes.starts_with(p.buffer, b"\xef\xbb\xbf") { p.advance(3, 0) }
+    }
+    let wants_csv = match p.opts.format {
+        .Auto => false
+        .Only(f) => {
+            if !(f is .Csv) {
+                p.started = true
+                return true
+            }
+            true
+        }
+    }
+    if wants_csv && !p.opts.csv_columns.is_empty() {
+        p.csv = .Some(CsvLayout.from_names(p.opts.csv_delimiter ?? ',', p.opts.csv_columns, p.opts.fields))
+        p.started = true
+        return true
+    }
+    // The header is the first line that is not blank.
+    while line_at(p.buffer, p.at, p.searched, p.finished) is .Some(l) {
+        if is_blank(p.buffer, l) {
+            p.stats.blank_lines += 1
+            p.advance(l.next, 1)
+        } else {
+            let layout = p.header(l, wants_csv)
+            if layout is .Some(_) { p.advance(l.next, 1) }
+            p.csv = move layout
+            p.started = true
+            return true
+        }
+    }
+    // A first line this long is no header.
+    p.started = p.finished || p.buffer.len() - p.at > p.opts.max_entry_bytes
+    p.started
+}
+
+/// The CSV layout from a header line. When CSV is required, any header will do.
+priv fn Parser.header(p: Parser, l: Line, required: bool) -> Option<CsvLayout> {
+    let line = p.buffer.view_range(l.from, l.to)
+    if p.opts.csv_delimiter is .Some(d) && required {
+        return .Some(CsvLayout.from_names(d, read_names(line, d), p.opts.fields))
+    }
+    let found = detect_csv(line, p.opts)
+    if found is .Some(_) || !required { return move found }
+    .Some(CsvLayout.from_names(',', read_names(line, ','), p.opts.fields))
+}
+
+/// Whether line `l` belongs to the plain-text entry before it.
+/// `traceback` says that the entry is an unfinished Python traceback.
+priv fn Parser.continues(p: Parser, l: Line, traceback: bool) -> bool {
+    let d: [u8] = p.buffer
+    let first = d[l.from]
+    let rest = d[l.from..l.to]
+    match p.opts.multiline {
+        .Off => false
+        .Indented => first == ' ' || first == '\t' || traceback || std.bytes.starts_with(rest, "Caused by:")
+        .UntilTimestamp => {
+            if !p.timed { return first == ' ' || first == '\t' }
+            !starts_timed(d, l.from, p.opts)
+        }
+    }
+}
+
+priv fn starts_timed(d: [u8], from: u64, opts: ParseOptions) -> bool {
+    let at = from + (if d[from] == '[' { 1 } else { 0 })
+    logforge.engine.timestamp.scan(d, at, opts.time) is .Some(_)
+}
+
+/// Collects an entry and its continuation lines.
+priv fn Parser.line_entry(mut p: Parser, first: Line, mut rec: logforge.engine.LogRecord) -> bool {
+    let to = first.to
+    let next = first.next
+    let lines: u64 = 1
+    let limit = p.opts.max_entry_bytes
+    let over = to - first.from > limit
+    let json = p.buffer.byte(first.from) == '{'
+    if over && !json { p.skip = .Continuations }
+    if p.opts.multiline is .UntilTimestamp && !p.timed { p.timed = starts_timed(p.buffer, first.from, p.opts) }
+    if !json && !(p.opts.multiline is .Off) {
+        let head = p.buffer.view_range(first.from, first.to)
+        let traceback = std.bytes.starts_with(head, "Traceback (most recent call last)")
+        while !over {
+            if next >= p.buffer.len() {
+                if p.finished { break }
+                return false // the next line decides whether the entry is complete
+            }
+            let .Some(l) = line_at(p.buffer, next, 0, p.finished) else {
+                if p.buffer.len() - next <= limit { return false }
+                break
+            }
+            if is_blank(p.buffer, l) { break }
+            let indented = std.bytes.is_space(p.buffer.byte(l.from))
+            if !p.continues(l, traceback) { break }
+            if lines >= p.opts.max_entry_lines || l.to - first.from > limit {
+                over = true
+                p.skip = .Continuations
+            } else {
+                to = l.to
+                next = l.next
+                lines += 1
+                // `ValueError: ...` ends a traceback.
+                if !indented { traceback = false }
+            }
+        }
+    }
+    p.emit(first.from, to, lines, over, .None, mut rec)
+    p.advance(next, lines)
+    true
+}
+
+/// Collects a CSV record, which continues while a quote is open.
+priv fn Parser.csv_entry(mut p: Parser, first: Line, mut rec: logforge.engine.LogRecord) -> bool {
+    let delimiter: u8 = if p.csv is .Some(layout) { layout.delimiter } else { ',' }
+    let q = QuoteState {}
+    q.line(p.buffer.view_range(first.from, first.to), delimiter)
+    let last = first
+    let lines: u64 = 1
+    let limit = p.opts.max_entry_bytes
+    while q.open {
+        let fits = lines < p.opts.max_entry_lines && last.next - first.from <= limit
+        let more: Option<Line> = if fits { line_at(p.buffer, last.next, 0, p.finished) } else { .None }
+        let .Some(l) = more else {
+            if fits && !p.finished && p.buffer.len() - first.from <= limit { return false }
+            // The quote never closes. Report this line alone and continue with the next one.
+            p.emit(first.from, first.to, 1, false, .Some(.InvalidCsv), mut rec)
+            p.advance(first.next, 1)
+            return true
+        }
+        q.line(p.buffer.view_range(l.from, l.to), delimiter)
+        last = l
+        lines += 1
+    }
+    p.emit(first.from, last.to, lines, false, .None, mut rec)
+    p.advance(last.next, lines)
+    true
+}
+
+/// Parses `buffer[from..to]` into `rec` and counts it.
+priv fn Parser.emit(mut p: Parser, from: u64, to: u64, lines: u64, over: bool, problem: Option<logforge.engine.Problem>, mut rec: logforge.engine.LogRecord) {
+    let limit = p.opts.max_entry_bytes
+    let end = if to - from > limit { char_floor(p.buffer, from, from + limit) } else { to }
+    let entry = p.buffer.view_range(from, end)
+    if rec.source != p.source { rec.source = p.source.clone() }
+    rec.line = p.line
+    rec.line_count = lines
+    rec.truncated = over || end < to
+    rec.lossy = !std.bytes.is_valid_utf8(entry)
+    if rec.lossy {
+        let fixed = std.text.from_utf8_lossy(entry)
+        read_entry(fixed, p.csv, p.opts, problem, mut p.scratch, mut rec)
+    } else {
+        read_entry(entry, p.csv, p.opts, problem, mut p.scratch, mut rec)
+    }
+    p.stats.entries += 1
+    if rec.problem is .Some(_) { p.stats.malformed += 1 }
+    if rec.lossy { p.stats.invalid_utf8 += 1 }
+    if rec.truncated { p.stats.truncated += 1 }
+}
+
+/// The largest offset not above `to` that does not split a UTF-8 character.
+priv fn char_floor(d: [u8], from: u64, to: u64) -> u64 {
+    let i = to
+    while i > from && to - i < 4 && i < d.len() && (d[i] & 0xc0) == 0x80 { i -= 1 }
+    i
+}
+
+/// Parses one entry, with plain text as the fallback for every format.
+priv fn read_entry(entry: [u8], layout: Option<CsvLayout>, opts: ParseOptions, problem: Option<logforge.engine.Problem>, mut scratch: Scratch, mut rec: logforge.engine.LogRecord) {
+    rec.reset(entry)
+    let failed = problem
+    if failed is .None {
+        if layout is .Some(l) {
+            if read_csv(entry, l, opts, mut scratch, mut rec) { return }
+            failed = .Some(.InvalidCsv)
+        } else {
+            let start = skip_spaces(entry, 0, entry.len())
+            let braced = at(entry, start) == '{'
+            let required = opts.format is .Only(f) && f is .Json
+            let allowed = required || opts.format is .Auto
+            if allowed && (braced || required) {
+                if braced && read_json(entry, opts, mut rec) { return }
+                failed = .Some(.InvalidJson)
+            }
+        }
+    }
+    if failed is .Some(_) { rec.reset(entry) }
+    read_text(entry, opts, mut rec)
+    rec.problem = failed
+}
+
+/// Parses text that is already in memory. Meant for tests and small inputs.
+pub fn parse_all(input: [u8], move opts: ParseOptions) -> Vec<logforge.engine.LogRecord> {
+    let p = Parser.new(move opts)
+    p.begin("memory")
+    p.feed(input)
+    p.finish()
+    let out: Vec<logforge.engine.LogRecord> = []
+    loop {
+        let rec = logforge.engine.LogRecord.new()
+        if !p.next(mut rec) { break }
+        out.push(move rec)
+    }
+    out
+}

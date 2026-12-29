@@ -1,0 +1,131 @@
+/// Severity levels and the names other loggers use for them.
+namespace logforge.engine
+
+/// Declared from least to most severe, so levels compare with `cmp` and [[Severity.rank]].
+/// `Unknown` is lowest: a minimum-level filter never selects it.
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity { Unknown, Trace, Debug, Info, Notice, Warn, Error, Fatal }
+
+pub const SEVERITY_COUNT: u64 = 8
+
+/// Position in the declaration order, from 0 to 7.
+pub fn Severity.rank(s: Severity) -> u64 {
+    match s {
+        .Unknown => 0
+        .Trace => 1
+        .Debug => 2
+        .Info => 3
+        .Notice => 4
+        .Warn => 5
+        .Error => 6
+        .Fatal => 7
+    }
+}
+
+/// The severity at a rank; anything above 7 is `Unknown`.
+pub fn Severity.from_rank(rank: u64) -> Severity {
+    match rank {
+        1 => .Trace
+        2 => .Debug
+        3 => .Info
+        4 => .Notice
+        5 => .Warn
+        6 => .Error
+        7 => .Fatal
+        _ => .Unknown
+    }
+}
+
+/// The normalised name, such as `WARN`.
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Unknown => "UNKNOWN"
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Notice => "NOTICE"
+        .Warn => "WARN"
+        .Error => "ERROR"
+        .Fatal => "FATAL"
+    }
+}
+
+/// `Error` and `Fatal` count as errors.
+pub fn Severity.is_error(s: Severity) -> bool { s.rank() >= 6 }
+
+priv fn same(label: [u8], name: str) -> bool {
+    label.len() == name.len() && std.bytes.eq_ignore_ascii_case(label, 0, label.len(), name)
+}
+
+/// Reads a severity name in any letter case. `WARNING` is `Warn`; `CRITICAL`, `ALERT`, `EMERG` and
+/// `PANIC` are `Fatal`; `SEVERE` is `Error`. Returns `None` for a name LogForge does not know.
+pub fn Severity.parse(label: [u8]) -> Option<Severity> {
+    if label.len() < 3 || label.len() > 13 { return .None }
+    let first: u8 = label[0] | 32
+    match first {
+        'i' => if same(label, "info") || same(label, "inf") || same(label, "information") || same(label, "informational") {
+            return .Some(.Info)
+        }
+        'e' => {
+            if same(label, "error") || same(label, "err") { return .Some(.Error) }
+            if same(label, "emerg") || same(label, "emergency") { return .Some(.Fatal) }
+        }
+        'w' => if same(label, "warn") || same(label, "warning") || same(label, "wrn") { return .Some(.Warn) }
+        'd' => if same(label, "debug") || same(label, "dbg") { return .Some(.Debug) }
+        't' => if same(label, "trace") || same(label, "trc") { return .Some(.Trace) }
+        'n' => if same(label, "notice") { return .Some(.Notice) }
+        'f' => if same(label, "fatal") || same(label, "ftl") { return .Some(.Fatal) }
+        'c' => if same(label, "critical") || same(label, "crit") { return .Some(.Fatal) }
+        's' => if same(label, "severe") { return .Some(.Error) }
+        'a' => if same(label, "alert") { return .Some(.Fatal) }
+        'p' => if same(label, "panic") { return .Some(.Fatal) }
+        'v' => if same(label, "verbose") { return .Some(.Trace) }
+        _ => ()
+    }
+    .None
+}
+
+/// Reads a severity stored in its own field, which may also be a number or a single letter:
+/// 0 to 7 as in syslog, or 10 to 60 as in Bunyan and Pino.
+pub fn Severity.parse_field(value: [u8]) -> Option<Severity> {
+    if Severity.parse(value) is .Some(s) { return .Some(s) }
+    if value.len() == 1 {
+        let c: u8 = value[0]
+        if c >= '0' && c <= '7' { return .Some(Severity.from_syslog((c - '0').to_u64())) }
+        return match c | 32 {
+            't' => .Some(.Trace)
+            'd' => .Some(.Debug)
+            'i' => .Some(.Info)
+            'n' => .Some(.Notice)
+            'w' => .Some(.Warn)
+            'e' => .Some(.Error)
+            'f' | 'c' => .Some(.Fatal)
+            _ => .None
+        }
+    }
+    if value.len() == 2 && value[1] == '0' {
+        return match value[0] {
+            '1' => .Some(.Trace)
+            '2' => .Some(.Debug)
+            '3' => .Some(.Info)
+            '4' => .Some(.Warn)
+            '5' => .Some(.Error)
+            '6' => .Some(.Fatal)
+            _ => .None
+        }
+    }
+    .None
+}
+
+/// Converts a syslog severity, where 0 is an emergency and 7 is debug.
+pub fn Severity.from_syslog(code: u64) -> Severity {
+    match code {
+        0 | 1 | 2 => .Fatal
+        3 => .Error
+        4 => .Warn
+        5 => .Notice
+        6 => .Info
+        7 => .Debug
+        _ => .Unknown
+    }
+}

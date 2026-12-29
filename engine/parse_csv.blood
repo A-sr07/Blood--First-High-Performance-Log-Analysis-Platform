@@ -1,0 +1,132 @@
+/// CSV records, read with the `csv` package. A quoted field may contain line breaks.
+namespace logforge.engine.parse
+
+/// One CSV column: its name and the part of the record it holds.
+pub struct Column {
+    pub name: str
+    pub found: Option<logforge.engine.fields.Match>
+}
+
+/// The CSV layout of the current input.
+pub struct CsvLayout {
+    pub delimiter: u8 = ','
+    pub columns: Vec<Column> = []
+}
+
+priv fn csv_options(delimiter: u8) -> csv.Options {
+    csv.Options { delimiter, ..csv.Options.rfc4180() }
+}
+
+/// Builds the columns from their names.
+pub fn CsvLayout.from_names(delimiter: u8, names: [str], map: logforge.engine.fields.FieldMap) -> CsvLayout {
+    let columns: Vec<Column> = []
+    for name in names {
+        let trimmed = name.trim()
+        let found = map.find(trimmed)
+        columns.push(Column { name: move trimmed, found })
+    }
+    CsvLayout { delimiter, columns: move columns }
+}
+
+/// Reads one line as a list of names. Returns an empty list when it is not valid CSV.
+pub fn read_names(line: [u8], delimiter: u8) -> Vec<str> {
+    let rec = csv.OwnedRecord.new()
+    let names: Vec<str> = []
+    try {
+        if csv.parse_record(line, 0, csv_options(delimiter), 1, mut rec)? is .Some(_) {
+            for i in 0..rec.len() { names.push(std.text.from_utf8_lossy(rec.field(i))) }
+        }
+    } catch { _ => return [] }
+    names
+}
+
+priv const DELIMITERS: [u8; 4] = [',', ';', '\t', '|']
+
+/// Recognises a CSV header: at least two columns, one of them a message and another a timestamp
+/// or a severity.
+pub fn detect_csv(line: [u8], opts: ParseOptions) -> Option<CsvLayout> {
+    for d in DELIMITERS {
+        if std.bytes.find_byte(line, 0, line.len(), d) < line.len() {
+            let layout = CsvLayout.from_names(d, read_names(line, d), opts.fields)
+            if layout.has(.Message) && (layout.has(.Timestamp) || layout.has(.Severity)) { return .Some(move layout) }
+        }
+    }
+    .None
+}
+
+priv fn CsvLayout.has(l: CsvLayout, role: logforge.engine.fields.Role) -> bool {
+    for c in l.columns {
+        if c.found is .Some(m) && m.role == role { return true }
+    }
+    false
+}
+
+/// Tracks whether a CSV record continues on the next line.
+@derive(Copy)
+pub struct QuoteState { pub open: bool = false }
+
+/// Advances over one line, without its line break.
+pub fn QuoteState.line(mut q: QuoteState, line: [u8], delimiter: u8) {
+    let n = line.len()
+    let first = std.bytes.find_byte(line, 0, n, '"')
+    if first == n { return }
+    let i: u64 = if q.open { first } else { 0 }
+    let start = !q.open
+    while i < n {
+        let c = line[i]
+        if q.open {
+            i = std.bytes.find_byte(line, i, n, '"')
+            if i == n { return }
+            if i + 1 < n && line[i + 1] == '"' {
+                i += 2
+            } else {
+                q.open = false
+                start = false
+                i += 1
+            }
+        } else if start && c == '"' {
+            q.open = true
+            i += 1
+        } else {
+            // Outside quotes only the next delimiter matters.
+            i = std.bytes.find_byte(line, i, n, delimiter) + 1
+            start = true
+        }
+    }
+}
+
+/// Reads `entry` into `rec`, which already holds it as raw text. Returns false when it is not
+/// a valid record.
+pub fn read_csv(entry: [u8], layout: CsvLayout, opts: ParseOptions, mut tmp: Scratch, mut rec: logforge.engine.LogRecord) -> bool {
+    let csv_opts = csv_options(layout.delimiter)
+    try {
+        if csv.parse_row(entry, 0, csv_opts, 1, mut tmp.spans)? is .None { return false }
+    } catch { _ => return false }
+    let slots = logforge.engine.fields.Slots.new()
+    let count = tmp.spans.len()
+    for i in 0..count {
+        let sp = tmp.spans[i]
+        let value = if sp.quoting is .Escaped {
+            csv.unescape_into(entry, csv_opts, sp.start, sp.end, mut tmp.bytes)
+            rec.append(tmp.bytes)
+        } else {
+            logforge.engine.Span { from: sp.start, to: sp.end }
+        }
+        if i < layout.columns.len() {
+            let column = layout.columns[i]
+            if column.found is .Some(_) || !value.is_empty() {
+                // Names of parts are never read back, so only metadata stores its name.
+                let field = logforge.engine.Field { key: rec.append(column.name), value, kind: .Text }
+                slots.offer(column.found, field, mut rec)
+            }
+        } else if rec.fields.len() < MAX_FIELDS {
+            let number = i + 1
+            let field = logforge.engine.Field { key: rec.append("column_$number"), value, kind: .Text }
+            rec.fields.push(field)
+        }
+    }
+    if count != layout.columns.len() { rec.problem = .Some(.ColumnCount) }
+    rec.format = .Csv
+    slots.apply(mut rec, opts.time)
+    true
+}

@@ -1,0 +1,236 @@
+namespace logforge.engine.parse
+
+priv fn auto(text: [u8]) -> Vec<logforge.engine.LogRecord> { parse_all(text, ParseOptions {}) }
+
+/// A compact description: time|severity|service|thread|request|message|fields.
+priv fn show(r: logforge.engine.LogRecord) -> str {
+    let time = match r.timestamp { .Some(t) => std.time.format_rfc3339(t), .None => "" }
+    let out = "$time|${r.severity.name()}|${r.opt_text(r.service) ?? ""}|${r.opt_text(r.thread) ?? ""}|${r.opt_text(r.request_id) ?? ""}|${r.message_text()}|"
+    for f in r.fields { out.push("${r.text(f.key)}=${r.text(f.value)};") }
+    out
+}
+
+priv fn assert_line(line: str, want: str) needs { std.test.Asserts } {
+    let records = auto(line)
+    std.test.assert_eq(line, records.len(), 1)
+    std.test.assert_eq(line, show(records[0]), want)
+    std.test.assert_eq("raw", records[0].raw_text(), line)
+}
+
+test "text: common layouts" {
+    assert_line("2026-01-02T03:04:05Z ERROR disk full", "2026-01-02T03:04:05Z|ERROR||||disk full|")
+    assert_line("2026-01-02 03:04:05,250 [WARN] [worker-3] [billing] slow query", "2026-01-02T03:04:05.25Z|WARN|billing|worker-3||slow query|")
+    assert_line("[2026-01-02 03:04:05] ERROR: payments: card refused", "2026-01-02T03:04:05Z|ERROR|payments|||card refused|")
+    assert_line("2026-01-02 03:04:05,123 - shop.cart - INFO - added item", "2026-01-02T03:04:05.123Z|INFO|shop.cart|||added item|")
+    assert_line("2026-01-02 03:04:05.123 | ERROR    | api:handler:12 - boom", "2026-01-02T03:04:05.123Z|ERROR||||api:handler:12 - boom|")
+    assert_line("2026-01-02 03:04:05.123  INFO 1234 --- [main] c.e.App   : Started", "2026-01-02T03:04:05.123Z|INFO|c.e.App|main||Started|pid=1234;")
+    assert_line("2026/01/02 03:04:05 [error] 31#0: *1 open() failed", "2026-01-02T03:04:05Z|ERROR||||31#0: *1 open() failed|")
+    assert_line("ERROR no timestamp here", "|ERROR||||no timestamp here|")
+    assert_line("2026-01-02T03:04:05Z ERROR [req-81] failed", "2026-01-02T03:04:05Z|ERROR|||req-81|failed|")
+}
+
+test "text: syslog and access logs" {
+    let old = ParseOptions { time: logforge.engine.timestamp.Context { reference: .Some(std.time.Timestamp { ns: 1_767_322_800_000_000_000 }) } }
+    let a = parse_all("Jan  2 03:04:05 web1 sshd[812]: Failed password", move old)
+    assert show(a[0]) == "2026-01-02T03:04:05Z|UNKNOWN|sshd|812||Failed password|host=web1;"
+    assert_line("<11>1 2026-01-02T03:04:05Z web1 app 77 ID47 - it broke", "2026-01-02T03:04:05Z|ERROR|app|77||it broke|host=web1;")
+    assert_line(r#"10.0.0.1 - - [02/Jan/2026:03:04:05 +0000] "GET /cart HTTP/1.1" 503 12 "-" "curl""#, r#"2026-01-02T03:04:05Z|ERROR||||"GET /cart HTTP/1.1" 503|client=10.0.0.1;status=503;method=GET;path=/cart;bytes=12;"#)
+}
+
+test "text: key=value lines and pairs inside messages" {
+    assert_line(r#"ts=2026-01-02T03:04:05Z level=error svc=api msg="said \"no\"" code=7"#, r#"2026-01-02T03:04:05Z|ERROR|api|||said "no"|code=7;"#)
+    assert_line("2026-01-02T03:04:05Z INFO done request_id=r7, took=12ms", "2026-01-02T03:04:05Z|INFO|||r7|done request_id=r7, took=12ms|took=12ms;")
+    assert_line("x=1 is not a pair line", "|UNKNOWN||||x=1 is not a pair line|x=1;")
+}
+
+test "text: a sentence keeps its first words" {
+    assert_line("Error loading page", "|UNKNOWN||||Error loading page|")
+    assert_line("server started", "|UNKNOWN||||server started|")
+    assert_line("2026-01-02T03:04:05Z ERROR Timeout: db did not answer", "2026-01-02T03:04:05Z|ERROR||||Timeout: db did not answer|")
+    assert_line("2026-01-02T03:04:05Z ERROR 500 responses returned", "2026-01-02T03:04:05Z|ERROR||||500 responses returned|")
+    assert_line("2026-01-02T03:04:05Z OOPS strange level", "2026-01-02T03:04:05Z|UNKNOWN||||OOPS strange level|")
+}
+
+test "json: fields, escapes, nesting and number levels" {
+    assert_line(r#"{"ts":"2026-01-02T03:04:05Z","level":"warning","msg":"a \"b\"\n\u00e9","service":"api","user":7,"ok":true,"tags":["x"],"n":null}"#, "2026-01-02T03:04:05Z|WARN|api|||a \"b\"\né|user=7;ok=true;tags=[\"x\"];n=null;")
+    assert_line(r#"{"time":1767323045250,"level":50,"msg":"m","trace_id":"t1"}"#, "2026-01-02T03:04:05.25Z|ERROR|||t1|m|")
+    assert_line(r#"{"log":{"level":"error","file":{"line":3}},"message":"m"}"#, "|ERROR||||m|log.file.line=3;")
+    assert_line(r#"{ "level" : "info" , "message" : "spaced" }"#, "|INFO||||spaced|")
+}
+
+test "json: preferred names win and nothing is lost" {
+    assert_line(r#"{"msg":"short","message":"long","level":"odd","time":"noon"}"#, "|UNKNOWN||||long|msg=short;time=noon;")
+    let r = auto(r#"{"level":"odd","msg":"m"}"#)
+    assert r[0].opt_text(r[0].label) == .Some("odd")
+    // Without a message the whole entry is the message.
+    assert_line("{\"a\":1}", "|UNKNOWN||||{\"a\":1}|a=1;")
+}
+
+test "json: invalid entries fall back to text and are reported" {
+    let p = Parser.new(ParseOptions { format: .Only(.Json) })
+    p.begin("app.log")
+    p.feed("{\"msg\":\"ok\"}\n{\"msg\": oops}\nplain ERROR text\n{\"msg\":\"a\"} trailing\n[1]\n")
+    p.finish()
+    let rec = logforge.engine.LogRecord.new()
+    let kinds: Vec<str> = []
+    while p.next(mut rec) { kinds.push(match rec.problem { .Some(x) => "${rec.line}:${x.name()}", .None => "${rec.line}:${rec.format.name()}" }) }
+    assert kinds == ["1:json", "2:invalid_json", "3:invalid_json", "4:invalid_json", "5:invalid_json"]
+    assert p.stats().malformed == 4
+}
+
+test "auto reads JSON and text in one input" {
+    let r = auto("starting\n{\"level\":\"error\",\"msg\":\"x\"}\n{broken\n")
+    assert r.len() == 3
+    assert r[0].problem is .None && r[1].format is .Json && r[2].problem is .Some(p) && p is .InvalidJson
+}
+
+test "configurable JSON names" {
+    let map = logforge.engine.fields.FieldMap { message: ["what"], severity: ["how_bad"], ..logforge.engine.fields.FieldMap.default() }
+    let r = parse_all(r#"{"what":"m","how_bad":"FATAL","msg":"other"}"#, ParseOptions { fields: move map })
+    assert show(r[0]) == "|FATAL||||m|msg=other;"
+}
+
+test "csv: header, quotes, line breaks and extra columns" {
+    let r = auto("time,level,service,message,region\n2026-01-02T03:04:05Z,ERROR,api,\"a, \"\"b\"\"\nc\",eu\n2026-01-02T03:04:06Z,INFO,api,fine,\n")
+    assert r.len() == 2
+    assert show(r[0]) == "2026-01-02T03:04:05Z|ERROR|api|||a, \"b\"\nc|region=eu;"
+    assert r[0].line == 2 && r[0].line_count == 2 && r[1].line == 4
+    assert show(r[1]) == "2026-01-02T03:04:06Z|INFO|api|||fine|"
+}
+
+test "csv: other delimiters and headerless input" {
+    let semi = auto("level;message\nWARN;low disk\n")
+    assert show(semi[0]) == "|WARN||||low disk|"
+    let r = parse_all("a@x|ERROR|boom", ParseOptions { format: .Only(.Csv), csv_delimiter: .Some('|'), csv_columns: ["who", "level", "message"] })
+    assert show(r[0]) == "|ERROR||||boom|who=a@x;"
+}
+
+test "csv: malformed records are reported and do not swallow the next ones" {
+    let r = auto("level,message\nERROR,\"never closed\nINFO,two\nINFO\nINFO,a,b\nWARN,last\n")
+    assert r.len() == 5
+    assert r[0].problem is .Some(a) && a is .InvalidCsv
+    assert r[0].line == 2 && r[1].line == 3 && r[1].message_text() == "two"
+    assert r[2].problem is .Some(b) && b is .ColumnCount
+    assert show(r[3]) == "|INFO||||a|column_3=b;"
+    assert r[4].problem is .None && r[4].line == 6
+}
+
+test "a comma in ordinary text is not a CSV header" {
+    let r = auto("message, level of detail\nnext\n")
+    assert r.len() == 1 || r[0].format is .Text
+    assert auto("2026-01-02T03:04:05Z ERROR a, b\nx, y\n")[0].format is .Text
+}
+
+test "multiline: stack traces stay with their entry" {
+    let text = "2026-01-02T03:04:05Z ERROR boom\n  at a.b(C.java:1)\nCaused by: x\n\tat d\n2026-01-02T03:04:06Z INFO next\n"
+    let r = auto(text)
+    assert r.len() == 2
+    assert r[0].line_count == 4 && r[1].line == 5
+    assert r[0].message_text() == "boom\n  at a.b(C.java:1)\nCaused by: x\n\tat d"
+    assert parse_all(text, ParseOptions { multiline: .Off }).len() == 5
+}
+
+test "multiline: a Python traceback includes its last line" {
+    let r = auto("Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad\nnext\n")
+    assert r.len() == 2
+    assert r[0].message_text().ends_with("ValueError: bad")
+}
+
+test "multiline: until the next timestamp" {
+    let r = parse_all("2026-01-02T03:04:05Z ERROR a\nSELECT 1\nFROM t\n2026-01-02T03:04:06Z INFO b", ParseOptions { multiline: .UntilTimestamp })
+    assert r.len() == 2 && r[0].line_count == 3
+}
+
+test "empty and blank inputs have no entries" {
+    assert auto("").is_empty()
+    assert auto("\n\r\n   \n").is_empty()
+    assert auto(b"\xef\xbb\xbf").is_empty()
+    assert auto("level,message\n").is_empty()
+}
+
+test "line numbers count blank lines and CRLF" {
+    let r = auto(b"\xef\xbb\xbfone\r\n\r\ntwo\r\nthree")
+    assert r.len() == 3
+    assert r[0].message_text() == "one" && r[1].line == 3 && r[2].line == 4
+}
+
+test "invalid UTF-8 is replaced and reported" {
+    let r = auto(b"ERROR caf\xff\nERROR ok\n")
+    assert r[0].lossy && !r[1].lossy
+    assert r[0].message_text() == "caf\u{FFFD}"
+}
+
+test "unicode survives" { assert_line("2026-01-02T03:04:05Z ERROR naïve 日本 🔥", "2026-01-02T03:04:05Z|ERROR||||naïve 日本 🔥|") }
+
+test "very long lines are cut and the next entry is intact" {
+    let long = "ERROR "
+    long.push("é".repeat(5_000))
+    long.push("\n  continuation\nINFO next\n")
+    for chunk in [7u64, 100, 100_000] {
+        let p = Parser.new(ParseOptions { max_entry_bytes: 1_000 })
+        p.begin("x")
+        let d: [u8] = long
+        let rec = logforge.engine.LogRecord.new()
+        let got: Vec<str> = []
+        let i: u64 = 0
+        while i < d.len() {
+            let to = if i + chunk < d.len() { i + chunk } else { d.len() }
+            p.feed(d[i..to])
+            while p.next(mut rec) { got.push("${rec.line}:${rec.raw_len}:${rec.truncated}:${rec.lossy}") }
+            i = to
+        }
+        p.finish()
+        while p.next(mut rec) { got.push("${rec.line}:${rec.raw_len}:${rec.truncated}:${rec.lossy}") }
+        assert got == ["1:1000:true:false", "3:9:false:false"]
+        assert p.stats().dropped_lines == 1
+    }
+}
+
+test "chunk boundaries never change the result" (seed: u64, mut t: std.Tape) {
+    let inputs: Vec<str> = [
+        "2026-01-02T03:04:05Z ERROR boom é\n  at x\n\nCaused by: y\r\n{\"level\":\"info\",\"msg\":\"z\"}\nlast"
+        "level,message\nERROR,\"a\nb \"\"q\"\"\"\nINFO,\"open\nWARN,x\n"
+    ]
+    let text = inputs[t.pick(2)]
+    let whole = auto(text)
+    let p = Parser.new(ParseOptions {})
+    p.begin("memory")
+    let d: [u8] = text
+    let i: u64 = 0
+    let n: u64 = 0
+    let rec = logforge.engine.LogRecord.new()
+    while i <= d.len() {
+        let to = i + 1 + t.pick(9)
+        if to > d.len() { to = d.len() }
+        p.feed(d[i..to])
+        if to == d.len() { p.finish() }
+        while p.next(mut rec) {
+            assert show(rec) == show(whole[n])
+            assert rec.line == whole[n].line && rec.line_count == whole[n].line_count
+            n += 1
+        }
+        i = if to == d.len() { to + 1 } else { to }
+    }
+    assert n == whole.len()
+}
+
+test "arbitrary bytes never trap and never lose a line" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8] = b"\n\n\r\",{}[]:= \\|-<>a1ERROR\xff\xc3\xa9"
+    let d: Vec<u8> = []
+    if t.pick(2) == 1 { d.push_bytes("level,message\n") }
+    for _ in 0..t.pick(200) { d.push(alphabet[t.pick(alphabet.len())]) }
+    let p = Parser.new(ParseOptions { max_entry_bytes: 50 })
+    p.begin("x")
+    p.feed(d)
+    p.finish()
+    let rec = logforge.engine.LogRecord.new()
+    while p.next(mut rec) {
+        assert rec.message.to <= rec.data.len()
+        assert std.bytes.is_valid_utf8(rec.message_bytes())
+        for f in rec.fields { assert f.value.to <= rec.data.len() }
+    }
+    let breaks: u64 = 0
+    for c in d { if c == '\n' { breaks += 1 } }
+    let tail: u64 = if !d.is_empty() && d[d.len() - 1] != '\n' { 1 } else { 0 }
+    assert p.stats().lines == breaks + tail
+}

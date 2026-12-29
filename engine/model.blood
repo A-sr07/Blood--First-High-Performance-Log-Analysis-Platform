@@ -1,0 +1,170 @@
+/// The structured form of one log entry, shared by every part of the engine.
+namespace logforge.engine
+
+/// A half-open byte range inside [[LogRecord.data]].
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+pub fn Span.len(s: Span) -> u64 { if s.to > s.from { s.to - s.from } else { 0 } }
+pub fn Span.is_empty(s: Span) -> bool { s.to <= s.from }
+
+/// How a field was written in the source, so an export can write it the same way.
+@derive(Copy, Eq, Show)
+pub enum ValueKind { Text, Number, Bool, Null, Json }
+
+/// One piece of additional metadata. Both spans point into the record's own data.
+@derive(Copy, Eq, Show)
+pub struct Field {
+    pub key: Span
+    pub value: Span
+    pub kind: ValueKind
+}
+
+/// The parser that produced a record.
+@derive(Copy, Eq, Show)
+pub enum Format { Text, Json, Csv }
+
+pub fn Format.name(f: Format) -> str {
+    match f { .Text => "text", .Json => "json", .Csv => "csv" }
+}
+
+/// Why an entry did not fit its format. Such an entry is kept and read as plain text.
+@derive(Copy, Eq, Show)
+pub enum Problem {
+    /// Looked like JSON, or JSON was required, but it is not one valid object.
+    InvalidJson
+    /// A CSV record has a quote that never closes, or text after a closing quote.
+    InvalidCsv
+    /// A CSV record has more or fewer columns than the header. Its columns are still used.
+    ColumnCount
+}
+
+pub fn Problem.name(p: Problem) -> str {
+    match p {
+        .InvalidJson => "invalid_json"
+        .InvalidCsv => "invalid_csv"
+        .ColumnCount => "column_count"
+    }
+}
+
+/// One log entry.
+///
+/// `data` holds the original entry once, followed by any text that had to be decoded, such as a
+/// JSON string with escapes. Every other part is a [[Span]] into it, so parsing copies an entry
+/// once. A parser reuses one record for the whole input; clone it to keep it.
+///
+/// `data` is always valid UTF-8 and spans never split a character.
+pub struct LogRecord {
+    pub data: std.bytes.Bytes
+    /// `data[..raw_len]` is the original entry, without its final line break.
+    pub raw_len: u64
+    /// Path or name of the input the entry came from.
+    pub source: str
+    /// 1-based number of the entry's first line, and how many lines it covers.
+    pub line: u64
+    pub line_count: u64
+    pub format: Format
+    /// Event time in UTC. `None` when the entry has none that could be read.
+    pub timestamp: Option<std.time.Timestamp>
+    pub severity: Severity
+    /// The severity as written, including names LogForge does not know.
+    pub label: Option<Span>
+    pub message: Span
+    pub service: Option<Span>
+    /// Process or thread identifier.
+    pub thread: Option<Span>
+    /// Request, trace or correlation identifier.
+    pub request_id: Option<Span>
+    pub fields: Vec<Field>
+    pub problem: Option<Problem>
+    /// Invalid UTF-8 was replaced with U+FFFD, so `raw` differs from the file.
+    pub lossy: bool
+    /// The entry exceeded a size limit and its end was dropped.
+    pub truncated: bool
+}
+
+/// An empty record to pass to a parser.
+pub fn LogRecord.new() -> LogRecord {
+    LogRecord {
+        data: std.bytes.Bytes.new()
+        raw_len: 0
+        source: ""
+        line: 0
+        line_count: 0
+        format: .Text
+        timestamp: .None
+        severity: .Unknown
+        label: .None
+        message: Span {}
+        service: .None
+        thread: .None
+        request_id: .None
+        fields: []
+        problem: .None
+        lossy: false
+        truncated: false
+    }
+}
+
+/// Clears everything except `source`, keeping allocated storage, and stores `entry` as the raw text.
+pub fn LogRecord.reset(mut r: LogRecord, entry: [u8]) {
+    r.data.clear()
+    r.data.push_bytes(entry)
+    r.raw_len = entry.len()
+    r.format = .Text
+    r.timestamp = .None
+    r.severity = .Unknown
+    r.label = .None
+    r.message = Span { from: 0, to: entry.len() }
+    r.service = .None
+    r.thread = .None
+    r.request_id = .None
+    r.fields.clear()
+    r.problem = .None
+}
+
+/// The bytes a span covers.
+pub fn LogRecord.bytes(r: LogRecord, s: Span) -> [u8] from { r } { r.data.view_range(s.from, s.to) }
+
+/// The original entry.
+pub fn LogRecord.raw(r: LogRecord) -> [u8] from { r } { r.data.view_range(0, r.raw_len) }
+
+/// The message, with escapes decoded.
+pub fn LogRecord.message_bytes(r: LogRecord) -> [u8] from { r } { r.bytes(r.message) }
+
+/// The bytes of an optional part, or an empty slice.
+pub fn LogRecord.part(r: LogRecord, s: Option<Span>) -> [u8] from { r } {
+    match s { .Some(at) => r.bytes(at), .None => r.data.view_range(0, 0) }
+}
+
+/// Appends decoded text after the original entry and returns where it is.
+pub fn LogRecord.append(mut r: LogRecord, text: [u8]) -> Span {
+    let from = r.data.len()
+    r.data.push_bytes(text)
+    Span { from, to: r.data.len() }
+}
+
+/// An owned copy of the text a span covers.
+pub fn LogRecord.text(r: LogRecord, s: Span) -> str { std.text.from_utf8_lossy(r.bytes(s)) }
+
+pub fn LogRecord.message_text(r: LogRecord) -> str { r.text(r.message) }
+pub fn LogRecord.raw_text(r: LogRecord) -> str { std.text.from_utf8_lossy(r.raw()) }
+
+/// An owned copy of an optional part.
+pub fn LogRecord.opt_text(r: LogRecord, s: Option<Span>) -> Option<str> {
+    match s { .Some(at) => .Some(r.text(at)), .None => .None }
+}
+
+/// The value of the first additional field named `key`.
+pub fn LogRecord.field(r: LogRecord, key: str) -> Option<str> {
+    for f in r.fields {
+        if std.bytes.eq(r.bytes(f.key), key) { return .Some(r.text(f.value)) }
+    }
+    .None
+}
+
+/// Whether the entry reports a failure.
+pub fn LogRecord.is_error(r: LogRecord) -> bool { r.severity.is_error() }

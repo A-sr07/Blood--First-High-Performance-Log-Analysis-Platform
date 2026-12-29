@@ -1,0 +1,443 @@
+/// Plain-text entries. The start of an entry is read as a series of known pieces: timestamp,
+/// severity, thread, service. Whatever follows is the message.
+namespace logforge.engine.parse
+
+/// Pieces looked for before the message begins.
+priv const MAX_PIECES: u64 = 10
+priv const MAX_NAME: u64 = 100
+
+priv fn span(from: u64, to: u64) -> logforge.engine.Span { logforge.engine.Span { from, to } }
+
+@inline
+priv fn at(d: [u8], i: u64) -> u8 { logforge.engine.timestamp.byte_at(d, i) }
+
+@inline
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn letter(c: u8) -> bool {
+    let l = c | 32
+    l >= 'a' && l <= 'z'
+}
+
+/// Characters of a service, logger or field name.
+priv fn name_byte(c: u8) -> bool {
+    letter(c) || digit(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == '$' || c == '@'
+}
+
+priv fn skip_spaces(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn name_end(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && name_byte(d[i]) { i += 1 }
+    i
+}
+
+/// Reads `entry` into `rec`, which already holds it as raw text. Never fails: an entry without
+/// any known piece becomes a message.
+pub fn read_text(entry: [u8], opts: ParseOptions, mut rec: logforge.engine.LogRecord) {
+    let end = entry.len()
+    let head = std.bytes.find_byte(entry, 0, end, '\n') // the first line
+    let i = skip_spaces(entry, 0, head)
+    if letter(at(entry, i)) || at(entry, i) == '@' {
+        let e = name_end(entry, i, head)
+        if at(entry, e) == '=' && read_pairs_line(entry, i, head, opts, mut rec) { return }
+    }
+    let p = Pieces { i, head }
+    p.syslog_priority(entry, mut rec)
+    p.time(entry, opts, mut rec)
+    if !p.timed && p.access_log(entry, head, opts, mut rec) { return }
+    if p.syslog { p.syslog_origin(entry, mut rec) }
+    p.pieces(entry, opts, mut rec)
+    rec.message = span(p.i, end)
+    read_pairs(entry, p.i, head, opts, mut rec)
+}
+
+/// Position while reading the start of an entry.
+@derive(Copy)
+priv struct Pieces {
+    i: u64
+    head: u64
+    timed: bool = false
+    syslog: bool = false
+}
+
+/// `<34>` or `<34>1 ` before a syslog entry: the number modulo 8 is the severity.
+priv fn Pieces.syslog_priority(mut p: Pieces, d: [u8], mut rec: logforge.engine.LogRecord) {
+    if at(d, p.i) != '<' { return }
+    let j = p.i + 1
+    let n: u64 = 0
+    while digit(at(d, j)) && j < p.i + 4 {
+        n = n * 10 + (at(d, j) - '0').to_u64()
+        j += 1
+    }
+    if j == p.i + 1 || at(d, j) != '>' || n > 191 { return }
+    rec.severity = logforge.engine.Severity.from_syslog(n % 8)
+    p.i = j + 1
+    p.syslog = true
+    if at(d, p.i) == '1' && at(d, p.i + 1) == ' ' { p.i += 2 }
+}
+
+/// A timestamp, alone or in brackets.
+priv fn Pieces.time(mut p: Pieces, d: [u8], opts: ParseOptions, mut rec: logforge.engine.LogRecord) {
+    let bracket = at(d, p.i) == '['
+    let from = if bracket { p.i + 1 } else { p.i }
+    let .Some(f) = logforge.engine.timestamp.scan(d, from, opts.time) else { return }
+    if f.end > p.head { return }
+    let next = at(d, f.end)
+    if bracket {
+        if next != ']' { return }
+    } else if f.end < p.head && (name_byte(next) || next == ':' && f.layout is .Epoch) {
+        return // part of a longer word
+    }
+    rec.timestamp = f.time
+    p.timed = true
+    p.i = if bracket { f.end + 1 } else { f.end }
+    // RFC 3164 has the host and program after its timestamp; RFC 5424 has them after a priority.
+    p.syslog = p.syslog || f.layout is .Syslog
+}
+
+/// After a syslog timestamp: `host program[pid]: message`, or for RFC 5424
+/// `host program pid message-id [data] message`.
+priv fn Pieces.syslog_origin(mut p: Pieces, d: [u8], mut rec: logforge.engine.LogRecord) {
+    let a = skip_spaces(d, p.i, p.head)
+    let host_end = name_or_colon_end(d, a, p.head)
+    if host_end == a || at(d, host_end) != ' ' { return }
+    let b = skip_spaces(d, host_end, p.head)
+    let app_end = name_end(d, b, p.head)
+    if app_end == b { return }
+    let c = at(d, app_end)
+    let done = app_end
+    if c == '[' {
+        let close = std.bytes.find_byte(d, app_end, p.head, ']')
+        if close == p.head || at(d, close + 1) != ':' { return }
+        rec.thread = .Some(span(app_end + 1, close))
+        done = close + 2
+    } else if c == ':' {
+        done = app_end + 1
+    } else if c == ' ' && !(rec.severity is .Unknown) {
+        // RFC 5424: process id, message id and structured data.
+        let pid_end = name_end(d, app_end + 1, p.head)
+        let id_end = name_end(d, pid_end + 1, p.head)
+        if pid_end == app_end + 1 || id_end <= pid_end + 1 || at(d, pid_end) != ' ' || at(d, id_end) != ' ' { return }
+        if at(d, app_end + 1) != '-' { rec.thread = .Some(span(app_end + 1, pid_end)) }
+        done = id_end + 1
+        if at(d, done) == '-' {
+            done += 1
+        } else {
+            while at(d, done) == '[' {
+                let close = std.bytes.find_byte(d, done, p.head, ']')
+                if close == p.head { return }
+                done = close + 1
+            }
+        }
+    } else {
+        return
+    }
+    if rec.fields.len() < MAX_FIELDS {
+        let key = rec.append("host")
+        rec.fields.push(logforge.engine.Field { key, value: span(a, host_end), kind: .Text })
+    }
+    rec.service = .Some(span(b, app_end))
+    p.i = skip_spaces(d, done, p.head)
+}
+
+priv fn name_or_colon_end(d: [u8], from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && (name_byte(d[i]) || d[i] == ':') { i += 1 }
+    i
+}
+
+/// A common or combined access log entry:
+/// `client ident user [02/Jan/2026:03:04:05 +0000] "GET / HTTP/1.1" 500 12 ...`.
+/// Its severity comes from the status: 5xx is an error, 4xx a warning, anything else information.
+priv fn Pieces.access_log(mut p: Pieces, d: [u8], end: u64, opts: ParseOptions, mut rec: logforge.engine.LogRecord) -> bool {
+    let open = std.bytes.find_byte(d, p.i, p.head, '[')
+    if open == p.head || open == p.i || !digit(at(d, open + 1)) { return false }
+    let .Some(f) = logforge.engine.timestamp.scan(d, open + 1, opts.time) else { return false }
+    if !(f.layout is .AccessLog) || at(d, f.end) != ']' { return false }
+    let quote = skip_spaces(d, f.end + 1, p.head)
+    if at(d, quote) != '"' { return false }
+    let close = quote + 1
+    while close < p.head && d[close] != '"' { close += if d[close] == '\\' { 2 } else { 1 } }
+    if close >= p.head { return false }
+    let status = skip_spaces(d, close + 1, p.head)
+    if !(digit(at(d, status)) && digit(at(d, status + 1)) && digit(at(d, status + 2))) || digit(at(d, status + 3)) {
+        return false
+    }
+    rec.timestamp = f.time
+    let class = at(d, status)
+    rec.severity = if class == '5' { .Error } else if class == '4' { .Warn } else { .Info }
+    let client_end = std.bytes.find_byte(d, p.i, open, ' ')
+    push_text(mut rec, "client", span(p.i, client_end), .Text)
+    push_text(mut rec, "status", span(status, status + 3), .Number)
+    let method_end = name_end(d, quote + 1, close)
+    if at(d, method_end) == ' ' {
+        push_text(mut rec, "method", span(quote + 1, method_end), .Text)
+        let path = method_end + 1
+        push_text(mut rec, "path", span(path, std.bytes.find_byte(d, path, close, ' ')), .Text)
+    }
+    let bytes = skip_spaces(d, status + 3, p.head)
+    let bytes_end = bytes
+    while digit(at(d, bytes_end)) { bytes_end += 1 }
+    if bytes_end > bytes { push_text(mut rec, "bytes", span(bytes, bytes_end), .Number) }
+    rec.message = span(quote, status + 3)
+    true
+}
+
+priv fn push_text(mut rec: logforge.engine.LogRecord, key: str, value: logforge.engine.Span, kind: logforge.engine.ValueKind) {
+    if value.is_empty() || rec.fields.len() >= MAX_FIELDS { return }
+    let k = rec.append(key)
+    rec.fields.push(logforge.engine.Field { key: k, value, kind })
+}
+
+/// Reads severity, thread, request and service pieces until something else begins.
+priv fn Pieces.pieces(mut p: Pieces, d: [u8], opts: ParseOptions, mut rec: logforge.engine.LogRecord) {
+    let has_level = !(rec.severity is .Unknown)
+    let spring = false
+    for _ in 0..MAX_PIECES {
+        let i = skip_spaces(d, p.i, p.head)
+        p.i = i
+        let c = at(d, i)
+        if i >= p.head { return }
+        // Separators between pieces: `|`, ` - `, `---`, and a colon after a piece.
+        if c == '|' && (p.timed || has_level) {
+            p.i = i + 1
+        } else if c == '-' && (p.timed || has_level) && (at(d, i + 1) == ' ' || std.bytes.starts_with(d[i..], "--- ")) {
+            p.i = if at(d, i + 1) == ' ' { i + 2 } else { i + 4 }
+        } else if c == ':' && at(d, i + 1) == ' ' && (p.timed || has_level) {
+            p.i = i + 2
+        } else if c == '[' {
+            let limit = if p.head - i > MAX_NAME { i + MAX_NAME } else { p.head }
+            let close = std.bytes.find_byte(d, i, limit, ']')
+            if close == limit { return }
+            let inner = span(i + 1, close)
+            if !has_level && set_level(d, inner, mut rec) {
+                has_level = true
+            } else if spring {
+                rec.thread = .Some(inner)
+            } else if (p.timed || has_level) && !bracket(d, inner, opts, mut rec) {
+                return
+            } else if !p.timed && !has_level {
+                return
+            }
+            p.i = close + 1
+        } else {
+            let e = name_end(d, i, p.head)
+            if e == i { return }
+            let next = at(d, e)
+            let word = span(i, e)
+            if !has_level && bare_level(d, word, next, p.timed) && set_level(d, word, mut rec) {
+                has_level = true
+                p.i = if next == ':' { e + 1 } else { e }
+            } else if has_level && all_digits(d, word) && std.bytes.starts_with(d[skip_spaces(d, e, p.head)..], "--- ") {
+                push_text(mut rec, "pid", word, .Number) // Spring Boot: `INFO 1234 --- [main] logger : message`
+                spring = true
+                p.i = e
+            } else if (p.timed || has_level) && opts.guess_service && rec.service is .None
+                && service_end(d, word, spring, !has_level, p.head, mut rec) is .Some(after) {
+                rec.service = .Some(word)
+                p.i = after
+            } else {
+                return
+            }
+        }
+    }
+}
+
+priv fn set_level(d: [u8], word: logforge.engine.Span, mut rec: logforge.engine.LogRecord) -> bool {
+    let .Some(s) = logforge.engine.Severity.parse(d[word.from..word.to]) else { return false }
+    rec.severity = s
+    rec.label = .Some(word)
+    true
+}
+
+/// Whether a word outside brackets may be a severity. `Error loading page` starts a sentence, so
+/// a word must be all capitals or end with a colon, unless it follows a timestamp in lower case.
+priv fn bare_level(d: [u8], word: logforge.engine.Span, next: u8, timed: bool) -> bool {
+    if word.len() < 3 || word.len() > 13 { return false }
+    if next == ':' || next == '|' { return true }
+    if next != ' ' && next != '\t' && next != 0 { return false }
+    let upper = true
+    let lower = true
+    for c in d[word.from..word.to] {
+        if c >= 'a' && c <= 'z' { upper = false }
+        if c >= 'A' && c <= 'Z' { lower = false }
+    }
+    upper || lower && timed
+}
+
+priv fn all_digits(d: [u8], word: logforge.engine.Span) -> bool {
+    for c in d[word.from..word.to] { if !digit(c) { return false } }
+    true
+}
+
+/// Reads the inside of brackets after a timestamp or severity. Returns false when it looks like
+/// part of the message.
+priv fn bracket(d: [u8], inner: logforge.engine.Span, opts: ParseOptions, mut rec: logforge.engine.LogRecord) -> bool {
+    if inner.is_empty() { return true }
+    let text = d[inner.from..inner.to]
+    if std.bytes.find_byte(text, 0, text.len(), '=') < text.len() { return false }
+    if rec.request_id is .None && request_like(text) {
+        rec.request_id = .Some(inner)
+        return true
+    }
+    if rec.thread is .None && thread_like(text) {
+        rec.thread = .Some(inner)
+        return true
+    }
+    if rec.service is .None && opts.guess_service && name_end(d, inner.from, inner.to) == inner.to {
+        rec.service = .Some(inner)
+        return true
+    }
+    false
+}
+
+priv const REQUEST_PREFIXES: [str; 6] = ["req-", "req_", "request-", "trace-", "corr-", "x-request-"]
+priv const THREAD_PREFIXES: [str; 8] = ["main", "thread", "worker", "pool-", "http-nio", "exec-", "pid", "tid"]
+
+priv fn has_prefix(text: [u8], prefix: str) -> bool {
+    text.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
+}
+
+priv fn request_like(text: [u8]) -> bool {
+    for p in REQUEST_PREFIXES { if has_prefix(text, p) { return true } }
+    // A UUID.
+    text.len() == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' && text[23] == '-'
+}
+
+priv fn thread_like(text: [u8]) -> bool {
+    let digits = true
+    for c in text { if !digit(c) && c != '#' && c != ':' { digits = false } }
+    if digits { return true }
+    for p in THREAD_PREFIXES { if has_prefix(text, p) { return true } }
+    false
+}
+
+/// Whether the word at `word` names a service, and where the text after it begins:
+/// `name: `, `name[12]: `, `name | `, `name - ` before a severity, or `logger   : ` in Spring Boot.
+priv fn service_end(d: [u8], word: logforge.engine.Span, spring: bool, before_level: bool, head: u64, mut rec: logforge.engine.LogRecord) -> Option<u64> {
+    if word.len() > MAX_NAME || !letter(d[word.from]) { return .None }
+    let e = word.to
+    let next = at(d, e)
+    if next == '[' {
+        let close = std.bytes.find_byte(d, e, head, ']')
+        if close < head && at(d, close + 1) == ':' && all_digits(d, span(e + 1, close)) {
+            rec.thread = .Some(span(e + 1, close))
+            return .Some(close + 2)
+        }
+        return .None
+    }
+    if next == ':' && (at(d, e + 1) == ' ' || e + 1 == head) && service_name(d, word) { return .Some(e + 1) }
+    let after = skip_spaces(d, e, head)
+    if at(d, after) == '|' { return .Some(after + 1) }
+    if before_level && after > e && at(d, after) == '-' && at(d, after + 1) == ' ' { return .Some(after + 2) }
+    if spring && at(d, after) == ':' { return .Some(after + 1) }
+    .None
+}
+
+/// `payments:` and `com.shop.Cart:` name services. `Timeout:` and `NullPointerException:` begin
+/// messages, so a plain capitalised word does not count.
+priv fn service_name(d: [u8], word: logforge.engine.Span) -> bool {
+    let c = d[word.from]
+    if c >= 'a' && c <= 'z' { return true }
+    for b in d[word.from..word.to] { if b == '.' || b == '-' || b == '_' { return true } }
+    false
+}
+
+/// The value of `key=value` starting at `i`: a quoted string or everything up to a space.
+/// Returns the value, the offset after it, and whether it was quoted and complete.
+priv fn pair_value(d: [u8], i: u64, head: u64) -> (logforge.engine.Span, u64, bool) {
+    if at(d, i) == '"' {
+        let j = i + 1
+        while j < head && d[j] != '"' { j += if d[j] == '\\' { 2 } else { 1 } }
+        if j < head { return (span(i + 1, j), j + 1, true) }
+    }
+    let j = i
+    while j < head && d[j] != ' ' && d[j] != '\t' { j += 1 }
+    (span(i, j), j, false)
+}
+
+/// Copies a quoted value without its backslashes when it has any.
+priv fn unquote(d: [u8], value: logforge.engine.Span, mut rec: logforge.engine.LogRecord) -> logforge.engine.Span {
+    if std.bytes.find_byte(d, value.from, value.to, '\\') == value.to { return value }
+    let from = rec.data.len()
+    let i = value.from
+    while i < value.to {
+        let c = d[i]
+        if c == '\\' && i + 1 < value.to {
+            i += 1
+            let e = d[i]
+            rec.data.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else { e })
+        } else {
+            rec.data.push_byte(c)
+        }
+        i += 1
+    }
+    span(from, rec.data.len())
+}
+
+/// Reads a line made only of `key=value` pairs. Returns false, changing nothing, when it is not one
+/// or when it has no message, timestamp or severity.
+priv fn read_pairs_line(d: [u8], from: u64, head: u64, opts: ParseOptions, mut rec: logforge.engine.LogRecord) -> bool {
+    let slots = logforge.engine.fields.Slots.new()
+    let kept = rec.data.len()
+    let i = from
+    while i < head {
+        let e = name_end(d, i, head)
+        let ok = e > i && at(d, e) == '=' && rec.fields.len() < MAX_FIELDS
+        if !ok {
+            rec.fields.clear()
+            rec.data.truncate(kept)
+            return false
+        }
+        let (value, next, quoted) = pair_value(d, e + 1, head)
+        let v = if quoted { unquote(d, value, mut rec) } else { value }
+        slots.offer(opts.fields.find(d[i..e]), logforge.engine.Field { key: span(i, e), value: v, kind: .Text }, mut rec)
+        i = skip_spaces(d, next, head)
+    }
+    if !(slots.items[0].used || slots.items[1].used) && !slots.items[2].used {
+        rec.fields.clear()
+        rec.data.truncate(kept)
+        return false
+    }
+    slots.apply(mut rec, opts.time)
+    true
+}
+
+/// Finds `key=value` pairs inside a message. The message keeps them; they also become metadata,
+/// and fill the service, thread and request when those are still unknown.
+priv fn read_pairs(d: [u8], from: u64, head: u64, opts: ParseOptions, mut rec: logforge.engine.LogRecord) {
+    let i = from
+    while i < head && rec.fields.len() < MAX_FIELDS {
+        let eq = std.bytes.find_byte(d, i, head, '=')
+        if eq >= head { return }
+        let k = eq
+        while k > i && name_byte(d[k - 1]) { k -= 1 }
+        i = eq + 1
+        let starts_word = k == from || !(name_byte(d[k - 1]) || d[k - 1] == '=')
+        if k < eq && letter(d[k]) && starts_word && at(d, eq + 1) != '=' && at(d, eq + 1) != ' ' && eq + 1 < head {
+            let (raw, next, quoted) = pair_value(d, eq + 1, head)
+            // Punctuation after an unquoted value belongs to the sentence.
+            let stop = raw.to
+            while !quoted && stop > raw.from && (d[stop - 1] == ',' || d[stop - 1] == ';' || d[stop - 1] == ')' || d[stop - 1] == ']') { stop -= 1 }
+            let value = if quoted { unquote(d, raw, mut rec) } else { span(raw.from, stop) }
+            i = next
+            if !value.is_empty() {
+                let role = opts.fields.find(d[k..eq])
+                let taken = if role is .Some(m) {
+                    match m.role {
+                        .Service if rec.service is .None => { rec.service = .Some(value); true }
+                        .Thread if rec.thread is .None => { rec.thread = .Some(value); true }
+                        .RequestId if rec.request_id is .None => { rec.request_id = .Some(value); true }
+                        _ => false
+                    }
+                } else { false }
+                if !taken { rec.fields.push(logforge.engine.Field { key: span(k, eq), value, kind: .Text }) }
+            }
+        }
+    }
+}
