@@ -1,0 +1,238 @@
+/// The HTTP interface: every address, what it takes and what it answers. No work is done here.
+namespace logforge.server
+
+/// Which entries are wanted. All that is given must hold.
+@derive(http.Query, Eq, Show)
+pub struct EntryFilter {
+    pub dataset: Vec<u64>
+    /// The lowest severity.
+    pub level: Option<str>
+    pub severity: Vec<str>
+    pub from: Option<str>
+    pub to: Option<str>
+    pub zone: Option<str>
+    pub service: Vec<str>
+    pub source: Vec<str>
+    pub category: Vec<str>
+    pub request_id: Option<str>
+    pub group: Option<u64>
+}
+
+/// Which text entries contain.
+@derive(http.Query, Eq, Show)
+pub struct TextFilter {
+    /// All of these.
+    pub q: Vec<str>
+    /// At least one of these.
+    pub any: Vec<str>
+    /// None of these.
+    pub exclude: Vec<str>
+    pub mode: Mode = .Text
+    pub case_sensitive: bool = false
+}
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum Mode { Text, Word, Regex }
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum Sort { Time, Entry }
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum Direction { Desc, Asc }
+
+/// Which part of a long list of entries is wanted.
+@derive(http.Query, Eq, Show)
+pub struct EntryRange {
+    pub limit: u64 = 100
+    pub cursor: Option<str>
+    pub sort: Sort = .Time
+    pub order: Direction = .Desc
+}
+
+/// Which part of a short list is wanted, newest first.
+@derive(http.Query, Eq, Show)
+pub struct ListRange {
+    pub limit: u64 = 100
+    pub cursor: Option<str>
+}
+
+/// What rankings count.
+@derive(http.Query, Eq, Show)
+pub struct RankFilter {
+    pub dataset: Vec<u64>
+    pub from: Option<str>
+    pub to: Option<str>
+    pub zone: Option<str>
+    pub limit: u64 = 100
+}
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum GroupSort { Errors, Latest }
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum Detail { Full, Totals }
+
+/// How deep the statistics go.
+@derive(http.Query, Eq, Show)
+pub struct StatsOptions {
+    pub detail: Detail = .Full
+    pub top: u64 = 10
+    /// Seconds in one step of the timeline. 0 chooses.
+    pub interval: u64 = 0
+}
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum LogFormat { Jsonl, Csv, Text }
+
+@derive(Copy, Eq, Show, http.ParamValue)
+pub enum ReportFormat { Json, Csv, Html, Text }
+
+/// How an uploaded log is read.
+@derive(http.Query, Eq, Show)
+pub struct UploadOptions {
+    /// The name of the file, without a folder.
+    pub name: Option<str>
+    pub format: Option<str>
+    pub zone: Option<str>
+    pub multiline: Option<str>
+    /// Store it although it is stored already.
+    pub again: bool = false
+}
+
+/// Files to import from the folder that the server was given for this.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct DatasetRequest {
+    /// Paths inside the import folder.
+    pub files: Vec<str>
+    pub name: Option<str> = .None
+    pub format: Option<str> = .None
+    pub zone: Option<str> = .None
+    pub multiline: Option<str> = .None
+    pub again: bool = false
+}
+
+/// What a report covers. Everything but the name is optional.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+@std.Json(deny_unknown_fields)
+pub struct ReportRequest {
+    pub name: str
+    pub datasets: Vec<u64> = []
+    pub level: Option<str> = .None
+    pub severity: Vec<str> = []
+    pub from: Option<str> = .None
+    pub to: Option<str> = .None
+    pub zone: Option<str> = .None
+    pub service: Vec<str> = []
+    pub source: Vec<str> = []
+    pub category: Vec<str> = []
+    pub request_id: Option<str> = .None
+    pub q: Vec<str> = []
+    pub top: u64 = 10
+    pub interval: u64 = 0
+}
+
+@derive(http.Api)
+@http.Api(prefix: "/api")
+pub service Api {
+    /// Whether the server and its database work.
+    @http.get(path: "/health", body_plan: .Worker, max_body: 0)
+    fn health() -> Health fails { http.Answered }
+
+    /// Stored entries, newest first unless asked otherwise.
+    @http.get(path: "/logs", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter, range)
+    fn logs(filter: EntryFilter, range: EntryRange) -> EntryPage fails { http.Answered }
+
+    /// Stored entries that contain a text.
+    @http.get(path: "/logs/search", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter, text, range)
+    fn search(filter: EntryFilter, text: TextFilter, range: EntryRange) -> EntryPage fails { http.Answered }
+
+    /// Entries as a file: JSON Lines, CSV or text. A long one comes in parts.
+    @http.get(path: "/logs/export", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter, text)
+    fn export_logs(filter: EntryFilter, text: TextFilter, format: Option<LogFormat>, limit: Option<u64>, cursor: Option<str>, sort: Option<Sort>, order: Option<Direction>) -> http.Response fails { http.Answered }
+
+    /// One entry with its original text.
+    @http.get(path: "/logs/{id}", body_plan: .Worker, max_body: 0)
+    fn log(id: u64) -> Entry fails { http.Answered }
+
+    /// Stores the log in the request body as a new dataset.
+    @http.post(path: "/logs/upload", body_plan: .Worker, max_body: 1_073_741_824, status: 201)
+    @http.query_struct(options)
+    @http.raw_body(data)
+    fn upload(options: UploadOptions, data: [u8]) -> ImportAnswer fails { http.Answered }
+
+    /// Totals, and a report over the chosen entries: severities, services, error groups, timeline and anomalies.
+    @http.get(path: "/stats", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter, options)
+    fn stats(filter: EntryFilter, options: StatsOptions) -> Stats fails { http.Answered }
+
+    /// Stored errors, newest first unless asked otherwise.
+    @http.get(path: "/errors", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter, text, range)
+    fn errors(filter: EntryFilter, text: TextFilter, range: EntryRange) -> EntryPage fails { http.Answered }
+
+    /// Errors with the same message, apart from its variable parts, counted together.
+    @http.get(path: "/errors/groups", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter)
+    fn error_groups(filter: RankFilter, sort: Option<GroupSort>) -> ErrorGroups fails { http.Answered }
+
+    /// Services, those with the most entries first.
+    @http.get(path: "/services", body_plan: .Worker, max_body: 0)
+    @http.query_struct(filter)
+    fn services(filter: RankFilter) -> Services fails { http.Answered }
+
+    /// Saved reports, newest first.
+    @http.get(path: "/reports", body_plan: .Worker, max_body: 0)
+    @http.query_struct(range)
+    fn reports(range: ListRange) -> ReportList fails { http.Answered }
+
+    /// Analyses stored entries and saves the result.
+    @http.post(path: "/reports", body_plan: .Worker, max_body: 65_536, status: 201)
+    @http.body(wanted)
+    fn create_report(wanted: ReportRequest) -> ReportInfo fails { http.Answered }
+
+    /// A saved report with its content.
+    @http.get(path: "/reports/{id}", body_plan: .Worker, max_body: 0)
+    fn report(id: u64) -> SavedAnalysis fails { http.Answered }
+
+    /// Deletes a saved report. The entries it was made from stay.
+    @http.delete(path: "/reports/{id}", body_plan: .Worker, max_body: 0, status: 204)
+    fn delete_report(id: u64) fails { http.Answered }
+
+    /// A saved report as a file: JSON, CSV with the error groups, HTML or text.
+    @http.get(path: "/reports/{id}/export", body_plan: .Worker, max_body: 0)
+    fn export_report(id: u64, format: Option<ReportFormat>) -> http.Response fails { http.Answered }
+
+    /// Datasets, newest first. Each import, upload or time of watching makes one.
+    @http.get(path: "/datasets", body_plan: .Worker, max_body: 0)
+    @http.query_struct(range)
+    fn datasets(range: ListRange) -> DatasetList fails { http.Answered }
+
+    /// Imports files from the import folder of the server.
+    @http.post(path: "/datasets", body_plan: .Worker, max_body: 65_536, status: 201)
+    @http.body(wanted)
+    fn create_dataset(wanted: DatasetRequest) -> ImportAnswer fails { http.Answered }
+
+    /// Compares two datasets, such as the logs from before and after a release.
+    @http.get(path: "/datasets/compare", body_plan: .Worker, max_body: 0)
+    fn compare(old: u64, new: u64, top: Option<u64>) -> logforge.engine.analyze.Comparison fails { http.Answered }
+
+    /// One dataset with its files.
+    @http.get(path: "/datasets/{id}", body_plan: .Worker, max_body: 0)
+    fn dataset(id: u64) -> DatasetDetail fails { http.Answered }
+
+    /// Deletes a dataset with all its entries.
+    @http.delete(path: "/datasets/{id}", body_plan: .Worker, max_body: 0)
+    fn delete_dataset(id: u64) -> Deleted fails { http.Answered }
+
+    /// What the server watches, and how that goes.
+    @http.get(path: "/monitor", body_plan: .Worker, max_body: 0)
+    fn monitor() -> Monitor fails { http.Answered }
+
+    /// This interface as an OpenAPI document.
+    @http.get(path: "/openapi.json", body_plan: .Worker, max_body: 0)
+    fn openapi() -> http.Response fails { http.Answered }
+}

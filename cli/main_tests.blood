@@ -1,7 +1,7 @@
 namespace logforge
 
 /// Files in memory, a clock that moves only on request, and captured output.
-layer Desk = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.Capture, Terminal.Fixed, std.tasks.Tasks.Deterministic }
+layer Desk = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.Capture, Terminal.Fixed, Serving.Told, std.tasks.Tasks.Deterministic }
 
 priv const LOG: str = """
     2026-01-02T10:00:00Z INFO [api] started
@@ -31,7 +31,7 @@ fn read_back(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
 priv struct Ran { code: u8, out: str, err: str }
 
 /// Runs one command with its own output.
-priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { std.Malformed } {
+priv fn ran(args: Vec<str>) -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, Serving, std.sys.Signals, std.tasks.Tasks } fails { std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
     let code = run(args)
@@ -91,7 +91,7 @@ test "wrong usage exits 2 with a reason and leaves stdout empty" {
 }
 
 test "a closed stdout exits 1" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.BrokenPipe, Terminal.Fixed, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.BrokenPipe, Terminal.Fixed, Serving.Told, std.tasks.Tasks.Deterministic } {
         logs()?
         assert run(["version"]) == 1
         assert run(["analyze", "a.log"]) == 1
@@ -100,7 +100,7 @@ test "a closed stdout exits 1" {
 }
 
 test "a full disk is reported" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.Full, Terminal.Fixed, std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Empty, std.sys.Signals.Test, std.sys.Stdio.Full, Terminal.Fixed, Serving.Told, std.tasks.Tasks.Deterministic } {
         logs()?
         assert run(["analyze", "a.log"]) == 1
         assert run(["filter", "a.log"]) == 1
@@ -313,5 +313,34 @@ test "an interruption gives a partial result and exit code 130" {
         assert a.code == 130 && a.err.contains("stopped early")
         assert std.json.decode<logforge.ingest.Analysis>(a.out)?.interrupted
         assert std.sys.Signals.Test.open_count() == 0
+    }
+}
+
+/// Tells what the server would have been started with.
+layer Serving.Told: Serving needs { std.sys.Stdio } {
+    fn start(database: str, settings: logforge.server.Settings, ready: u16 -> ()) fails { sql.Error, logforge.store.StoreError, std.sys.IoError } {
+        ready(settings.port)
+        for w in settings.watch { std.sys.Stdio.write_out("watch ${w.name} ${w.path}\n")? }
+        std.sys.Stdio.write_out("$database ${settings.max_upload} ${settings.import_dir ?? "none"} ${settings.verbose}\n")?
+    }
+}
+
+test "serve checks its options before it starts" {
+    provide { Desk } {
+        std.sys.Fs.make_dir_all("/logs/old")?
+        std.sys.write_text("/logs/a.log", LOG)?
+        let r = ran(["serve", "--db", "/data/x.db", "--port", "9000", "--watch", "/logs/a.log", "--watch", "/logs/../b.log", "--max-upload", "5", "--import-dir", "/logs/old/.."])?
+        assert r.code == 0 && r.out == "LogForge answers at http://127.0.0.1:9000/api/ and only on this computer. Ctrl+C stops it.\nwatch /logs/a.log /logs/a.log\nwatch /logs/../b.log /b.log\n/data/x.db 5242880 /logs false\n"
+        assert std.sys.Fs.exists("/data/x.db")?
+        let mistakes: Vec<Vec<str>> = [["--port", "65536"], ["--max-upload", "0"], ["--max-upload", "1025"], ["--watch", "/a", "--watch", "/./a"], ["--import-dir", "/logs/a.log"]]
+        for bad in mistakes {
+            let args: Vec<str> = ["serve", "--db", "/data/y.db"]
+            for b in bad { args.push(b.clone()) }
+            let r = ran(args)?
+            assert r.code == 2 && r.out.is_empty() && r.err.contains(bad[0])
+        }
+        // A mistake in the options creates no database.
+        assert !std.sys.Fs.exists("/data/y.db")?
+        assert ran(["serve", "--db", "/data/y.db", "--import-dir", "/nothing"])?.code == 1
     }
 }

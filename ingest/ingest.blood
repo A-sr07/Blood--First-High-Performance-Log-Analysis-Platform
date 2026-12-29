@@ -25,7 +25,7 @@ pub fn FileError.message(e: FileError) -> str {
 }
 
 /// What the system knows about a file.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct FileInfo {
     pub path: str
     pub bytes: u64
@@ -199,7 +199,7 @@ pub fn hash_prefixes(path: str, lengths: [u64]) -> (Vec<Vec<u8>>, std.hash.Blake
 }
 
 /// The outcome for one of the files given to [[analyze]].
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct FileOutcome {
     pub path: str
     pub info: Option<FileInfo>
@@ -210,7 +210,7 @@ pub struct FileOutcome {
 }
 
 /// A finished analysis of one or more files.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Analysis {
     pub files: Vec<FileOutcome>
     pub failed_files: u64

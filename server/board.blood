@@ -1,0 +1,120 @@
+/// What the tasks of the server know in common.
+namespace logforge.server
+
+/// How the server is set up.
+pub struct Settings {
+    /// 0 lets the system choose.
+    pub port: u16 = 8471
+    /// Largest upload in bytes.
+    pub max_upload: u64 = 104_857_600
+    /// The folder from which `POST /api/datasets` may import, as a full path without links.
+    pub import_dir: Option<str> = .None
+    /// Files to follow, with the names to show.
+    pub watch: Vec<Watched> = []
+    /// Requests per second, with twice as many for a moment.
+    pub rate: u64 = 200
+    /// Connections to the event stream.
+    pub max_listeners: u64 = 16
+    /// Milliseconds for searches and for analyses in one request.
+    pub search_ms: u64 = 2_000
+    pub analysis_ms: u64 = 30_000
+    /// Print a line for each request, without the values of its parameters.
+    pub verbose: bool = false
+}
+
+/// A file to follow: the name that was given, and the full path.
+@derive(Eq, Show)
+pub struct Watched { pub name: str, pub path: str }
+
+/// Accepted by the interface, and by memory: an upload is held in it up to three times.
+pub const MOST_UPLOAD: u64 = 1_073_741_824
+
+/// An analysis that is kept in case somebody asks again.
+priv struct Kept { key: str, stats: Stats }
+
+priv const MAX_KEPT: u64 = 8
+
+priv struct Notes {
+    totals: logforge.store.Totals
+    monitor: Monitor
+    /// Connections to the event stream.
+    listeners: Vec<u64>
+    kept: Vec<Kept>
+}
+
+pub struct Board {
+    priv notes: std.sync.Mutex<Notes>
+    priv stop: std.sync.WaitFlag
+    started_ns: i64
+    start: u64
+}
+
+fn Board.new() -> Board needs { std.sys.Clock } {
+    let monitor = Monitor { watching: false, files: [], dataset: .None, burst: false, waits: false, error: .None, listeners: 0 }
+    Board {
+        notes: std.sync.Mutex.new(Notes { totals: logforge.store.Totals { sessions: 0, entries: 0, errors: 0, warnings: 0, last_entry: 0, last_session: 0, running: 0 }, monitor: move monitor, listeners: [], kept: [] })
+        stop: std.sync.WaitFlag.new()
+        started_ns: std.sys.Clock.wall().ns
+        start: std.sys.Clock.now()
+    }
+}
+
+fn Board.release(move b: Board) {
+    let Board { notes, stop, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move notes)
+    stop.close()
+}
+
+/// Tells everything that runs to come to an end.
+fn Board.end(b: Board) { b.stop.notify_all() }
+fn Board.ending(b: Board) -> bool { b.stop.is_set() }
+/// Waits, but no longer than the server runs. Returns false when it ends.
+fn Board.rest(b: Board, ms: u64) -> bool { !b.stop.wait_timeout(ms * 1_000_000) }
+
+/// What was stored when somebody looked last.
+fn Board.totals(b: Board) -> logforge.store.Totals { b.notes.with({ mut n => n.totals }) }
+fn Board.set_totals(b: Board, t: logforge.store.Totals) { b.notes.with({ mut n => n.totals = t }) }
+
+fn Board.monitor(b: Board) -> Monitor {
+    b.notes.with({ mut n =>
+        let m = n.monitor.clone()
+        m.listeners = n.listeners.len()
+        m
+    })
+}
+
+/// Replaces what is known about watching. Returns whether anything but the number of entries changed.
+fn Board.set_monitor(b: Board, m: Monitor) -> bool {
+    b.notes.with({ mut n =>
+        // With the new numbers in the old state, only other differences are left.
+        if n.monitor.files.len() == m.files.len() { for i in 0..m.files.len() { n.monitor.files[i].stored = m.files[i].stored } }
+        let changed = n.monitor != m
+        n.monitor = m.clone()
+        changed
+    })
+}
+
+/// Counts a connection to the event stream, unless there are too many.
+fn Board.join(b: Board, conn: u64, most: u64) -> bool {
+    b.notes.with({ mut n =>
+        if n.listeners.len() >= most { return false }
+        n.listeners.push(conn)
+        true
+    })
+}
+
+fn Board.leave(b: Board, conn: u64) { b.notes.with({ mut n => n.listeners = n.listeners.filter({ c => c != conn }) }) }
+
+fn Board.kept(b: Board, key: str) -> Option<Stats> {
+    b.notes.with({ mut n =>
+        for k in n.kept { if k.key == key { return .Some(k.stats.clone()) } }
+        .None
+    })
+}
+
+fn Board.keep(b: Board, key: str, stats: Stats) {
+    b.notes.with({ mut n =>
+        if n.kept.len() >= MAX_KEPT { n.kept = n.kept[1..].to_vec() }
+        n.kept.push(Kept { key: key.clone(), stats: stats.clone() })
+    })
+}

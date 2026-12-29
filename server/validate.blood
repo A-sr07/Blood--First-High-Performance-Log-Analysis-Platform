@@ -1,0 +1,187 @@
+/// Checks what a request asks for and turns it into what the store and the engine expect.
+namespace logforge.server
+
+/// Most entries in one page, and most items in other lists.
+const MAX_PAGE: u64 = 1_000
+/// Most entries in one part of an export.
+const MAX_EXPORT: u64 = 50_000
+/// Most items in each ranking of a report.
+const MAX_TOP: u64 = 100
+/// Most values for one parameter that may be repeated, and the length of a value.
+priv const MAX_VALUES: u64 = 50
+priv const MAX_TEXT: u64 = 2_000
+
+fn id_of(id: u64) -> i64 { std.num.min(id, std.i64.MAX.to_u64()).to_i64() }
+
+fn ids_of(name: str, ids: Vec<u64>) -> Vec<i64> fails { http.Answered } {
+    if ids.len() > MAX_VALUES { fail bad_parameter(name, "give at most $MAX_VALUES") }
+    let out: Vec<i64> = []
+    for id in ids { out.push(id_of(id)) }
+    out
+}
+
+fn limit_of(limit: u64, most: u64) -> u64 fails { http.Answered } {
+    if limit == 0 || limit > most { fail bad_parameter("limit", "use 1 to $most") }
+    limit
+}
+
+fn zone_of(zone: Option<str>) -> logforge.engine.timestamp.Context fails { http.Answered } {
+    let .Some(z) = zone else { return logforge.engine.timestamp.Context {} }
+    let offset = try { logforge.engine.timestamp.parse_offset(z)? } catch { _ => fail bad_parameter("zone", "use UTC or an offset such as +05:30; in an address, + is written %2B") }
+    logforge.engine.timestamp.Context { offset_seconds: offset }
+}
+
+/// The first and last moment to include.
+fn period_of(from: Option<str>, to: Option<str>, zone: Option<str>) -> (Option<std.time.Timestamp>, Option<std.time.Timestamp>) fails { http.Answered } {
+    let context = zone_of(zone)?
+    let help = "use a date or a time such as 2026-01-02T15:04:05Z"
+    let out: (Option<std.time.Timestamp>, Option<std.time.Timestamp>) = (.None, .None)
+    if from is .Some(t) { out.0 = .Some(try { logforge.engine.timestamp.parse_from(t, context)? } catch { _ => fail bad_parameter("from", help) }) }
+    if to is .Some(t) { out.1 = .Some(try { logforge.engine.timestamp.parse_to(t, context)? } catch { _ => fail bad_parameter("to", help) }) }
+    if out.0 is .Some(x) && out.1 is .Some(y) && x.ns > y.ns { fail bad_parameter("from", "it is later than to") }
+    out
+}
+
+priv fn severity_of(name: str, value: str) -> logforge.engine.Severity fails { http.Answered } {
+    logforge.engine.Severity.parse(value) ?? fail bad_parameter(name, "use TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL")
+}
+
+priv fn texts_of(name: str, texts: Vec<str>) -> Vec<str> fails { http.Answered } {
+    if texts.len() > MAX_VALUES { fail bad_parameter(name, "give at most $MAX_VALUES") }
+    for t in texts {
+        if t.is_empty() { fail bad_parameter(name, "it is empty") }
+        if t.len() > MAX_TEXT { fail bad_parameter(name, "it is longer than $MAX_TEXT bytes") }
+    }
+    texts.clone()
+}
+
+/// The entries that a filter chooses.
+fn EntryFilter.selection(f: EntryFilter, text: Option<TextFilter>) -> logforge.store.Selection fails { http.Answered } {
+    let (from, to) = period_of(f.from, f.to, f.zone)?
+    let spec = logforge.engine.filter.FilterSpec { from, to, services: texts_of("service", f.service)?, sources: texts_of("source", f.source)? }
+    if f.level is .Some(l) { spec.min_severity = .Some(severity_of("level", l)?) }
+    if f.severity.len() > MAX_VALUES { fail bad_parameter("severity", "give at most $MAX_VALUES") }
+    for s in f.severity { spec.severities.push(if s.eq_ignore_ascii_case("UNKNOWN") { .Unknown } else { severity_of("severity", s)? }) }
+    for c in texts_of("category", f.category)? {
+        let names: Vec<str> = []
+        for x in logforge.engine.group.CATEGORIES { names.push(x.name()) }
+        spec.categories.push(logforge.engine.group.Category.parse(c) ?? fail bad_parameter("category", "use ${std.text.join(names, ", ")}"))
+    }
+    if f.request_id is .Some(r) { spec.request_id = .Some(texts_of("request_id", [r.clone()])?[0].clone()) }
+    if text is .Some(t) {
+        let kind: logforge.engine.search.Match = match t.mode { .Text => .Contains, .Word => .Word, .Regex => .Regex }
+        spec.text = logforge.engine.search.SearchSpec { all: terms("q", t.q, kind, t.case_sensitive)?, any: terms("any", t.any, kind, t.case_sensitive)?, none: terms("exclude", t.exclude, kind, t.case_sensitive)? }
+    }
+    logforge.store.Selection { sessions: ids_of("dataset", f.dataset)?, spec: move spec, group: match f.group { .Some(g) => .Some(id_of(g)), .None => .None } }
+}
+
+priv fn terms(name: str, texts: Vec<str>, kind: logforge.engine.search.Match, case_sensitive: bool) -> Vec<logforge.engine.search.Term> fails { http.Answered } {
+    let out: Vec<logforge.engine.search.Term> = []
+    for t in texts_of(name, texts)? { out.push(logforge.engine.search.Term { text: t.clone(), kind, case_sensitive }) }
+    out
+}
+
+fn bad_term(e: logforge.engine.search.BadTerm) -> http.Answered { refuse(400, "bad_search", "\"${logforge.engine.render.shorten(logforge.engine.render.one_line(e.text), 100)}\" cannot be searched for: ${e.reason}") }
+
+/// A place in a list of entries as text. The letter tells what the list is sorted by.
+fn cursor_text(order: logforge.store.Order, p: logforge.store.Place) -> str {
+    match (order, p.time_ns) {
+        (.Stored, _) => "e${p.id}"
+        (.Time, .Some(t)) => "t$t.${p.id}"
+        (.Time, .None) => "u${p.id}"
+    }
+}
+
+priv fn bad_cursor() -> http.Answered { bad_parameter("cursor", "it is not one that this list gave as next") }
+
+fn cursor_place(order: logforge.store.Order, cursor: str) -> logforge.store.Place fails { http.Answered } {
+    if cursor.len() < 2 { fail bad_cursor() }
+    let rest = cursor[1..]
+    match (order, cursor.byte(0)) {
+        (.Stored, 'e') => logforge.store.Place { id: cursor_id(rest)?, time_ns: .None }
+        (.Time, 'u') => logforge.store.Place { id: cursor_id(rest)?, time_ns: .None }
+        (.Time, 't') => {
+            let dot = std.bytes.find_byte(rest, 0, rest.len(), '.')
+            if dot + 1 >= rest.len() { fail bad_cursor() }
+            let time = (try std.num.parse_i64(rest[..dot])).ok() ?? fail bad_cursor()
+            logforge.store.Place { id: cursor_id(rest[dot + 1..])?, time_ns: .Some(time) }
+        }
+        _ => fail bad_cursor()
+    }
+}
+
+priv fn cursor_id(text: str) -> i64 fails { http.Answered } {
+    let id = (try std.num.parse_i64(text)).ok() ?? fail bad_cursor()
+    if id < 0 { fail bad_cursor() }
+    id
+}
+
+/// The page of entries that is wanted.
+fn page_request(limit: u64, most: u64, cursor: Option<str>, sort: Sort, direction: Direction) -> logforge.store.PageRequest fails { http.Answered } {
+    let order: logforge.store.Order = if sort is .Time { .Time } else { .Stored }
+    logforge.store.PageRequest {
+        order
+        newest_first: direction is .Desc
+        after: match cursor { .Some(c) => .Some(cursor_place(order, c)?), .None => .None }
+        limit: limit_of(limit, most)?
+    }
+}
+
+/// In lists of datasets and reports, the cursor is the id of the last one.
+fn ListRange.before(r: ListRange) -> Option<i64> fails { http.Answered } {
+    match r.cursor { .Some(c) => .Some(cursor_id(c)?), .None => .None }
+}
+
+/// How a log is read, and the same in words. The words are those that `logforge import` uses, so a
+/// file that was imported by the command is recognised here, and the other way round.
+fn parse_options(format: Option<str>, zone: Option<str>, multiline: Option<str>) -> (logforge.engine.parse.ParseOptions, str) fails { http.Answered } {
+    let words: Vec<str> = []
+    let out = logforge.engine.parse.ParseOptions {
+        format: match format ?? "auto" {
+            "auto" => .Auto
+            "text" => .Only(.Text)
+            "json" => .Only(.Json)
+            "csv" => .Only(.Csv)
+            _ => fail bad_parameter("format", "use auto, text, json or csv")
+        }
+        time: zone_of(zone)?
+        multiline: match multiline ?? "indented" {
+            "indented" => .Indented
+            "off" => .Off
+            "timestamp" => .UntilTimestamp
+            _ => fail bad_parameter("multiline", "use off, indented or timestamp")
+        }
+        // Whoever can reach this server could read what is stored, so secrets are always hidden.
+        redact: .Some(hiding()?)
+    }
+    if format is .Some(f) && f != "auto" { words.push("--input-format $f") }
+    if zone is .Some(z) && z != "UTC" { words.push("--zone $z") }
+    if multiline is .Some(m) && m != "indented" { words.push("--multiline $m") }
+    (move out, std.text.join(words, " "))
+}
+
+/// What hides secrets.
+fn hiding() -> logforge.engine.redact.Redactor fails { http.Answered } {
+    try { logforge.engine.redact.Redactor.compile([])? } catch { _ => fail refuse(500, "internal", "the rules that hide secrets cannot be used") }
+}
+
+/// The name under which an upload is stored. It is never used as a path on this computer.
+fn upload_name(name: Option<str>) -> str fails { http.Answered } {
+    let .Some(n) = name else { return "upload.log" }
+    if n.is_empty() || n.len() > 255 { fail bad_parameter("name", "use 1 to 255 bytes") }
+    if n == "." || n == ".." { fail bad_parameter("name", "it is not the name of a file") }
+    let bytes: [u8] = n
+    for c in bytes { if c == '/' || c == '\\' || c < 32 || c == 127 { fail bad_parameter("name", "use the name of the file without its folder and without control characters") } }
+    n.clone()
+}
+
+/// The name of a dataset or report.
+fn title_of(name: str) -> str fails { http.Answered } {
+    let clean = std.text.trim(logforge.engine.render.one_line(name))
+    if clean.is_empty() || clean.len() > 200 { fail refuse(422, "bad_body", "name: use 1 to 200 bytes") }
+    clean
+}
+
+fn EntryFilter.none() -> EntryFilter {
+    EntryFilter { dataset: [], level: .None, severity: [], from: .None, to: .None, zone: .None, service: [], source: [], category: [], request_id: .None, group: .None }
+}

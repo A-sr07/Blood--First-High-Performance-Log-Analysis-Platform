@@ -1,0 +1,92 @@
+/// Answers for requests that cannot be carried out, all in one form (RFC 9457).
+namespace logforge.server
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Problem {
+    @std.Json(rename: "type") pub kind: str
+    pub title: str
+    pub status: u16
+    /// A fixed word for programs.
+    pub code: str
+    /// What is wrong, for people.
+    pub detail: str
+}
+
+fn problem(status: u16, code: str, detail: str) -> http.Response {
+    let title = http.ProblemDetails.from_status(status).title
+    http.Response.problem_json(status, Problem { kind: "about:blank", title, status, code: code.clone(), detail: detail.clone() })
+}
+
+/// Seconds to wait before a refused request may work.
+fn problem_later(status: u16, code: str, detail: str, seconds: u64) -> http.Response {
+    problem(status, code, detail).with_header("Retry-After", "$seconds")
+}
+
+fn refuse(status: u16, code: str, detail: str) -> http.Answered { http.Answered { answer: problem(status, code, detail) } }
+
+fn bad_parameter(name: str, reason: str) -> http.Answered { refuse(400, "bad_parameter", "$name: $reason") }
+
+/// The code of an answer that was not made here.
+priv fn general_code(status: u16) -> str {
+    match status {
+        400 => "bad_request"
+        404 => "not_found"
+        405 => "method_not_allowed"
+        413 => "too_large"
+        415 => "unsupported_type"
+        422 => "bad_body"
+        503 => "overloaded"
+        _ => if status >= 500 { "internal" } else { "bad_request" }
+    }
+}
+
+@derive(std.Json, std.JsonSchema)
+priv struct SomeDetail { detail: Option<str> = .None }
+
+/// Gives an error that `http` made the form of all others.
+fn in_form(move r: http.Response) -> http.Response {
+    if r.status < 400 { return r }
+    let text = match r.body { .Text(t) => t.clone(), .Bytes(b) => std.text.from_utf8_lossy(b), _ => "" }
+    if r.content_type.starts_with(http.PROBLEM_MEDIA_TYPE) {
+        if text.contains("\"code\":") { return r }
+        let known: SomeDetail = std.json.decode<SomeDetail>(text) ?? SomeDetail {}
+        text = known.detail ?? ""
+    } else if !r.content_type.starts_with("text/plain") {
+        return r
+    }
+    let what = match r.status {
+        404 => "there is nothing at this address"
+        405 => "this address does not take this method; the Allow header lists those that it does"
+        _ => std.text.trim(text)
+    }
+    let out = problem(r.status, general_code(r.status), what)
+    if r.header("Allow") is .Some(a) { out = (move out).with_header("Allow", a) }
+    if r.header("Retry-After") is .Some(a) { out = (move out).with_header("Retry-After", a) }
+    out
+}
+
+/// What the store could not do. Details of mistakes in LogForge go to the log of the server only.
+fn refusal(e: logforge.store.StoreError) -> http.Answered needs { std.sys.Stdio } {
+    match e {
+        .Busy => http.Answered { answer: problem_later(503, "database_busy", "another program is using the database; try again", 1) }
+        .Damaged => refuse(500, "database_damaged", "the disk is full, or the database is damaged")
+        .Unreadable => refuse(503, "database_unavailable", "the database cannot be opened, read or written")
+        .Newer => refuse(503, "database_newer", "the database was made by a newer version of LogForge")
+        .NoSession(id) => refuse(404, "no_dataset", "there is no dataset $id")
+        .NoReport(id) => refuse(404, "no_report", "there is no report $id")
+        .NoEntry(id) => refuse(404, "no_entry", "there is no entry $id")
+        .Refused(reason) => refuse(409, "refused", reason)
+        .Fault(what) => {
+            std.sys.Stdio.eprintln("logforge: unexpected database error: ${logforge.engine.render.one_line(what)}")
+            refuse(500, "internal", "something went wrong; the server's log says more")
+        }
+    }
+}
+
+/// The result of the store, or the answer that says why there is none.
+fn answered<T>(move r: Result<T, logforge.store.StoreError>) -> T needs { std.sys.Stdio } fails { http.Answered } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail refusal(e)
+    }
+}

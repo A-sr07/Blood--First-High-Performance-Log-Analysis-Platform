@@ -1,0 +1,362 @@
+/// Answers requests with the store and the engine. All analysis is theirs.
+namespace logforge.server
+
+/// Text of entries in one answer at most. The page ends early when it is reached.
+priv const PAGE_BYTES: u64 = 8_388_608
+
+priv fn time_text(ns: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns }) }
+priv fn opt_time(ns: Option<i64>) -> Option<str> { match ns { .Some(t) => .Some(time_text(t)), .None => .None } }
+
+/// Appends an entry as one JSON object. `whole` adds the original text and how it was read.
+priv fn push_entry(mut out: std.bytes.Bytes, s: logforge.store.Stored, rec: logforge.engine.LogRecord, whole: bool) {
+    let body = std.bytes.Bytes.new()
+    logforge.engine.export.push_record_json(mut body, rec)
+    out.push_str("{\"id\":${s.id},\"dataset\":${s.session},")
+    // Without the first brace, and without the last one and its line break.
+    out.push_bytes(body.view_range(1, body.len() - 2))
+    if whole {
+        out.push_str(",\"format\":")
+        std.json.push_str(mut out, rec.format.name())
+        out.push_str(",\"lines\":${rec.line_count},\"truncated\":${rec.truncated},\"lossy\":${rec.lossy},\"raw\":")
+        std.json.push_str_bytes(mut out, rec.raw())
+    }
+    out.push_byte('}')
+}
+
+/// What hides secrets in answers. It is only needed when somebody stored entries with them.
+priv fn output_redactor() -> Option<logforge.engine.redact.Redactor> needs { sql.Db, std.sys.Stdio } fails { http.Answered } {
+    if answered(try logforge.store.has_secrets())? { .Some(hiding()?) } else { .None }
+}
+
+/// The same choice of entries, with secrets hidden.
+priv fn guarded(move sel: logforge.store.Selection) -> logforge.store.Selection needs { sql.Db, std.sys.Stdio } fails { http.Answered } {
+    sel.redact = output_redactor()?
+    sel
+}
+
+/// A moment after which a request should end.
+priv fn deadline(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_add(ms * 1_000_000) }
+
+priv fn entry_page(board: Board, settings: Settings, sel: logforge.store.Selection, range: EntryRange) -> EntryPage needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    let request = page_request(range.limit, MAX_PAGE, range.cursor, range.sort, range.order)?
+    let until = deadline(settings.search_ms)
+    let entries: Vec<Entry> = []
+    let bytes: u64 = 0
+    let page = try {
+        logforge.store.page(sel, request, { s, rec =>
+            let json = std.bytes.Bytes.new()
+            push_entry(mut json, s, rec, false)
+            bytes += json.len()
+            entries.push(Entry { json: json.into_str_lossy() })
+            bytes < PAGE_BYTES
+        }, { _ => std.sys.Clock.now() < until && !board.ending() })?
+    } catch {
+        logforge.engine.search.BadTerm { text, reason } => fail bad_term(logforge.engine.search.BadTerm { text, reason })
+        e => fail refusal(e)
+    }
+    let next: Option<str> = match page.next { .Some(p) => .Some(cursor_text(request.order, p)), .None => .None }
+    EntryPage { entries: move entries, next: move next, searched: page.searched, complete: !page.stopped }
+}
+
+priv fn analyze_options(top: u64, interval: u64) -> logforge.engine.analyze.AnalyzeOptions needs { std.sys.Random } fails { http.Answered } {
+    if top == 0 || top > MAX_TOP { fail bad_parameter("top", "use 1 to $MAX_TOP") }
+    if interval > 31_536_000 { fail bad_parameter("interval", "use at most 31536000 seconds, or 0") }
+    let key = try { logforge.ingest.random_key()? } catch { _ => fail refuse(500, "internal", "the system gives no random numbers") }
+    logforge.engine.analyze.AnalyzeOptions { key, top, interval_seconds: interval }
+}
+
+/// Analyses the chosen entries. `finished` is false when time ran out.
+priv fn analysis(board: Board, settings: Settings, sel: logforge.store.Selection, options: logforge.engine.analyze.AnalyzeOptions) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { http.Answered } {
+    let until = deadline(settings.analysis_ms)
+    try {
+        logforge.store.analyze_stored(sel, options, { _ => std.sys.Clock.now() < until && !board.ending() })?
+    } catch {
+        logforge.engine.search.BadTerm { text, reason } => fail bad_term(logforge.engine.search.BadTerm { text, reason })
+        logforge.engine.group.BadRule { reason, .. } => fail refuse(500, "internal", reason)
+        e => fail refusal(e)
+    }
+}
+
+priv fn totals_of(t: logforge.store.Totals) -> Totals { Totals { datasets: t.sessions, entries: t.entries, errors: t.errors, warnings: t.warnings, last_entry: t.last_entry } }
+
+priv fn dataset_of(s: logforge.store.SessionInfo) -> Dataset {
+    Dataset { id: s.id, kind: s.kind.clone(), name: s.name.clone(), state: s.state.clone(), started: time_text(s.started_ns), finished: opt_time(s.finished_ns), options: s.options.clone(), redacted: s.redacted != 0, files: s.files, entries: s.entries, stored: s.stored, errors: s.errors, warnings: s.warnings }
+}
+
+priv fn report_of(r: logforge.store.SavedReport) -> ReportInfo { ReportInfo { id: r.id, name: r.name.clone(), created: time_text(r.created_ns), source: r.source.clone(), entries: r.entries, errors: r.errors } }
+
+priv fn import_answer(r: logforge.store.ImportResult) -> ImportAnswer {
+    let files: Vec<ImportedFile> = []
+    for f in r.files {
+        let outcome = match f.outcome { .Imported => "imported", .Continued => "continued", .Known => "known", .Failed => "failed" }
+        files.push(ImportedFile { path: f.path.clone(), outcome, entries: f.entries, stored: f.stored, earlier_dataset: f.earlier_session, error: f.error.clone() })
+    }
+    ImportAnswer { dataset: r.session, files: move files, stored: r.stored, redacted: r.input.redacted, elapsed_ms: r.elapsed_ms }
+}
+
+/// The answer to an import: where the new dataset is, or that nothing was new.
+priv fn imported(r: logforge.store.ImportResult) -> ImportAnswer fails { http.Answered } {
+    let answer = import_answer(r)
+    if r.interrupted { fail refuse(503, "stopping", "the server is stopping; what was read until now is stored, and importing the same file again goes on from there") }
+    if answer.dataset is .Some(id) { fail http.Answered { answer: http.Response.json(201, answer).with_header("Location", "/api/datasets/$id") } }
+    // Nothing new was created.
+    fail http.Answered { answer: http.Response.json(200, answer) }
+}
+
+/// A file for the browser to save.
+priv fn download(content_type: str, name: str, move body: std.bytes.Bytes) -> http.Response {
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move body)).with_content_type(content_type).with_header("Content-Disposition", "attachment; filename=\"$name\"")
+}
+
+/// Refuses what is certainly not a log before anything is stored.
+priv fn check_upload(data: [u8]) fails { http.Answered } {
+    if data.is_empty() { fail refuse(422, "empty_upload", "the request has no content") }
+    let start = data[..std.num.min(data.len(), 8_192)]
+    let is_packed = start.starts_with(b"\x1f\x8b") || start.starts_with(b"PK\x03\x04") || start.starts_with(b"BZh") || start.starts_with(b"\xfd7zXZ") || start.starts_with(b"\x28\xb5\x2f\xfd")
+    if is_packed { fail refuse(415, "unsupported_type", "the file is compressed; unpack it first") }
+    if start.starts_with(b"\xff\xfe") || start.starts_with(b"\xfe\xff") { fail refuse(415, "unsupported_type", "UTF-16 and UTF-32 are not supported; convert the file to UTF-8") }
+    if std.bytes.find_byte(start, 0, start.len(), 0) < start.len() { fail refuse(415, "unsupported_type", "the file is not text") }
+}
+
+/// The file that a request names inside the import folder, as a full path without links.
+priv fn file_to_import(folder: str, name: str) -> str needs { std.sys.Fs } fails { http.Answered } {
+    // The same answer whether the file is missing or lies outside, so that nothing can be found out.
+    let missing = "\"${logforge.engine.render.shorten(logforge.engine.render.one_line(name), 100)}\" is not a file in the import folder"
+    let bytes: [u8] = name
+    if name.is_empty() || name.len() > 4_096 || std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() || std.path.is_abs(name) { fail refuse(422, "no_file", missing) }
+    for part in name.split("/") { if part == ".." { fail refuse(422, "no_file", missing) } }
+    let path = (try std.sys.Fs.resolve(std.path.join(folder, name))).ok() ?? fail refuse(422, "no_file", missing)
+    let inside = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
+    if !path.starts_with(inside) { fail refuse(422, "no_file", missing) }
+    let info = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() ?? fail refuse(422, "no_file", missing)
+    if !(info.kind is .File) { fail refuse(422, "no_file", missing) }
+    path
+}
+
+pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    fn health() -> Health fails { http.Answered } {
+        let _ = answered(try logforge.store.totals())?
+        Health { status: "ok", name: logforge.engine.NAME, version: logforge.engine.VERSION, started: time_text(board.started_ns), uptime_seconds: (std.sys.Clock.now() - board.start) / 1_000_000_000, monitoring: board.monitor().watching, max_upload: settings.max_upload, imports: settings.import_dir is .Some(_) }
+    }
+
+    fn logs(filter: EntryFilter, range: EntryRange) -> EntryPage fails { http.Answered } { entry_page(board, settings, guarded(filter.selection(.None)?)?, range)? }
+
+    fn search(filter: EntryFilter, text: TextFilter, range: EntryRange) -> EntryPage fails { http.Answered } {
+        if text.q.is_empty() && text.any.is_empty() { fail bad_parameter("q", "name a text to search for") }
+        entry_page(board, settings, guarded(filter.selection(.Some(text.clone()))?)?, range)?
+    }
+
+    fn errors(filter: EntryFilter, text: TextFilter, range: EntryRange) -> EntryPage fails { http.Answered } {
+        let sel = guarded(filter.selection(.Some(text.clone()))?)?
+        let lowest = sel.spec.min_severity ?? .Error
+        sel.spec.min_severity = .Some(if lowest.is_error() { lowest } else { .Error })
+        entry_page(board, settings, sel, range)?
+    }
+
+    fn log(id: u64) -> Entry fails { http.Answered } {
+        let (s, rec) = answered(try logforge.store.entry(id_of(id), output_redactor()?))?
+        let json = std.bytes.Bytes.new()
+        push_entry(mut json, s, rec, true)
+        Entry { json: json.into_str_lossy() }
+    }
+
+    fn export_logs(filter: EntryFilter, text: TextFilter, format: Option<LogFormat>, limit: Option<u64>, cursor: Option<str>, sort: Option<Sort>, order: Option<Direction>) -> http.Response fails { http.Answered } {
+        let sel = guarded(filter.selection(.Some(text.clone()))?)?
+        let request = page_request(limit ?? MAX_EXPORT, MAX_EXPORT, cursor, sort ?? .Time, order ?? .Desc)?
+        let kind = format ?? .Jsonl
+        let out = std.bytes.Bytes.new()
+        // Only the first part has a header, so that the parts can be joined.
+        if kind is .Csv && cursor is .None { logforge.engine.export.push_csv_header(mut out) }
+        let until = deadline(settings.search_ms)
+        let view = logforge.engine.render.RecordView { terminal: false, position: false }
+        let page = try {
+            logforge.store.page(sel, request, { _, rec =>
+                match kind {
+                    .Jsonl => logforge.engine.export.push_record_json(mut out, rec)
+                    .Csv => logforge.engine.export.push_record_csv(mut out, rec, .Guarded)
+                    .Text => logforge.engine.render.push_record_text(mut out, rec, logforge.engine.render.Style {}, view)
+                }
+                out.len() < PAGE_BYTES
+            }, { _ => std.sys.Clock.now() < until && !board.ending() })?
+        } catch {
+            logforge.engine.search.BadTerm { text, reason } => fail bad_term(logforge.engine.search.BadTerm { text, reason })
+            e => fail refusal(e)
+        }
+        let (content_type, name) = match kind { .Jsonl => ("application/x-ndjson", "logforge.jsonl"), .Csv => ("text/csv; charset=utf-8", "logforge.csv"), .Text => ("text/plain; charset=utf-8", "logforge.log") }
+        let answer = download(content_type, name, move out)
+        if page.next is .Some(p) { answer = (move answer).with_header("X-Next-Cursor", cursor_text(request.order, p)) }
+        answer
+    }
+
+    fn upload(options: UploadOptions, data: [u8]) -> ImportAnswer fails { http.Answered } {
+        let name = upload_name(options.name)?
+        let (parse, choices) = parse_options(options.format, options.zone, options.multiline)?
+        check_upload(data)?
+        // The upload never touches the disk outside the database: it is read from a file system in
+        // memory, by the same code that imports files. So it is recognised when it is sent again,
+        // and only what is new is stored when it has grown.
+        let result = answered(try {
+            provide { std.sys.MemFs } {
+                (try std.sys.Fs.write(name, data.to_vec())).ok() ?? fail logforge.store.StoreError.Fault { what: "an upload does not fit into memory" }
+                logforge.store.import_files([name.clone()], .All([]), logforge.store.ImportOptions { name: name.clone(), parse, choices, again: options.again }, { _ => !board.ending() })?
+            }
+        })?
+        if result.files.len() == 1 && result.files[0].error is .Some(e) { fail refuse(422, "bad_upload", e) }
+        imported(result)?
+    }
+
+    fn stats(filter: EntryFilter, options: StatsOptions) -> Stats fails { http.Answered } {
+        let now = answered(try logforge.store.totals())?
+        if options.detail is .Totals {
+            if filter != EntryFilter.none() { fail bad_parameter("detail", "totals are always those of everything, so they cannot be combined with a filter") }
+            return Stats { totals: totals_of(now), report: .None, complete: true }
+        }
+        let sel = guarded(filter.selection(.None)?)?
+        let wanted = analyze_options(options.top, options.interval)?
+        let key = "${now.last_entry} ${now.entries} ${now.sessions} ${std.text.show(filter)} ${std.text.show(options)}"
+        if board.kept(key) is .Some(s) { return s }
+        let (a, _) = analysis(board, settings, sel, wanted)?
+        let out = Stats { totals: totals_of(now), report: .Some(a.report.clone()), complete: !a.interrupted }
+        if out.complete { board.keep(key, out) }
+        out
+    }
+
+    fn error_groups(filter: RankFilter, sort: Option<GroupSort>) -> ErrorGroups fails { http.Answered } {
+        let limit = limit_of(filter.limit, MAX_PAGE)?
+        let (from, to) = period_of(filter.from, filter.to, filter.zone)?
+        let redactor: Vec<logforge.engine.redact.Redactor> = match output_redactor()? { .Some(z) => [move z], .None => [] }
+        let groups: Vec<ErrorGroup> = []
+        let rows = answered(try logforge.store.error_groups(ids_of("dataset", filter.dataset)?, from, to, limit + 1, if sort is .Some(.Latest) { .Latest } else { .Errors }))?
+        for i in 0..std.num.min(rows.len(), limit) {
+            let g = rows[i]
+            let template = if redactor.is_empty() { g.template.clone() } else { redactor[0].text(g.template) }
+            groups.push(ErrorGroup { id: g.id, template, category: g.category.clone(), errors: g.errors, datasets: g.sessions, first: opt_time(g.first_ns), last: opt_time(g.last_ns), first_dataset: g.first_session })
+        }
+        ErrorGroups { groups: move groups, more: rows.len() > limit }
+    }
+
+    fn services(filter: RankFilter) -> Services fails { http.Answered } {
+        let limit = limit_of(filter.limit, MAX_PAGE)?
+        let (from, to) = period_of(filter.from, filter.to, filter.zone)?
+        let services: Vec<ServiceInfo> = []
+        let rows = answered(try logforge.store.services(ids_of("dataset", filter.dataset)?, from, to, limit + 1))?
+        for i in 0..std.num.min(rows.len(), limit) {
+            let s = rows[i]
+            services.push(ServiceInfo { service: s.service.clone(), entries: s.entries, errors: s.errors, warnings: s.warnings, datasets: s.sessions })
+        }
+        Services { services: move services, more: rows.len() > limit }
+    }
+
+    fn reports(range: ListRange) -> ReportList fails { http.Answered } {
+        let limit = limit_of(range.limit, MAX_PAGE)?
+        let rows = answered(try logforge.store.saved_reports(limit + 1, range.before()?))?
+        let out: Vec<ReportInfo> = []
+        for i in 0..std.num.min(rows.len(), limit) { out.push(report_of(rows[i])) }
+        let next: Option<str> = if rows.len() > limit { .Some("${rows[limit - 1].id}") } else { .None }
+        ReportList { reports: move out, next: move next }
+    }
+
+    fn create_report(wanted: ReportRequest) -> ReportInfo fails { http.Answered } {
+        let name = title_of(wanted.name)?
+        let filter = EntryFilter { dataset: wanted.datasets.clone(), level: wanted.level.clone(), severity: wanted.severity.clone(), from: wanted.from.clone(), to: wanted.to.clone(), zone: wanted.zone.clone(), service: wanted.service.clone(), source: wanted.source.clone(), category: wanted.category.clone(), request_id: wanted.request_id.clone(), group: .None }
+        let text = TextFilter { q: wanted.q.clone(), any: [], exclude: [], mode: .Text, case_sensitive: false }
+        // Examples of messages become a part of the report, so secrets are hidden in any case.
+        let sel = filter.selection(.Some(text))?
+        sel.redact = .Some(hiding()?)
+        let (a, _) = analysis(board, settings, sel, analyze_options(wanted.top, wanted.interval)?)?
+        if a.interrupted { fail refuse(503, "too_much", "the analysis took too long and was not saved; choose fewer entries, or use logforge analyze --stored --save") }
+        let id = answered(try logforge.store.save_report(name, coverage(wanted), a))?
+        let info = report_of(answered(try logforge.store.saved_report(id))?)
+        fail http.Answered { answer: http.Response.json(201, info).with_header("Location", "/api/reports/$id") }
+    }
+
+    fn report(id: u64) -> SavedAnalysis fails { http.Answered } {
+        let info = report_of(answered(try logforge.store.saved_report(id_of(id)))?)
+        SavedAnalysis { info: move info, analysis: answered(try logforge.store.load_report(id_of(id)))? }
+    }
+
+    fn delete_report(id: u64) fails { http.Answered } { answered(try logforge.store.delete_report(id_of(id)))? }
+
+    fn export_report(id: u64, format: Option<ReportFormat>) -> http.Response fails { http.Answered } {
+        let a = answered(try logforge.store.load_report(id_of(id)))?
+        let (content_type, ending, text) = match format ?? .Json {
+            .Json => ("application/json", "json", "${std.json.encode_pretty(a)}\n")
+            .Csv => ("text/csv; charset=utf-8", "csv", logforge.engine.export.error_groups_csv(a.report, .Guarded))
+            .Html => ("text/html; charset=utf-8", "html", logforge.engine.render.report_html(a.report, a.run()))
+            .Text => ("text/plain; charset=utf-8", "txt", logforge.engine.render.report_text(a.report, a.run(), .Full, logforge.engine.render.Style {}))
+        }
+        download(content_type, "logforge-report-$id.$ending", std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+    }
+
+    fn datasets(range: ListRange) -> DatasetList fails { http.Answered } {
+        let limit = limit_of(range.limit, MAX_PAGE)?
+        let rows = answered(try logforge.store.sessions(limit + 1, range.before()?))?
+        let out: Vec<Dataset> = []
+        for i in 0..std.num.min(rows.len(), limit) { out.push(dataset_of(rows[i])) }
+        let next: Option<str> = if rows.len() > limit { .Some("${rows[limit - 1].id}") } else { .None }
+        DatasetList { datasets: move out, next: move next }
+    }
+
+    fn create_dataset(wanted: DatasetRequest) -> ImportAnswer fails { http.Answered } {
+        let .Some(folder) = settings.import_dir else { fail refuse(403, "imports_off", "this server has no import folder; start it with --import-dir, or upload the file") }
+        if wanted.files.is_empty() || wanted.files.len() > 100 { fail refuse(422, "bad_body", "files: name 1 to 100 files") }
+        let paths: Vec<str> = []
+        for f in wanted.files { paths.push(file_to_import(folder, f)?) }
+        let (parse, choices) = parse_options(wanted.format, wanted.zone, wanted.multiline)?
+        let name = title_of(wanted.name ?? logforge.engine.render.shorten(std.text.join(wanted.files, ", "), 100))?
+        imported(answered(try logforge.store.import_files(paths, .All([]), logforge.store.ImportOptions { name, parse, choices, again: wanted.again }, { _ => !board.ending() }))?)?
+    }
+
+    fn compare(old: u64, new: u64, top: Option<u64>) -> logforge.engine.analyze.Comparison fails { http.Answered } {
+        let most = top ?? 10
+        let parts: Vec<logforge.engine.analyze.Analyzer> = []
+        for id in [old, new] {
+            let sel = guarded(logforge.store.Selection { sessions: [id_of(id)] })?
+            let (a, analyzer) = analysis(board, settings, sel, analyze_options(most, 0)?)?
+            if a.interrupted { fail refuse(503, "too_much", "the datasets are too large to compare in one request; use logforge compare") }
+            parts.push(move analyzer)
+        }
+        logforge.engine.analyze.compare(parts[0], parts[1], most)
+    }
+
+    fn dataset(id: u64) -> DatasetDetail fails { http.Answered } {
+        let dataset = dataset_of(answered(try logforge.store.session(id_of(id)))?)
+        let files: Vec<DatasetFile> = []
+        for f in answered(try logforge.store.session_files(id_of(id)))? {
+            files.push(DatasetFile { path: f.path.clone(), bytes: f.bytes, entries: f.entries, stored: f.stored, errors: f.errors, warnings: f.warnings, continues_dataset: f.continues_session, error: f.error.clone() })
+        }
+        DatasetDetail { dataset: move dataset, files: move files }
+    }
+
+    fn delete_dataset(id: u64) -> Deleted fails { http.Answered } {
+        if board.monitor().dataset == .Some(id_of(id)) { fail refuse(409, "in_use", "the server is watching files and stores their entries in this dataset") }
+        let before = answered(try logforge.store.session(id_of(id)))?.stored
+        let n = answered(try logforge.store.delete_session(id_of(id), { _ => !board.ending() }))?
+        if n < before.to_u64() && board.ending() { fail refuse(503, "stopping", "the server is stopping and has deleted only a part; delete the dataset again") }
+        Deleted { entries: n }
+    }
+
+    fn monitor() -> Monitor { board.monitor() }
+
+    fn openapi() -> http.Response { http.Response.text(200, openapi_document()).with_content_type("application/json") }
+}
+
+/// What a report covers, in words.
+priv fn coverage(r: ReportRequest) -> str {
+    let parts: Vec<str> = []
+    if r.datasets.is_empty() { parts.push("all stored entries") } else {
+        let ids: Vec<str> = []
+        for id in r.datasets { ids.push("$id") }
+        parts.push("stored ${if ids.len() == 1 { "session" } else { "sessions" }} ${std.text.join(ids, ", ")}")
+    }
+    if r.level is .Some(l) { parts.push("$l and above") }
+    if !r.severity.is_empty() { parts.push("severity ${std.text.join(r.severity, ", ")}") }
+    if r.from is .Some(t) { parts.push("from $t") }
+    if r.to is .Some(t) { parts.push("to $t") }
+    if !r.service.is_empty() { parts.push("service ${std.text.join(r.service, ", ")}") }
+    if !r.source.is_empty() { parts.push("source ${std.text.join(r.source, ", ")}") }
+    if !r.category.is_empty() { parts.push("category ${std.text.join(r.category, ", ")}") }
+    if r.request_id is .Some(x) { parts.push("request $x") }
+    if !r.q.is_empty() { parts.push("containing ${std.json.encode(r.q)}") }
+    logforge.engine.render.one_line(std.text.join(parts, "; "))
+}

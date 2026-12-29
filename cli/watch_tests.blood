@@ -94,7 +94,7 @@ test "watch stops by itself after the time asked for" {
 }
 
 /// Runs `watch app.log --store` with a story, and then lists what is stored.
-priv fn watched(story: str, more: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks, std.sys.Signals.TestControl, std.sys.Clock.TestControl } fails { std.sys.IoError, std.Malformed } {
+priv fn watched(story: str, more: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, Serving, std.sys.Signals, std.tasks.Tasks, std.sys.Signals.TestControl, std.sys.Clock.TestControl } fails { std.sys.IoError, std.Malformed } {
     std.sys.write_text("story", story)?
     let args: Vec<str> = ["watch", "app.log", "--store", "--db", "w.db"]
     for a in more { args.push(a.clone()) }

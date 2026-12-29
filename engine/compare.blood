@@ -2,14 +2,14 @@
 namespace logforge.engine.analyze
 
 /// One number in both logs.
-@derive(Copy, Eq, Show, std.Json)
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 pub struct Pair { pub before: u64, pub after: u64 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct NamedPair { pub name: str, pub before: u64, pub after: u64 }
 
 /// An error group in both logs.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct GroupChange {
     pub template: str
     pub category: str
@@ -25,7 +25,7 @@ pub struct GroupChange {
     pub example: str
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Comparison {
     pub entries: Pair
     pub errors: Pair

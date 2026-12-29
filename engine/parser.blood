@@ -49,7 +49,7 @@ pub struct ParseOptions {
 }
 
 /// What the parser has seen since [[Parser.new]].
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct ParseStats {
     pub bytes: u64 = 0
     pub lines: u64 = 0

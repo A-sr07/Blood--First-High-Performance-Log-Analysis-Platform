@@ -1,0 +1,47 @@
+/// `serve`: answer HTTP requests from programs and browsers on this computer.
+namespace logforge
+
+struct ServeJob { port: u64, watch: Vec<str>, max_upload: u64, import_dir: Option<str>, db: Option<str> }
+
+/// Runs the server until it is told to stop. Tests put something else in its place.
+pub service Serving {
+    fn start(database: str, settings: logforge.server.Settings, ready: u16 -> ()) fails { sql.Error, logforge.store.StoreError, std.sys.IoError }
+}
+
+priv fn close_watcher(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Stdio } { if move w is .Some(x) { close_signals(move x) } }
+
+pub layer Serving.Live: Serving needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    fn start(database: str, settings: logforge.server.Settings, ready: u16 -> ()) fails { sql.Error, logforge.store.StoreError, std.sys.IoError } {
+        // Before the server starts its threads, so that all of them leave signals to it.
+        let signals = Option.Some(std.sys.Signals.open([.Int, .Term])?)
+        defer close_watcher(move signals)
+        logforge.server.run(database, settings, signals, { h => ready(h.port()) })?
+    }
+}
+
+fn serve_command(job: ServeJob, screen_args: ScreenArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, Serving } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    if job.port > 65_535 { fail bad("--port", "${job.port}", "use 1 to 65535, or 0 for any free port") }
+    if job.max_upload == 0 || job.max_upload > logforge.server.MOST_UPLOAD / 1_048_576 { fail bad("--max-upload", "${job.max_upload}", "use 1 to ${logforge.server.MOST_UPLOAD / 1_048_576}") }
+    let import_dir: Option<str> = .None
+    if job.import_dir is .Some(d) {
+        let path = std.sys.Fs.resolve(d)?
+        if !(std.sys.Fs.stat(path)?.kind is .Dir) { fail bad("--import-dir", d, "it is not a folder") }
+        import_dir = .Some(move path)
+    }
+    let screen = Screen.new(screen_args, false)
+    let watch: Vec<logforge.server.Watched> = []
+    for f in job.watch {
+        let path = full_path(f)
+        for w in watch { if w.path == path { fail bad("--watch", f, "it is named twice") } }
+        watch.push(logforge.server.Watched { name: f.clone(), path: move path })
+    }
+    let database = open_database(job.db, .Create)?
+    let settings = logforge.server.Settings { port: job.port.to_u16(), max_upload: job.max_upload * 1_048_576, import_dir: move import_dir, watch: move watch, verbose: screen.verbose }
+    Serving.start(database, settings, { port =>
+        if !screen.quiet {
+            std.sys.Stdio.write_out("LogForge answers at http://127.0.0.1:$port/api/ and only on this computer. Ctrl+C stops it.\n") ?? ()
+            if !job.watch.is_empty() { screen.remark("watching ${std.text.join(job.watch, ", ")}") }
+        }
+    })?
+    0
+}

@@ -3,7 +3,7 @@ namespace logforge
 
 /// Analyse, search and follow application logs.
 @derive(cli.Command)
-@cli.Command(after_help: "Examples:\n  logforge analyze app.log\n  logforge search \"timed out\" app.log --level ERROR\n  logforge filter --level ERROR --from 2026-01-02 app.log\n  logforge export --format html --output report.html app.log\n  logforge watch app.log\n  logforge import app.log\n  logforge search \"timed out\" --stored --from 2026-01-02\n\nExit codes: 0 success, 1 something could not be read or written, 2 wrong usage,\n130 interrupted.")
+@cli.Command(after_help: "Examples:\n  logforge analyze app.log\n  logforge search \"timed out\" app.log --level ERROR\n  logforge filter --level ERROR --from 2026-01-02 app.log\n  logforge export --format html --output report.html app.log\n  logforge watch app.log\n  logforge import app.log\n  logforge serve --watch app.log\n  logforge search \"timed out\" --stored --from 2026-01-02\n\nExit codes: 0 success, 1 something could not be read or written, 2 wrong usage,\n130 interrupted.")
 pub enum Command {
     /// Report errors, anomalies, services and activity.
     ///
@@ -188,6 +188,23 @@ pub enum Command {
         screen: ScreenArgs
         database: DatabaseArgs
     }
+    /// Answer HTTP requests from programs and browsers on this computer
+    ///
+    /// Offers the stored entries, statistics, reports, uploads and live events under /api/. Only this
+    /// computer can connect. There are no accounts and no encryption, so do not make the port
+    /// reachable from elsewhere. Press Ctrl+C to stop.
+    Serve {
+        @cli.Command(short: "p", value_name: "PORT", section: "Server", default: "8471", help: "Port to listen on; 0 chooses a free one")
+        port: u64
+        @cli.Command(value_name: "FILE", section: "Server", complete: "files", help: "Also follow this file and store what is added to it; repeat for several")
+        watch: Vec<str>
+        @cli.Command(value_name: "MB", section: "Server", default: "100", help: "Largest upload")
+        max_upload: u64
+        @cli.Command(value_name: "DIR", section: "Server", complete: "files", help: "Let requests import files from this folder; without it, only uploads are possible")
+        import_dir: Option<str>
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
     /// Look after the database: size, checks, text index, retention, backup and restore
     Db(DatabaseCommand)
     /// Print the application name and version
@@ -201,7 +218,7 @@ pub enum Command {
 
 /// Runs one command line (without the program name) and returns its exit code:
 /// 0 for success, 1 for a failure to read or write, 2 for a usage error, 130 when interrupted.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, Serving, std.sys.Signals, std.tasks.Tasks } {
     try {
         match cli.parse_versioned<Command>("logforge", logforge.engine.VERSION, args)? {
             .Analyze { files, format, json, output, save, screen, report, filters, input, history } => {
@@ -233,6 +250,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             .Sessions { id, limit, json, screen, database } => sessions_command(id, limit, json, database.db, screen)?
             .Groups { session, from, to, zone, limit, json, screen, database } => groups_command(GroupsJob { sessions: session.clone(), from: from.clone(), to: to.clone(), zone: zone.clone(), limit, json, db: database.db.clone() }, screen)?
             .Reports { id, format, output, limit, delete, screen, database } => reports_command(SavedJob { id, format: format.clone(), output: output.clone(), delete, limit, db: database.db.clone() }, screen)?
+            .Serve { port, watch, max_upload, import_dir, screen, database } => serve_command(ServeJob { port, watch: watch.clone(), max_upload, import_dir: import_dir.clone(), db: database.db.clone() }, screen)?
             .Db(command) => database_command(command)?
             .Version => {
                 std.sys.Stdio.write_out("${logforge.engine.banner()}\n")?
@@ -299,6 +317,6 @@ priv fn help(command: Option<str>) -> u8 needs { std.sys.Stdio } fails { std.sys
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Signals } {
-    provide { std.tasks.PoolTasks, Terminal.Live } { run(std.os.args()) }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Tty, std.sys.Signals, std.sys.Net, std.sys.Poll } {
+    provide { std.tasks.PoolTasks, Terminal.Live, Serving.Live } { run(std.os.args()) }
 }

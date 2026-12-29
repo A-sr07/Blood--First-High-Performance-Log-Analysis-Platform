@@ -3,10 +3,10 @@ namespace logforge
 priv const DB: str = "data/l.db"
 
 /// Like `Desk`, for tests that choose the environment.
-layer Home = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture, Terminal.Fixed, std.tasks.Tasks.Deterministic }
+layer Home = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture, Terminal.Fixed, Serving.Told, std.tasks.Tasks.Deterministic }
 
 /// Runs a command on the database of these tests.
-priv fn db(move args: Vec<str>) -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { std.Malformed } {
+priv fn db(move args: Vec<str>) -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, Serving, std.sys.Signals, std.tasks.Tasks } fails { std.Malformed } {
     args.push("--db")
     args.push(DB.clone())
     ran(args)?

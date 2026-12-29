@@ -1,0 +1,233 @@
+/// Describes the interface as an OpenAPI document. The addresses, bodies and answers come from
+/// [[Api]] itself, so that only the parameters inside its structs are described here a second time.
+/// They also serve to refuse parameters that do not exist.
+namespace logforge.server
+
+/// What a parameter takes.
+priv enum Takes {
+    Words
+    Number { least: u64, most: u64 }
+    Flag
+    OneOf(Vec<str>)
+}
+
+/// A parameter in the query.
+struct Param { name: str, takes: Takes, repeated: bool, default: str, help: str }
+
+priv fn text(name: str, help: str) -> Param { Param { name: name.clone(), takes: .Words, repeated: false, default: "", help: help.clone() } }
+priv fn texts(name: str, help: str) -> Param { Param { name: name.clone(), takes: .Words, repeated: true, default: "", help: help.clone() } }
+priv fn flag(name: str, help: str) -> Param { Param { name: name.clone(), takes: .Flag, repeated: false, default: "false", help: help.clone() } }
+priv fn number(name: str, least: u64, most: u64, default: str, help: str) -> Param { Param { name: name.clone(), takes: .Number { least, most }, repeated: false, default: default.clone(), help: help.clone() } }
+priv fn one_of(name: str, move values: Vec<str>, default: str, help: str) -> Param { Param { name: name.clone(), takes: .OneOf(move values), repeated: false, default: default.clone(), help: help.clone() } }
+
+priv const DATASET_HELP: str = "Only entries of this dataset; repeat for several"
+priv const FROM_HELP: str = "Only entries at or after this time, such as 2026-01-02 or 2026-01-02T15:04:05Z"
+priv const TO_HELP: str = "Only entries at or before this time; a date includes the whole day"
+priv const ZONE_HELP: str = "Offset of times that name none, such as +05:30; + is written %2B"
+
+priv fn dataset_param() -> Param { Param { name: "dataset", takes: .Number { least: 1, most: 9_223_372_036_854_775_807 }, repeated: true, default: "", help: DATASET_HELP } }
+priv fn cursor_param() -> Param { text("cursor", "What the page before this one gave as next") }
+priv fn sort_params() -> Vec<Param> {
+    [one_of("sort", ["time", "entry"], "time", "By their own time, or as they were stored"), one_of("order", ["desc", "asc"], "desc", "The last first, or the first first")]
+}
+
+/// The parameters inside a struct of [[Api]].
+fn params_of(struct_name: str) -> Vec<Param> {
+    match struct_name {
+        "EntryFilter" => [
+            dataset_param()
+            text("level", "Lowest severity: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL")
+            texts("severity", "Exactly this severity, also UNKNOWN; repeat for several")
+            text("from", FROM_HELP)
+            text("to", TO_HELP)
+            text("zone", ZONE_HELP)
+            texts("service", "Only this service; repeat for several")
+            texts("source", "Only files whose name or path matches, with * and ?; repeat for several")
+            texts("category", "Only errors of this category, such as timeout or database; repeat for several")
+            text("request_id", "Only entries with this request identifier")
+            number("group", 1, 9_223_372_036_854_775_807, "", "Only errors of this group, see /api/errors/groups")
+        ]
+        "TextFilter" => [
+            texts("q", "Text that entries must contain; all of them when repeated")
+            texts("any", "At least one of these texts")
+            texts("exclude", "None of these texts")
+            one_of("mode", ["text", "word", "regex"], "text", "Read the texts as they are, as whole words or as regular expressions")
+            flag("case_sensitive", "Tell upper and lower case apart")
+        ]
+        "EntryRange" => {
+            let sorts = sort_params()
+            let out = [number("limit", 1, MAX_PAGE, "100", "Entries in one page"), cursor_param()]
+            for p in move sorts { out.push(move p) }
+            out
+        }
+        "ListRange" => [number("limit", 1, MAX_PAGE, "100", "Items in one page"), cursor_param()]
+        "RankFilter" => [dataset_param(), text("from", FROM_HELP), text("to", TO_HELP), text("zone", ZONE_HELP), number("limit", 1, MAX_PAGE, "100", "Items in the ranking")]
+        "StatsOptions" => [
+            one_of("detail", ["full", "totals"], "full", "totals leaves out the report, which takes no time")
+            number("top", 1, MAX_TOP, "10", "Items in each ranking")
+            number("interval", 0, 31_536_000, "0", "Seconds in one step of the timeline; 0 chooses")
+        ]
+        "UploadOptions" => [
+            text("name", "Name of the file, without a folder")
+            one_of("format", ["auto", "text", "json", "csv"], "auto", "How the log is written")
+            text("zone", ZONE_HELP)
+            one_of("multiline", ["indented", "off", "timestamp"], "indented", "Which lines continue an entry")
+            flag("again", "Store it although it is stored already")
+        ]
+        _ => []
+    }
+}
+
+/// A parameter that stands by itself in [[Api]].
+priv fn single_param(operation: str, name: str) -> Param {
+    match (operation, name) {
+        ("export_logs", "format") => one_of("format", ["jsonl", "csv", "text"], "jsonl", "Kind of file")
+        ("export_logs", "limit") => number("limit", 1, MAX_EXPORT, "$MAX_EXPORT", "Entries in one part")
+        ("export_logs", "cursor") => text("cursor", "The X-Next-Cursor header of the part before this one")
+        ("export_logs", "sort") => move sort_params()[0].clone()
+        ("export_logs", "order") => move sort_params()[1].clone()
+        ("error_groups", "sort") => one_of("sort", ["errors", "latest"], "errors", "Those with the most errors first, or those with the latest")
+        ("export_report", "format") => one_of("format", ["json", "csv", "html", "text"], "json", "Kind of file")
+        ("compare", "old") => number("old", 1, 9_223_372_036_854_775_807, "", "The dataset from before")
+        ("compare", "new") => number("new", 1, 9_223_372_036_854_775_807, "", "The dataset from after")
+        ("compare", "top") => number("top", 1, MAX_TOP, "10", "Items in each ranking")
+        _ => text(name, "")
+    }
+}
+
+/// All query parameters of an operation, and whether each is required.
+priv fn query_params(e: http.EndpointContract) -> Vec<(Param, bool)> {
+    let out: Vec<(Param, bool)> = []
+    for p in e.params {
+        if p.location is .Query {
+            let inside = params_of(p.type_name)
+            if inside.is_empty() { out.push((single_param(e.operation, p.wire_name), p.required)) }
+            for x in move inside { out.push((move x, false)) }
+        }
+    }
+    out
+}
+
+/// Which parameters exist, by method and address.
+struct ParamTable { rows: Vec<ParamRow> }
+priv struct ParamRow { method: http.Method, pattern: str, names: Vec<str> }
+
+fn ParamTable.new() -> ParamTable {
+    let rows: Vec<ParamRow> = []
+    for e in Api.Http.contract().endpoints {
+        let names: Vec<str> = []
+        for (p, _) in query_params(e) { names.push(p.name.clone()) }
+        rows.push(ParamRow { method: e.method, pattern: e.path.clone(), names: move names })
+    }
+    ParamTable { rows: move rows }
+}
+
+fn ParamTable.knows(t: ParamTable, method: http.Method, pattern: str, name: str) -> bool {
+    let wanted: http.Method = if method is .Head { .Get } else { method }
+    for r in t.rows { if r.method == wanted && r.pattern == pattern { return r.names.contains(name) } }
+    false
+}
+
+/// The types in answers and bodies.
+priv fn schemas() -> Vec<(str, std.json.Value)> {
+    [
+        ("Problem", Problem.json_schema())
+        ("Health", Health.json_schema())
+        ("Entry", Entry.json_schema())
+        ("EntryPage", EntryPage.json_schema())
+        ("Stats", Stats.json_schema())
+        ("ErrorGroups", ErrorGroups.json_schema())
+        ("Services", Services.json_schema())
+        ("ReportInfo", ReportInfo.json_schema())
+        ("ReportList", ReportList.json_schema())
+        ("ReportRequest", ReportRequest.json_schema())
+        ("SavedAnalysis", SavedAnalysis.json_schema())
+        ("DatasetList", DatasetList.json_schema())
+        ("DatasetDetail", DatasetDetail.json_schema())
+        ("DatasetRequest", DatasetRequest.json_schema())
+        ("ImportAnswer", ImportAnswer.json_schema())
+        ("Deleted", Deleted.json_schema())
+        ("Monitor", Monitor.json_schema())
+        ("Comparison", logforge.engine.analyze.Comparison.json_schema())
+        ("StatusEvent", StatusEvent.json_schema())
+        ("EntriesEvent", EntriesEvent.json_schema())
+        ("DatasetsEvent", DatasetsEvent.json_schema())
+        ("BurstEvent", BurstEvent.json_schema())
+    ]
+}
+
+/// Types of files, for answers that are not JSON.
+priv fn file_types(operation: str) -> Vec<str> {
+    match operation {
+        "export_logs" => ["application/x-ndjson", "text/csv", "text/plain"]
+        "export_report" => ["application/json", "text/csv", "text/html", "text/plain"]
+        _ => ["application/json"]
+    }
+}
+
+fn method_name(m: http.Method) -> str { std.text.show(m).replace("Method.", "").upper() }
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+priv fn last_name(type_name: str) -> str {
+    let parts = type_name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn Param.json(p: Param, required: bool) -> str {
+    let schema = match p.takes {
+        .Words => "\"type\":\"string\""
+        .Flag => "\"type\":\"boolean\""
+        .Number { least, most } => "\"type\":\"integer\",\"minimum\":$least,\"maximum\":$most"
+        .OneOf(values) => "\"type\":\"string\",\"enum\":${std.json.encode(values)}"
+    }
+    if !p.default.is_empty() { schema.push(",\"default\":${match p.takes { .Flag | .Number { .. } => p.default.clone(), _ => quoted(p.default) }}") }
+    if p.repeated { schema = "\"type\":\"array\",\"items\":{$schema}" }
+    "{\"name\":${quoted(p.name)},\"in\":\"query\",\"required\":$required,\"description\":${quoted(p.help)},\"schema\":{$schema}}"
+}
+
+priv fn operation_json(e: http.EndpointContract) -> str {
+    let params: Vec<str> = []
+    let body = ""
+    for p in e.params {
+        match p.location {
+            .Path => params.push("{\"name\":${quoted(p.wire_name)},\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"minimum\":0}}")
+            .Body => body = ",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${last_name(p.type_name)}\"}}}}"
+            .RawBody => body = ",\"requestBody\":{\"required\":true,\"description\":\"The log itself, in UTF-8.\",\"content\":{\"text/plain\":{\"schema\":{\"type\":\"string\"}}}}"
+            _ => ()
+        }
+    }
+    for (p, required) in query_params(e) { params.push(p.json(required)) }
+    let content = if e.status == 204 { "" } else if last_name(e.response_type) == "Response" {
+        let kinds: Vec<str> = []
+        for t in file_types(e.operation) { kinds.push("${quoted(t)}:{}") }
+        ",\"content\":{${std.text.join(kinds, ",")}}"
+    } else {
+        ",\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${last_name(e.response_type)}\"}}}"
+    }
+    let done = "\"${e.status}\":{\"description\":\"Done\"$content}"
+    if body.contains("text/plain") || e.operation == "create_dataset" { done.push(",\"200\":{\"description\":\"Nothing was new\"$content}") }
+    "{\"operationId\":${quoted(e.operation)},\"summary\":${quoted(e.summary)},\"parameters\":[${std.text.join(params, ",")}]$body,\"responses\":{$done,\"default\":{\"description\":\"An error\",\"content\":{\"application/problem+json\":{\"schema\":{\"$$ref\":\"#/components/schemas/Problem\"}}}}}}"
+}
+
+priv const STREAM_JSON: str = """
+    {"get":{"operationId":"stream","summary":"News as server-sent events: status, entries, datasets, monitor and burst. Each event's data is JSON of the type StatusEvent, EntriesEvent, DatasetsEvent, Monitor or BurstEvent.",
+    "parameters":[{"name":"Last-Event-ID","in":"header","required":false,"description":"The id of the last event before the connection broke; browsers send it by themselves.","schema":{"type":"string"}}],
+    "responses":{"200":{"description":"A stream without an end","content":{"text/event-stream":{}}},"default":{"description":"An error","content":{"application/problem+json":{"schema":{"$$ref":"#/components/schemas/Problem"}}}}}}}
+    """
+
+/// The whole document.
+fn openapi_document() -> str {
+    let paths: Vec<str> = []
+    let endpoints = Api.Http.contract().endpoints
+    let done: Vec<str> = []
+    for e in endpoints {
+        if done.contains(e.path) { continue }
+        done.push(e.path.clone())
+        let methods: Vec<str> = []
+        for x in endpoints { if x.path == e.path { methods.push("${quoted(method_name(x.method).lower())}:${operation_json(x)}") } }
+        paths.push("${quoted(e.path)}:{${std.text.join(methods, ",")}}")
+    }
+    paths.push("\"/api/stream\":$STREAM_JSON")
+    let types: Vec<str> = []
+    for (name, schema) in schemas() { types.push("${quoted(name)}:${std.json.encode(schema)}") }
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"LogForge\",\"version\":${quoted(logforge.engine.VERSION)},\"description\":\"Log analysis on this computer. The server is for local use and has no accounts.\"},\"paths\":{${std.text.join(paths, ",")}},\"components\":{\"schemas\":{${std.text.join(types, ",")}}}}\n"
+}

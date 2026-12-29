@@ -1,0 +1,123 @@
+/// Decides which requests are let in, and what every answer says about itself.
+///
+/// The server only listens on this computer, but a browser on it also runs pages from elsewhere.
+/// Such a page must neither read logs nor change anything, whatever name it uses for this computer.
+namespace logforge.server
+
+/// Larger than the numbers that `http` gives to the other routes.
+priv const STREAM_ROUTE: u32 = 1_000_000
+
+/// The part of a Host header before the port.
+priv fn host_name(host: str) -> str {
+    let end = if host.starts_with("[") { std.bytes.find_byte(host, 0, host.len(), ']') + 1 } else { std.bytes.find_byte(host, 0, host.len(), ':') }
+    host[..std.num.min(end, host.len())].lower()
+}
+
+priv fn is_here(host: str) -> bool {
+    let name = host_name(host)
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]"
+}
+
+/// Why a request is refused, judging by where it comes from.
+fn intruder(host: Option<str>, origin: Option<str>, site: Option<str>) -> Option<str> {
+    let .Some(h) = host else { return .Some("name the server in the Host header") }
+    if !is_here(h) { return .Some("this server only answers to localhost, 127.0.0.1 and [::1]") }
+    if origin is .Some(o) && !o.eq_ignore_ascii_case("http://$h") { return .Some("requests from other pages are not accepted") }
+    if site is .Some(s) && s != "same-origin" && s != "none" { return .Some("requests from other pages are not accepted") }
+    .None
+}
+
+/// The answer to a request that is not let in.
+priv fn verdict(req: http.Request, settings: Settings, limiter: ratelimit.AtomicLimiter, table: ParamTable) -> Option<http.Response> needs { std.sys.Clock } {
+    if limiter.check(std.sys.Clock.now()) is .Denied { retry_after_ns } {
+        return .Some(problem_later(429, "too_many_requests", "too many requests; slow down", retry_after_ns / 1_000_000_000 + 1))
+    }
+    if intruder(req.header("Host"), req.header("Origin"), req.header("Sec-Fetch-Site")) is .Some(why) { return .Some(problem(403, "forbidden", why)) }
+    if req.match_status != 200 { return .None }
+    let pattern = req.route_pattern() ?? ""
+    if pattern == "/api/logs/upload" {
+        if req.head.content_length > settings.max_upload { return .Some(problem(413, "too_large", "an upload may have at most ${settings.max_upload} bytes")) }
+        let kind = (req.header("Content-Type") ?? "").lower()
+        if kind.starts_with("multipart/") { return .Some(problem(415, "unsupported_type", "send the log itself as the body, not a form")) }
+        let coding = (req.header("Content-Encoding") ?? "identity").lower()
+        if coding != "identity" { return .Some(problem(415, "unsupported_type", "send the log without Content-Encoding")) }
+    }
+    // Whatever cannot be read is refused later.
+    let query: str = std.text.from_utf8_lossy(req.query())
+    for (name, _) in (try http.parse_query_pairs(query)).ok() ?? [] {
+        if !table.knows(req.method(), pattern, name) { return .Some(problem(400, "unknown_parameter", "there is no parameter \"${logforge.engine.render.shorten(logforge.engine.render.one_line(name), 60)}\" here")) }
+    }
+    .None
+}
+
+priv fn set(mut head: http.ResponseHead, name: str, value: str) { head.headers.set(name, value) ?? () }
+
+/// What a line of the server's log says about a request. The path has no secrets, but the values of
+/// parameters may, so they are left out.
+priv fn describe(req: http.Request) -> str {
+    let path = std.text.from_utf8_lossy(req.path())
+    "${method_name(req.method())} ${logforge.engine.render.shorten(logforge.engine.render.one_line(path), 200)}"
+}
+
+priv struct Lines { waiting: Map<u64, str> }
+
+priv fn new_limiter(s: Settings) -> ratelimit.AtomicLimiter { ratelimit.AtomicLimiter.new(ratelimit.Config.per_second(s.rate, s.rate * 2)) }
+priv fn new_lines() -> std.sync.Mutex<Lines> { std.sync.Mutex.new(Lines { waiting: Map.new() }) }
+priv fn close_lines(move m: std.sync.Mutex<Lines>) { let _ = std.sync.Mutex.into_inner(move m) }
+
+pub layer Guarded(board: Board, settings: Settings): http.Exchange needs { http.Exchange, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let limiter: ratelimit.AtomicLimiter = new_limiter(settings)
+    let table: ParamTable = ParamTable.new()
+    let lines: std.sync.Mutex<Lines> = new_lines()
+    defer close_lines(move lines)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add_stream(.Get, "/api/stream", STREAM_ROUTE)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if settings.verbose { lines.with({ mut l => let _ = l.waiting.put(meta.conn_id.raw(), describe(req)) }) }
+        match verdict(req, settings, limiter, table) {
+            .Some(answer) => .Reply(move answer)
+            .None => .Proceed
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if req.route_id != STREAM_ROUTE {
+            return match http.Exchange.handle(meta, mut req, body) {
+                .Reply(r) => .Reply(in_form(move r))
+                other => other
+            }
+        }
+        let conn = meta.conn_id
+        if !board.join(conn.raw(), settings.max_listeners) { return .Reply(problem_later(503, "too_many_listeners", "too many connections to the event stream", 30)) }
+        if !http.SseHub.subscribe(conn, TOPIC) || !http.SseHub.push_to(conn, status_frame(board, req.header("Last-Event-ID"))) {
+            http.SseHub.unsubscribe_all(conn)
+            board.leave(conn.raw())
+            return .Reply(problem_later(503, "too_many_listeners", "too many connections to the event stream", 30))
+        }
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: 15_000, write_timeout_ms: 10_000 } }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        set(mut head, "X-Content-Type-Options", "nosniff")
+        set(mut head, "Cache-Control", "no-store")
+        set(mut head, "Referrer-Policy", "no-referrer")
+        set(mut head, "Cross-Origin-Resource-Policy", "same-origin")
+        set(mut head, "X-Frame-Options", "DENY")
+        set(mut head, "Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        if settings.verbose {
+            let line = lines.with({ mut l => l.waiting.remove(meta.conn_id.raw()) }) ?? "request"
+            std.sys.Stdio.eprintln("$line ${head.status} ${(std.sys.Clock.now().saturating_sub(meta.start_ns)) / 1_000_000} ms")
+        }
+        http.Exchange.on_send(meta, mut head)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        board.leave(meta.conn_id.raw())
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}

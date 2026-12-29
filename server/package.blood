@@ -1,0 +1,17 @@
+/// Answers HTTP requests on this machine: the REST API, uploads and live events.
+Package {
+    name: "logforge.server"
+    version: "0.1.0"
+    // `http` asks for Net, Process and Scheduler, and `sql.sqlite` for Stdio.
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env] // temporary folders
+    deps: [
+        Dep { name: "logforge.engine", caps: [] }
+        Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "logforge.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+}

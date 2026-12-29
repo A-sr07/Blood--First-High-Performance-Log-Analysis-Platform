@@ -1,0 +1,187 @@
+/// What goes on beside the requests: news for the event stream, watched files and retention.
+///
+/// Events carry numbers and states, never the text of an entry. Whoever wants that asks for it.
+namespace logforge.server
+
+/// The one channel of the event stream.
+const TOPIC: str = "live"
+
+/// Milliseconds between two looks at the database, and at the watched files.
+priv const LOOK_MS: u64 = 500
+priv const POLL_MS: u64 = 250
+/// How long an entry waits for a continuation.
+priv const HOLD_MS: u64 = 1_000
+/// Seconds between two applications of the retention rule.
+priv const PRUNE_EVERY: u64 = 600
+
+/// The first event of a connection, and again after a reconnection.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct StatusEvent {
+    pub totals: Totals
+    pub monitor: Monitor
+    /// Asks `/api/logs` for what was stored since the last event that the browser saw, or from now on.
+    pub after: str
+}
+
+/// Entries were added or deleted.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct EntriesEvent {
+    /// Entries stored since the last event.
+    pub added: i64
+    pub totals: Totals
+    /// Asks `/api/logs` for exactly those, with `sort=entry` and `order=asc`.
+    pub after: str
+}
+
+/// Datasets were added, finished or deleted.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct DatasetsEvent { pub datasets: i64, pub running: i64, pub newest: i64 }
+
+/// Watched files began to have many errors.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct BurstEvent { pub errors: u64, pub seconds: u64, pub usual: f64 }
+
+priv fn entry_cursor(id: i64) -> str { cursor_text(.Stored, logforge.store.Place { id, time_ns: .None }) }
+
+/// `seen` is the id of the last event that the browser had before it was cut off.
+fn status_frame(board: Board, seen: Option<str>) -> http.SseFrame {
+    let t = board.totals()
+    let from = t.last_entry
+    if seen is .Some(s) && (try std.num.parse_i64(s)).ok() is .Some(id) && id >= 0 && id < from { from = id }
+    http.SseFrame { event: "status", id: "${t.last_entry}", data: std.json.encode(StatusEvent { totals: totals_of(t), monitor: board.monitor(), after: entry_cursor(from) }) }
+}
+
+/// The events that tell what changed between two looks.
+fn changes(old: logforge.store.Totals, new: logforge.store.Totals) -> Vec<http.SseFrame> {
+    let out: Vec<http.SseFrame> = []
+    if new.last_entry != old.last_entry || new.entries != old.entries || new.errors != old.errors || new.warnings != old.warnings {
+        // Another database may have taken the place of this one, with fewer entries.
+        let added = std.num.max(new.last_entry.saturating_sub(old.last_entry), 0)
+        out.push(http.SseFrame { event: "entries", id: "${new.last_entry}", data: std.json.encode(EntriesEvent { added, totals: totals_of(new), after: entry_cursor(std.num.min(old.last_entry, new.last_entry)) }) })
+    }
+    if new.sessions != old.sessions || new.last_session != old.last_session || new.running != old.running {
+        out.push(http.SseFrame { event: "datasets", data: std.json.encode(DatasetsEvent { datasets: new.sessions, running: new.running, newest: new.last_session }) })
+    }
+    out
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("logforge: ${logforge.engine.render.one_line(text)}") }
+
+/// Looks at the database until the server ends, so that entries from any program are noticed, and
+/// applies the retention rule.
+fn tend(board: Board) needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Stdio } {
+    let known = board.totals()
+    let next_prune = std.sys.Clock.now()
+    let failing = false
+    loop {
+        match try logforge.store.totals() {
+            .Ok(t) => {
+                failing = false
+                board.set_totals(t)
+                for f in changes(known, t) { let _ = http.SseHub.publish(TOPIC, f) }
+                known = t
+            }
+            .Err(.Busy) => ()
+            .Err(e) => {
+                if !failing { complain(e.message()) }
+                failing = true
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= next_prune {
+            next_prune = now + PRUNE_EVERY * 1_000_000_000
+            try { let _ = logforge.store.prune(logforge.store.retention()?, { _ => !board.ending() })? } catch {
+                // Somebody else is writing, so it is tried again soon.
+                logforge.store.StoreError.Busy => next_prune = now + 1_000_000_000
+                e => complain("old entries cannot be deleted: ${e.message()}")
+            }
+        }
+        if !board.rest(LOOK_MS) { return }
+    }
+}
+
+priv fn close_tails(move tails: Vec<logforge.ingest.Tail>) needs { std.sys.Fs } { Vec.drain_with(move tails) { move t => logforge.ingest.Tail.close(move t) } }
+
+/// Follows the watched files until the server ends. A failure ends the watching and not the server.
+fn follow(board: Board, files: Vec<Watched>) needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if files.is_empty() { return }
+    let error: Option<str> = try {
+        follow_files(board, files)?
+        .None
+    } catch {
+        logforge.engine.redact.BadPattern { reason, .. } => .Some(reason.clone())
+        e => .Some(e.message())
+    }
+    let m = board.monitor()
+    m.watching = false
+    m.dataset = .None
+    m.burst = false
+    if error is .Some(e) {
+        complain("watching ended: $e")
+        m.error = .Some(e.clone())
+    }
+    tell_monitor(board, m)
+}
+
+/// Notes the state of watching, and sends it out when it changed.
+priv fn tell_monitor(board: Board, m: Monitor) needs { http.SseHub } {
+    if board.set_monitor(m) { let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: "monitor", data: std.json.encode(board.monitor()) }) }
+}
+
+priv fn follow_files(board: Board, files: Vec<Watched>) needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { logforge.store.StoreError, logforge.engine.redact.BadPattern } {
+    let parse = logforge.engine.parse.ParseOptions { redact: .Some(logforge.engine.redact.Redactor.compile([])?) }
+    let names: Vec<str> = []
+    for f in files { names.push(f.name.clone()) }
+    let session = logforge.store.begin_session("watch", std.text.join(names, ", "), "", true)?
+    let state = Monitor { watching: true, files: [], dataset: .Some(session), burst: false, waits: false, error: .None, listeners: 0 }
+    let keepers: Vec<logforge.store.Keeper> = []
+    let tails = Vec.new_linear<logforge.ingest.Tail>()
+    defer close_tails(move tails)
+    for f in files {
+        let keeper = logforge.store.Keeper.new(session, f.name, f.path)?
+        let start: logforge.ingest.TailStart = match keeper.position { .Some(p) => .At(p.clone()), .None => .End }
+        tails.push_linear(logforge.ingest.Tail.new(f.path, move start, parse.clone(), HOLD_MS))
+        keepers.push(move keeper)
+        state.files.push(WatchedFile { path: f.name.clone(), state: "reading", note: .None, stored: 0 })
+    }
+    let alarm = logforge.engine.anomaly.Alarm.new(logforge.engine.anomaly.Rules {})
+    let errors: u64 = 0
+    let caught_up = false
+    loop {
+        let now = std.sys.Clock.now()
+        let bytes: u64 = 0
+        state.waits = false
+        for i in 0..tails.len() {
+            if !keepers[i].is_full() {
+                bytes += tails[i].poll(now, { rec =>
+                    keepers[i].add(rec, true)
+                    if rec.is_error() { errors += 1 }
+                }, { e =>
+                    state.files[i].state = if e is .Unavailable(_) { "waiting" } else { "reading" }
+                    state.files[i].note = match e {
+                        .Unavailable(reason) => .Some(reason.clone())
+                        .Back => .None
+                        .Rotated => .Some("was replaced by a new file")
+                        .Truncated => .Some("became shorter, so it was read from its start")
+                    }
+                })
+            }
+            keepers[i].write(session, tails[i].position(), false)?
+            state.waits = state.waits || keepers[i].waits
+            state.files[i].stored = keepers[i].stored
+        }
+        // What had been written before the server started arrives at once and is no burst.
+        if bytes == 0 { caught_up = true }
+        if caught_up && alarm.look(now, errors) is .Some(b) {
+            let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: "burst", data: std.json.encode(BurstEvent { errors: b.errors, seconds: logforge.engine.anomaly.ALARM_STEP, usual: b.usual }) })
+        }
+        state.burst = alarm.on
+        tell_monitor(board, state)
+        if if bytes > 0 { board.ending() } else { !board.rest(POLL_MS) } { break }
+    }
+    for i in 0..tails.len() {
+        tails[i].flush({ rec => keepers[i].add(rec, true) })
+        keepers[i].write(session, tails[i].position(), true)?
+    }
+    logforge.store.end_watch(session)?
+}

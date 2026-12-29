@@ -1,0 +1,105 @@
+/// Carries requests from the HTTP workers to the tasks that may use the database.
+///
+/// A handler of `http` may only need services that can be shared between threads, and the database
+/// is not one. So its workers hand each request over and wait for the answer. There are three
+/// queues, so that quick requests never wait for an analysis or an import.
+namespace logforge.server
+
+/// A request on its way to a task, and where its answer goes.
+priv struct Errand { req: http.Request, answer: std.sync.Sink<http.Response> }
+
+pub struct Desk { priv errands: std.sync.Channel<Errand> }
+
+priv fn Desk.new(waiting: u64) -> Desk { Desk { errands: std.sync.Channel.new<Errand>(waiting) } }
+
+priv fn Desk.release(move desk: Desk) {
+    let Desk { errands } = move desk
+    errands.close_drain({ move errand => let Errand { req: _, answer } = move errand; answer.release() })
+}
+
+/// Answers requests until the desk closes.
+fn Desk.work(desk: Desk) needs { http.App } {
+    while (try desk.errands.recv()) is .Ok(errand) {
+        let Errand { req, answer } = move errand
+        let _ = answer.send(in_form(http.App.handle(mut req)))
+        answer.release()
+    }
+}
+
+/// Tasks for each queue, and requests that may wait in it.
+const QUICK_TASKS: u64 = 4
+const SLOW_TASKS: u64 = 2
+priv const QUICK_WAITING: u64 = 32
+priv const SLOW_WAITING: u64 = 8
+priv const WRITES_WAITING: u64 = 4
+
+pub struct Desks {
+    /// Reads that take milliseconds, or at most the time for a search.
+    pub quick: Desk
+    /// Reads that go through many entries.
+    pub slow: Desk
+    /// Changes to the database, which happen one after another anyway.
+    pub writes: Desk
+}
+
+fn Desks.new() -> Desks { Desks { quick: Desk.new(QUICK_WAITING), slow: Desk.new(SLOW_WAITING), writes: Desk.new(WRITES_WAITING) } }
+
+fn Desks.close(d: Desks) {
+    d.quick.errands.close()
+    d.slow.errands.close()
+    d.writes.errands.close()
+}
+
+fn Desks.release(move d: Desks) {
+    let Desks { quick, slow, writes } = move d
+    quick.release()
+    slow.release()
+    writes.release()
+}
+
+priv fn Desks.for_request(d: Desks, req: http.Request) -> view Desk from { d } {
+    if !(req.method() is .Get | .Head) { return d.writes }
+    match req.route_pattern() ?? "" {
+        "/api/stats" | "/api/errors/groups" | "/api/services" | "/api/logs/export" | "/api/datasets/compare" => d.slow
+        _ => d.quick
+    }
+}
+
+/// Takes the request out of `req`, which keeps only its head.
+priv fn take(mut req: http.Request) -> http.Request {
+    http.Request {
+        head: req.head
+        body_span: req.body_span
+        trailers: req.trailers
+        params: req.params
+        param_count: req.param_count
+        route_id: req.route_id
+        match_status: req.match_status
+        allow: std.mem.replace(mut req.allow, "")
+        pattern: std.mem.replace(mut req.pattern, "")
+        rx: std.mem.replace(mut req.rx, std.bytes.Bytes.new())
+    }
+}
+
+priv fn too_busy() -> http.Response { problem_later(503, "overloaded", "too many requests are waiting; try again", 1) }
+
+pub layer AtDesk(desks: Desks): http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let answers = std.sync.Channel.new<http.Response>(1)
+        let desk = desks.for_request(req)
+        let errand = Errand { req: take(mut req), answer: answers.sink() }
+        let outcome: http.Outcome = match desk.errands.send(move errand) {
+            .Ok(_) => match (try answers.recv()) {
+                .Ok(response) => .Reply(move response)
+                .Err(_) => .Reply(problem_later(503, "stopping", "the server is stopping", 1))
+            }
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                let Errand { req: _, answer } = move item
+                answer.release()
+                .Reply(too_busy())
+            }
+        }
+        answers.release()
+        outcome
+    }
+}

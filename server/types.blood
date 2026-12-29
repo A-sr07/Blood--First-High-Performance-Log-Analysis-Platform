@@ -1,0 +1,217 @@
+/// What the answers contain. Times are RFC 3339 text in UTC.
+namespace logforge.server
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Health {
+    /// `ok`. A server that cannot use its database answers with an error instead.
+    pub status: str
+    pub name: str
+    pub version: str
+    pub started: str
+    pub uptime_seconds: u64
+    /// Whether files are being watched.
+    pub monitoring: bool
+    /// Largest accepted upload in bytes.
+    pub max_upload: u64
+    /// Whether `POST /api/datasets` may import files.
+    pub imports: bool
+}
+
+/// An entry as the engine writes it, with `id` and `dataset` in front.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Entry { @std.Json(raw: true) pub json: str }
+
+impl std.JsonSchema for Entry {
+    fn json_schema() -> std.json.Value { std.json.Value.parse(ENTRY_SCHEMA) ?? std.json.Value.Null }
+}
+
+priv const ENTRY_SCHEMA: str = """
+    {"type":"object","required":["id","dataset","timestamp","severity","message","source","line"],"properties":{
+    "id":{"type":"integer"},"dataset":{"type":"integer"},
+    "timestamp":{"type":["string","null"],"format":"date-time"},
+    "severity":{"type":"string","enum":["FATAL","ERROR","WARN","NOTICE","INFO","DEBUG","TRACE","UNKNOWN"]},
+    "service":{"type":"string"},"thread":{"type":"string"},"request_id":{"type":"string"},
+    "message":{"type":"string"},"source":{"type":"string"},"line":{"type":"integer"},
+    "fields":{"type":"object","description":"What else the entry says."},
+    "problem":{"type":"string","description":"What was wrong with the entry, when something was."},
+    "format":{"type":"string","enum":["text","json","csv"],"description":"This and the following only for a single entry."},
+    "lines":{"type":"integer"},"truncated":{"type":"boolean"},"lossy":{"type":"boolean"},"raw":{"type":"string"}}}
+    """
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct EntryPage {
+    pub entries: Vec<Entry>
+    /// Asks for the entries after these. Null when there are no more.
+    pub next: Option<str>
+    /// Entries that were looked at.
+    pub searched: u64
+    /// False when the time for one request ran out before the page was full. `next` goes on.
+    pub complete: bool
+}
+
+/// Everything that is stored, whatever the filter.
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
+pub struct Totals {
+    pub datasets: i64
+    pub entries: i64
+    pub errors: i64
+    pub warnings: i64
+    /// The entry that was stored last, or 0.
+    pub last_entry: i64
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Stats {
+    pub totals: Totals
+    /// The report over the entries that the filter chooses. Null when only totals were wanted.
+    pub report: Option<logforge.engine.analyze.Report>
+    /// False when the time for one request ran out, so that the report covers only a part.
+    pub complete: bool
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ErrorGroup {
+    /// For the `group` filter.
+    pub id: i64
+    pub template: str
+    pub category: str
+    pub errors: i64
+    pub datasets: i64
+    pub first: Option<str>
+    pub last: Option<str>
+    /// The oldest dataset with this error.
+    pub first_dataset: i64
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ErrorGroups {
+    pub groups: Vec<ErrorGroup>
+    /// Whether there are more than `limit`.
+    pub more: bool
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ServiceInfo {
+    /// Null for entries that name no service.
+    pub service: Option<str>
+    pub entries: i64
+    pub errors: i64
+    pub warnings: i64
+    pub datasets: i64
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Services { pub services: Vec<ServiceInfo>, pub more: bool }
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ReportInfo {
+    pub id: i64
+    pub name: str
+    pub created: str
+    /// What was analysed.
+    pub source: str
+    pub entries: i64
+    pub errors: i64
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ReportList { pub reports: Vec<ReportInfo>, pub next: Option<str> }
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct SavedAnalysis { pub info: ReportInfo, pub analysis: logforge.ingest.Analysis }
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Dataset {
+    pub id: i64
+    /// `import` or `watch`.
+    pub kind: str
+    pub name: str
+    /// `complete`, `interrupted`, `failed` or `running`.
+    pub state: str
+    pub started: str
+    pub finished: Option<str>
+    /// How entries were read and chosen.
+    pub options: str
+    /// Whether secrets were hidden before storing.
+    pub redacted: bool
+    pub files: i64
+    /// Entries read, and those that are stored now.
+    pub entries: i64
+    pub stored: i64
+    pub errors: i64
+    pub warnings: i64
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct DatasetList { pub datasets: Vec<Dataset>, pub next: Option<str> }
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct DatasetFile {
+    pub path: str
+    pub bytes: i64
+    pub entries: i64
+    pub stored: i64
+    pub errors: i64
+    pub warnings: i64
+    /// The dataset with the part before this one, when the file had grown.
+    pub continues_dataset: Option<i64>
+    pub error: Option<str>
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct DatasetDetail { pub dataset: Dataset, pub files: Vec<DatasetFile> }
+
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
+pub struct Deleted { pub entries: u64 }
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ImportedFile {
+    pub path: str
+    /// `imported`; `continued` when only the end was new; `known` when nothing was; or `failed`.
+    pub outcome: str
+    /// Entries read, and those that were stored.
+    pub entries: u64
+    pub stored: u64
+    /// The dataset with the part that was known.
+    pub earlier_dataset: Option<i64>
+    pub error: Option<str>
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct ImportAnswer {
+    /// Null when nothing was new.
+    pub dataset: Option<i64>
+    pub files: Vec<ImportedFile>
+    pub stored: u64
+    /// Entries in which secrets were hidden.
+    pub redacted: u64
+    pub elapsed_ms: u64
+}
+
+/// A watched file.
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct WatchedFile {
+    pub path: str
+    /// `reading`, or `waiting` for a file that cannot be read now.
+    pub state: str
+    /// What happened to the file last, in words.
+    pub note: Option<str>
+    pub stored: u64
+}
+
+@derive(std.Json, std.JsonSchema, Eq, Show)
+pub struct Monitor {
+    pub watching: bool
+    pub files: Vec<WatchedFile>
+    /// The dataset that receives the entries.
+    pub dataset: Option<i64>
+    /// Whether errors come in a burst now.
+    pub burst: bool
+    /// Entries wait because another program uses the database.
+    pub waits: bool
+    /// Why watching ended, when it did.
+    pub error: Option<str>
+    /// Connections to `/api/stream`.
+    pub listeners: u64
+}

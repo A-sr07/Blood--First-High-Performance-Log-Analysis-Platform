@@ -466,17 +466,17 @@ priv fn Group.join(mut g: Group, o: Group) -> u64 {
     added
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct SeverityCount { pub severity: str, pub entries: u64 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct ServiceCount { pub service: str, pub entries: u64, pub errors: u64, pub warnings: u64 }
 
 /// Entries from `start` until `start` plus the interval.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct TimelineStep { pub start: str, pub entries: u64, pub errors: u64, pub warnings: u64 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct MessageGroup {
     /// The message with its variable parts replaced.
     pub template: str
@@ -505,7 +505,7 @@ pub struct MessageGroup {
 pub const REPEATED: u64 = 3
 
 /// A period with unusually many or few entries, compared with the steps before it.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Anomaly {
     /// `error_burst`, `volume_burst` or `volume_drop`.
     pub kind: str
@@ -523,11 +523,11 @@ pub struct Anomaly {
     pub deviations: f64
 }
 
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct KeywordCount { pub keyword: str, pub entries: u64 }
 
 /// The result of an analysis, ready to export.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, std.JsonSchema)
 pub struct Report {
     pub entries: u64
     pub errors: u64

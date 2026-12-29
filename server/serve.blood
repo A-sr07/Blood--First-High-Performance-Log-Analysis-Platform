@@ -1,0 +1,74 @@
+/// Puts the parts together and runs them until the server is told to stop.
+namespace logforge.server
+
+/// Threads that hold a request while its answer is made: one for each that may be worked on, and a
+/// few that notice when a queue is full.
+priv const RELAYS: u64 = 16
+
+/// Milliseconds for requests that are being answered when the server stops.
+priv const DRAIN_MS: u64 = 3_000
+
+/// The server listens here and nowhere else. This is not an option: it has no accounts and no
+/// encryption, so nobody else on the network may reach it.
+priv const HERE: u32 = http.LOOPBACK
+
+priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } { Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) } }
+
+/// Accepts connections until the end.
+priv fn listen(move server: http.BoundServer, signals: Option<std.sys.SignalWatcher>) needs { http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    match signals {
+        .Some(w) => server.run_on_signals(w)?
+        .None => server.run()?
+    }
+}
+
+/// Answers requests until one of `signals` arrives, or until somebody uses the handle that `ready`
+/// gets. The database at `path` must be ready to use.
+///
+/// Open the signals before anything runs on another thread, or they end the process at once.
+pub fn run(path: str, settings: Settings, signals: Option<std.sys.SignalWatcher>, ready: http.ServerHandle -> ()) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, logforge.store.StoreError, std.sys.IoError } {
+    let board = Board.new()
+    defer board.release()
+    serve(path, settings, board, signals, ready)?
+}
+
+priv fn serve(path: str, settings: Settings, board: view Board, signals: Option<std.sys.SignalWatcher>, ready: http.ServerHandle -> ()) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, logforge.store.StoreError, std.sys.IoError } {
+    let desks = Desks.new()
+    defer desks.release()
+    provide { http.PipeLane.None, http.Ticker.None, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }), sql.sqlite.Open(path, trusted: true, readers: QUICK_TASKS + SLOW_TASKS) } {
+        board.set_totals(logforge.store.totals()?)
+        provide { Api.Live(board, settings), Api.Http.App, http.Exchange.FromApp, Guarded(board, settings), AtDesk(desks) } {
+            // Two routes that exclude each other are noticed here and not later.
+            let routes: Option<http.Router> = try http.compile_exchange()
+            if routes is .None { fail logforge.store.StoreError.Fault { what: "two routes exclude each other" } }
+            let .Some(pool) = (try http.WorkerPool.new(http.WorkerConfig { workers: RELAYS })).ok() else { fail logforge.store.StoreError.Fault { what: "too few threads" } }
+            defer pool.release()
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: HERE, port: settings.port, config: http.Config { max_body: settings.max_upload }, drain_ms: DRAIN_MS })?
+            defer handle.release()
+            ready(handle)
+            let ended: Option<std.sys.IoKind> = .None
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..QUICK_TASKS { tasks.push_linear(fork { desks.quick.work() }) }
+                for _ in 0..SLOW_TASKS { tasks.push_linear(fork { desks.slow.work() }) }
+                tasks.push_linear(fork { desks.writes.work() })
+                tasks.push_linear(fork { tend(board) })
+                tasks.push_linear(fork { follow(board, settings.watch) })
+                let relay = fork { pool.run() }
+                try {
+                    provide { http.WorkerLane.FromPool(pool) } { listen(move server, signals)? }
+                } catch {
+                    std.sys.IoError { kind, .. } => ended = .Some(kind)
+                    _ => ()
+                }
+                // Searches and imports that are still running notice this and end early.
+                board.end()
+                desks.close()
+                pool.close()
+                std.tasks.Task.join_ok(move relay)
+                join_all(move tasks)
+            }
+            if ended is .Some(kind) { fail std.sys.IoError { kind, path: "the connection" } }
+        }
+    }
+}

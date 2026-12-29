@@ -2,11 +2,12 @@ Package {
     name: "logforge"
     version: "0.1.0"
     entry: "logforge.main"
-    caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "logforge.engine", caps: [] }
         Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }
         Dep { name: "logforge.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "logforge.server", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
