@@ -1,0 +1,13 @@
+/// Keeps log entries in an SQLite file: import, history, text index, retention and backup.
+Package {
+    name: "logforge.store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Stdio] // `sql.sqlite` asks for Stdio; the store prints nothing
+    test_caps: [.Env] // temporary folders
+    deps: [
+        Dep { name: "logforge.engine", caps: [] }
+        Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["engine", "ingest", "cli", "bench", "examples/fundamentals", "tests/capabilities"]
+    members: ["engine", "ingest", "store", "cli", "bench", "examples/fundamentals", "tests/capabilities"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }

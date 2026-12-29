@@ -1,0 +1,168 @@
+/// Collects records and writes many of them with one statement.
+namespace logforge.store
+
+/// A record that is ready to be written. Services and error groups are places in the recorder's
+/// lists, because their numbers in the database are only known when they are written.
+priv struct Row {
+    line: u64
+    time: Option<i64>
+    severity: logforge.engine.Severity
+    service: Option<u64>
+    group: Option<u64>
+    request_id: Option<str>
+    raw: str
+    decoded: Option<str>
+    layout: Vec<u8>
+}
+
+/// A service or error group. `id` is 0 until it is known.
+priv struct Known { id: i64, category: str }
+
+/// What was written for a file by one call of [[Recorder.write]].
+@derive(Copy, Eq, Show)
+pub struct Written { pub stored: u64 = 0, pub errors: u64 = 0, pub warnings: u64 = 0 }
+
+pub struct Recorder {
+    priv key: std.crypto.SipKey
+    priv normalizer: logforge.engine.group.Normalizer
+    priv template: std.bytes.Bytes
+    priv groups: std.SecureMap<Vec<u8>, Known>
+    priv services: std.SecureMap<Vec<u8>, Known>
+    priv rows: Vec<Row>
+    priv bytes: u64
+    /// The number of clean-ups when the ids were looked up. A clean-up can remove services and groups.
+    priv cleanups: i64
+    priv statement: str
+}
+
+/// Rows of one `INSERT`. More made no difference in measurements.
+priv const ROWS: u64 = 100
+priv const COLUMNS: u64 = 10
+/// Names remembered before starting over, so that memory stays bounded.
+priv const MAX_KNOWN: u64 = 50_000
+
+pub fn Recorder.new() -> Recorder needs { std.sys.Random } fails { StoreError } {
+    let key = logforge.ingest.random_key() catch { std.os.Errno { .. } => fail StoreError.Fault { what: "no random key is available" } }
+    let normalizer = logforge.engine.group.Normalizer.compile(logforge.engine.group.GroupingRules {}) catch {
+        logforge.engine.group.BadRule { reason, .. } => fail StoreError.Fault { what: reason.clone() }
+    }
+    Recorder {
+        key
+        normalizer: move normalizer
+        template: std.bytes.Bytes.new()
+        groups: std.SecureMap.with_key<Vec<u8>, Known>(key)
+        services: std.SecureMap.with_key<Vec<u8>, Known>(key)
+        rows: []
+        bytes: 0
+        cleanups: -1
+        statement: ""
+    }
+}
+
+/// Entries that wait to be written, and the size of their text.
+pub fn Recorder.waiting(r: Recorder) -> (u64, u64) { (r.rows.len(), r.bytes) }
+
+/// Keeps a copy of the record for the next [[Recorder.write]].
+pub fn Recorder.add(mut r: Recorder, rec: logforge.engine.LogRecord) {
+    let service: Option<u64> = if rec.service is .Some(s) { .Some(place(mut r.services, rec.bytes(s), "")) } else { .None }
+    let group: Option<u64> = .None
+    if rec.is_error() {
+        let message = rec.message_bytes()
+        r.normalizer.template(message, mut r.template)
+        let known = r.groups.index_of_slice_opt(r.template)
+        group = .Some(if known is .Some(i) { i } else { place(mut r.groups, r.template, logforge.engine.group.categorize(message).name()) })
+    }
+    r.bytes += rec.data.len()
+    r.rows.push(Row {
+        line: rec.line
+        time: match rec.timestamp { .Some(t) => .Some(t.ns), .None => .None }
+        severity: rec.severity
+        service
+        group
+        request_id: rec.opt_text(rec.request_id)
+        raw: rec.raw_text()
+        decoded: if rec.data.len() > rec.raw_len { .Some(std.text.from_utf8_lossy(rec.data.view_range(rec.raw_len, rec.data.len()))) } else { .None }
+        layout: encode_layout(rec)
+    })
+}
+
+priv fn place(mut names: std.SecureMap<Vec<u8>, Known>, name: [u8], category: str) -> u64 {
+    if names.index_of_slice_opt(name) is .Some(i) { return i }
+    names.put(name.to_vec(), Known { id: 0, category: category.clone() })
+}
+
+priv fn set_id(mut names: std.SecureMap<Vec<u8>, Known>, i: u64, id: i64) {
+    let all = names.values_view_mut()
+    all[i].id = id
+}
+
+/// Writes everything that waits, as part of the given file. Call it inside a transaction. After a
+/// failure the recorder must not be used again, since it may know ids that were rolled back.
+pub fn Recorder.write(mut r: Recorder, file: i64) -> Written needs { sql.Db } fails { sql.Error } {
+    let done = Written {}
+    if r.rows.is_empty() { return done }
+    let cleanups = setting("cleanups")? ?? 0
+    if cleanups != r.cleanups {
+        for i in 0..r.services.len() { set_id(mut r.services, i, 0) }
+        for i in 0..r.groups.len() { set_id(mut r.groups, i, 0) }
+        r.cleanups = cleanups
+    }
+    let rows = std.mem.take(mut r.rows)
+    r.bytes = 0
+    let params: Vec<sql.Val> = Vec.with_capacity<sql.Val>(std.num.min(rows.len(), ROWS) * COLUMNS)
+    let count: u64 = 0
+    for row in move rows {
+        done.stored += 1
+        if row.severity.is_error() { done.errors += 1 }
+        if row.severity is .Warn { done.warnings += 1 }
+        params.push(.Int(file))
+        params.push(.Int(row.line.to_i64()))
+        params.push(match row.time { .Some(t) => .Int(t), .None => .Null })
+        params.push(.Int(row.severity.rank().to_i64()))
+        params.push(match row.service { .Some(i) => .Int(r.service_id(i)?), .None => .Null })
+        params.push(match row.group { .Some(i) => .Int(r.group_id(i)?), .None => .Null })
+        let Row { request_id, raw, decoded, layout, .. } = move row
+        params.push(match move request_id { .Some(t) => .Text(move t), .None => .Null })
+        params.push(.Text(move raw))
+        params.push(match move decoded { .Some(t) => .Text(move t), .None => .Null })
+        params.push(.Bytes(move layout))
+        count += 1
+        if count == ROWS {
+            if r.statement.is_empty() { r.statement = insert_statement(ROWS) }
+            let _ = sql.exec(r.statement, params)?
+            params.clear()
+            count = 0
+        }
+    }
+    if count > 0 { let _ = sql.exec(insert_statement(count), params)? }
+    if r.groups.len() > MAX_KNOWN { r.groups = std.SecureMap.with_key<Vec<u8>, Known>(r.key) }
+    if r.services.len() > MAX_KNOWN { r.services = std.SecureMap.with_key<Vec<u8>, Known>(r.key) }
+    done
+}
+
+priv fn insert_statement(rows: u64) -> str {
+    let out = "INSERT INTO records(file_id, line, time_ns, severity, service_id, group_id, request_id, raw, decoded, layout) VALUES "
+    for i in 0..rows { out.push(if i == 0 { "(?,?,?,?,?,?,?,?,?,?)" } else { ",(?,?,?,?,?,?,?,?,?,?)" }) }
+    out
+}
+
+priv fn Recorder.service_id(mut r: Recorder, i: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let known = r.services.values_view()[i].id
+    if known > 0 { return known }
+    let name = std.text.from_utf8_lossy(r.services.keys_view()[i])
+    let _ = sql"INSERT INTO services(name) VALUES($name) ON CONFLICT(name) DO NOTHING".exec()?
+    let id = sql"SELECT id FROM services WHERE name = $name".scalar<i64>()?
+    set_id(mut r.services, i, id)
+    id
+}
+
+priv fn Recorder.group_id(mut r: Recorder, i: u64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let known = r.groups.values_view()[i].id
+    if known > 0 { return known }
+    let template = std.text.from_utf8_lossy(r.groups.keys_view()[i])
+    let category = r.groups.values_view()[i].category.clone()
+    let _ = sql"INSERT INTO error_groups(template, category) VALUES($template, $category) ON CONFLICT(template) DO NOTHING".exec()?
+    let id = sql"SELECT id FROM error_groups WHERE template = $template".scalar<i64>()?
+    set_id(mut r.groups, i, id)
+    id
+}

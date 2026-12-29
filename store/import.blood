@@ -1,0 +1,381 @@
+/// Reads log files into the database.
+///
+/// Entries are written in batches, each in one transaction together with how far the file was read.
+/// An import that is cut short, even by a crash, therefore leaves whole batches behind, and the next
+/// import of the same file goes on after them. The same mechanism recognises a file that was
+/// imported before, under any name, and one that has only grown since.
+namespace logforge.store
+
+pub struct ImportOptions {
+    /// Shown in the list of sessions.
+    pub name: str
+    pub parse: logforge.engine.parse.ParseOptions
+    /// Describes how entries are read and chosen. A file that was imported with another description
+    /// counts as a different one, since other entries may have been kept.
+    pub choices: str
+    /// Import files again although they were imported before.
+    pub again: bool = false
+}
+
+/// What became of one file.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Outcome {
+    Imported
+    /// The beginning was imported earlier; only the rest was added.
+    Continued
+    /// All of it was imported earlier, so nothing was added.
+    Known
+    Failed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileImport {
+    pub path: str
+    pub outcome: Outcome
+    /// Entries read, and those that passed the filter and were stored.
+    pub entries: u64
+    pub stored: u64
+    /// The session that has the file's earlier part.
+    pub earlier_session: Option<i64>
+    pub error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ImportResult {
+    /// `None` when there was nothing new.
+    pub session: Option<i64>
+    pub files: Vec<FileImport>
+    pub stored: u64
+    pub interrupted: bool
+    pub input: logforge.engine.parse.ParseStats
+    pub elapsed_ms: u64
+}
+
+pub fn ImportResult.failed(r: ImportResult) -> u64 {
+    let n: u64 = 0
+    for f in r.files { if f.outcome is .Failed { n += 1 } }
+    n
+}
+
+/// A batch is written when it has this many entries or bytes of text.
+priv const BATCH_ENTRIES: u64 = 50_000
+priv const BATCH_BYTES: u64 = 33_554_432
+
+/// Bytes hashed first, to rule out most files without reading more.
+priv const HEAD_BYTES: u64 = 4_096
+
+fn now_ns() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+pub fn begin_session(kind: str, name: str, choices: str, redacted: bool) -> i64 needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let r: i64 = if redacted { 1 } else { 0 }
+    lift(try sql"INSERT INTO sessions(kind, name, state, started_ns, options, redacted) VALUES($kind, $name, ${"running"}, ${now_ns()}, $choices, $r) RETURNING id".returning_one<Id>())?.id
+}
+
+pub fn end_session(id: i64, state: str) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let _ = lift(try sql"UPDATE sessions SET state = $state, finished_ns = ${now_ns()} WHERE id = $id".exec())?
+}
+
+/// Adds a file to a session, for entries that arrive in another way than by [[import_files]].
+pub fn add_file(session: i64, path: str) -> i64 needs { sql.Db } fails { StoreError } {
+    lift(try sql"INSERT INTO files(session_id, path) VALUES($session, $path) RETURNING id".returning_one<Id>())?.id
+}
+
+/// Adds to the counts of a file.
+fn count_written(file: i64, entries: u64, w: Written) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE files SET entries = entries + ${entries.to_i64()}, stored = stored + ${w.stored.to_i64()}, errors = errors + ${w.errors.to_i64()}, warnings = warnings + ${w.warnings.to_i64()} WHERE id = $file".exec()?
+}
+
+/// Stores one record by itself. Meant for occasional entries; use [[Recorder]] or [[import_files]]
+/// for many, which is far faster.
+pub fn insert_one(file: i64, mut recorder: Recorder, rec: logforge.engine.LogRecord) needs { sql.Db } fails { StoreError } {
+    recorder.add(rec)
+    write_batch(file, mut recorder, 1)?
+}
+
+/// Writes what the recorder holds in one transaction. `entries` were read for it.
+pub fn write_batch(file: i64, mut recorder: Recorder, entries: u64) needs { sql.Db } fails { StoreError } {
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } { write_counted(file, mut recorder, entries)? }
+        }?
+    } catch { e => fail from_sql(e) }
+}
+
+priv fn write_counted(file: i64, mut recorder: Recorder, entries: u64) needs { sql.Db } fails { sql.Error } {
+    let w = recorder.write(file)?
+    count_written(file, entries, w)?
+}
+
+/// An earlier import of a file, as far as it was read.
+@derive(sql.Row, Eq, Show)
+priv struct Earlier {
+    id: i64
+    session_id: i64
+    continues: Option<i64>
+    start_at: i64
+    bytes: i64
+    head_bytes: i64
+    head: Vec<u8>
+    digest: Vec<u8>
+    resume_at: i64
+    resume_line: i64
+    tail_entries: i64
+    tail_id: Option<i64>
+}
+
+/// Files imported with the same choices that can be continued, longest first.
+priv fn earlier_files(choices: str, size: u64) -> Vec<Earlier> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT f.id, f.session_id, f.continues, f.start_at, f.bytes, f.head_bytes, f.head, f.digest, f.resume_at, f.resume_line, f.tail_entries, f.tail_id FROM files f JOIN sessions s ON s.id = f.session_id WHERE s.options = $choices AND f.digest IS NOT NULL AND f.resume_at IS NOT NULL AND f.bytes > 0 AND f.bytes <= ${size.to_i64()} ORDER BY f.bytes DESC, f.id DESC".query_as<Earlier>()?
+}
+
+/// Whether all parts before this one are still stored.
+priv fn whole(all: Vec<Earlier>, e: Earlier) -> bool {
+    let start = e.start_at
+    let before = e.continues
+    while start > 0 {
+        let found = false
+        for x in all {
+            if before == .Some(x.id) && x.id < e.id {
+                start = x.start_at
+                before = x.continues
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// The hash of the first `bytes` of a file, if it can be read that far.
+priv fn hash_to(path: str, bytes: u64) -> (Option<Vec<u8>>, std.hash.Blake3) needs { std.sys.Fs } {
+    match try logforge.ingest.hash_prefixes(path, [bytes]) {
+        .Ok((hashes, state)) => (if hashes.is_empty() { .None } else { .Some(hashes[0].clone()) }, state.clone())
+        .Err(_) => (.None, std.hash.Blake3.new())
+    }
+}
+
+/// The longest earlier import that `path` begins with, and the hash up to its end.
+priv fn find_earlier(path: str, choices: str, size: u64) -> Option<(Earlier, std.hash.Blake3)> needs { sql.Db, std.sys.Fs } fails { StoreError } {
+    let all = lift(try earlier_files(choices, size))?
+    let lengths: Vec<u64> = []
+    for e in all { if !lengths.contains(e.head_bytes.to_u64()) { lengths.push(e.head_bytes.to_u64()) } }
+    if lengths.is_empty() { return .None }
+    lengths.sort()
+    // A file that cannot be read is reported when it is opened for the import.
+    let .Some((heads, _)) = (try logforge.ingest.hash_prefixes(path, lengths)).ok() else { return .None }
+    for e in all {
+        let same = false
+        for i in 0..heads.len() { if lengths[i] == e.head_bytes.to_u64() && heads[i] == e.head { same = true } }
+        if same && whole(all, e) {
+            let (hash, state) = hash_to(path, e.bytes.to_u64())
+            if hash == .Some(e.digest.clone()) { return .Some((e.clone(), move state)) }
+        }
+    }
+    .None
+}
+
+/// The state of reading one input into one row of `files`.
+priv struct Loader {
+    file: i64
+    entries: u64
+    /// The earlier import that this one continues, until its last entry has been dealt with.
+    pending: Option<Earlier>
+    /// Where the parser stood after an entry that the earlier import already has.
+    after_known: Option<(u64, u64)>
+}
+
+/// Takes the entries out of the parser. The first one after a continuation may be the last one of
+/// the earlier import, which is replaced if it has changed.
+priv fn Loader.take(mut l: Loader, mut parser: logforge.engine.parse.Parser, offset: u64, filter: logforge.engine.filter.Condition, mut rec: logforge.engine.LogRecord, mut recorder: Recorder) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0
+    while parser.next(mut rec) {
+        let known = false
+        if l.pending is .Some(e) {
+            let (waiting, _) = parser.position() ?? (0, 0)
+            known = e.tail_entries == 1 && offset - waiting <= e.bytes.to_u64()
+            if known { l.after_known = parser.position() } else { drop_tail(e)? }
+        }
+        l.pending = .None
+        if !known {
+            n += 1
+            if filter.matches(rec) { recorder.add(rec) }
+        }
+    }
+    l.entries += n
+    n
+}
+
+/// Removes the last entries of an earlier import, which a longer file turned into something else.
+priv fn drop_tail(e: Earlier) needs { sql.Db } fails { sql.Error } {
+    if e.tail_id is .Some(from) {
+        let _ = sql"UPDATE files SET stored = stored - (SELECT count(*) FROM records WHERE file_id = ${e.id} AND id >= $from), errors = errors - (SELECT count(*) FROM records WHERE file_id = ${e.id} AND id >= $from AND severity >= 6), warnings = warnings - (SELECT count(*) FROM records WHERE file_id = ${e.id} AND id >= $from AND severity = 5) WHERE id = ${e.id}".exec()?
+        let _ = sql"DELETE FROM records WHERE file_id = ${e.id} AND id >= $from".exec()?
+    }
+    let _ = sql"UPDATE files SET entries = entries - tail_entries, tail_entries = 0, tail_id = NULL WHERE id = ${e.id}".exec()?
+}
+
+/// How the reading of one file ended.
+@derive(Copy, Eq)
+priv enum Ending { End, Stopped }
+
+/// Hashes what was read, without the part that an earlier import has read as well.
+priv struct Hashing { state: std.hash.Blake3, at: u64, head: std.hash.Blake3, head_bytes: u64 }
+
+priv fn Hashing.add(mut h: Hashing, chunk: [u8], end: u64) {
+    let from = end - chunk.len()
+    if end > h.at { h.state.update(chunk[h.at - from..]) }
+    if h.at < HEAD_BYTES && end > h.at {
+        let to = std.num.min(end, HEAD_BYTES)
+        h.head.update(chunk[h.at - from..to - from])
+        h.head_bytes = to
+    }
+    h.at = std.num.max(h.at, end)
+}
+
+/// Reads until a batch is full, inside a transaction, and writes it. `None` when there is more.
+priv fn read_batch(mut l: Loader, mut source: logforge.ingest.Source, mut parser: logforge.engine.parse.Parser, filter: logforge.engine.filter.Condition, mut rec: logforge.engine.LogRecord, mut recorder: Recorder, mut hashing: Hashing, mut failure: Option<str>, on_chunk: u64 -> bool) -> Option<Ending> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let before = l.entries
+    let written = Written {}
+    let ending: Option<Ending> = .None
+    let place: Option<(u64, u64)> = .None
+    let tail_id: Option<i64> = .None
+    let tail_entries: u64 = 0
+    loop {
+        // Where the last entry starts, before the end of the file completes it.
+        let waiting = parser.position()
+        let n = try { source.read(mut parser)? } catch {
+            e => {
+                failure = .Some(e.message())
+                0
+            }
+        }
+        if n > 0 { hashing.add(source.chunk(), source.offset()) }
+        if n == 0 {
+            ending = .Some(.End)
+            place = waiting
+            if failure is .None {
+                add_written(mut written, recorder.write(l.file)?)
+                l.after_known = .None
+                tail_entries = l.take(mut parser, source.offset(), filter, mut rec, mut recorder)?
+                let last = recorder.write(l.file)?
+                add_written(mut written, last)
+                // An entry that belongs to the earlier import is not part of this tail. If there is
+                // nothing else, that import remains the one to continue.
+                if l.after_known is .Some(p) { place = if tail_entries > 0 { .Some(p) } else { .None } }
+                if last.stored > 0 {
+                    // Nobody else writes during this transaction, so the last ids are ours.
+                    tail_id = .Some(sql"SELECT max(id) FROM records".scalar<i64>()? - last.stored.to_i64() + 1)
+                }
+            }
+            break
+        }
+        let _ = l.take(mut parser, source.offset(), filter, mut rec, mut recorder)?
+        place = parser.position()
+        if !on_chunk(n) {
+            ending = .Some(.Stopped)
+            break
+        }
+        let (rows, bytes) = recorder.waiting()
+        // In the middle of a line that is too long, there is no place to continue from.
+        if (rows >= BATCH_ENTRIES || bytes >= BATCH_BYTES) && place is .Some(_) { break }
+    }
+    add_written(mut written, recorder.write(l.file)?)
+    count_written(l.file, l.entries - before, written)?
+    let resume_at: Option<i64> = match place { .Some((waiting, _)) => .Some((source.offset() - waiting).to_i64()), .None => .None }
+    let resume_line: Option<i64> = match place { .Some((_, line)) => .Some(line.to_i64()), .None => .None }
+    let digest = hashing.state.finish().to_vec()
+    let head = hashing.head.finish().to_vec()
+    let _ = sql"UPDATE files SET bytes = ${source.offset().to_i64()}, head_bytes = ${hashing.head_bytes.to_i64()}, head = $head, digest = $digest, resume_at = $resume_at, resume_line = $resume_line, tail_entries = ${tail_entries.to_i64()}, tail_id = $tail_id, error = $failure WHERE id = ${l.file}".exec()?
+    ending
+}
+
+priv fn add_written(mut a: Written, b: Written) {
+    a.stored += b.stored
+    a.errors += b.errors
+    a.warnings += b.warnings
+}
+
+/// Imports files one after another into a new session. A file that cannot be read is recorded in the
+/// result and does not stop the others.
+///
+/// `tick` runs after each chunk. When it returns false, what was read so far is stored and the
+/// import ends.
+pub fn import_files(paths: [str], filter: logforge.engine.filter.Condition, options: ImportOptions, tick: logforge.ingest.Progress -> bool) -> ImportResult needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let start = std.sys.Clock.now()
+    let parser = logforge.engine.parse.Parser.new(options.parse.clone())
+    let recorder = Recorder.new()?
+    let result = ImportResult { session: .None, files: [], stored: 0, interrupted: false, input: logforge.engine.parse.ParseStats {}, elapsed_ms: 0 }
+    let progress = logforge.ingest.Progress { bytes: 0, total: 0 }
+    for p in paths { progress.total += file_size(p) }
+    for path in paths {
+        if result.interrupted { break }
+        let f = FileImport { path: path.clone(), outcome: .Imported, entries: 0, stored: 0, earlier_session: .None, error: .None }
+        import_file(path, filter, options, mut parser, mut recorder, mut result, mut f, mut progress, tick)?
+        if f.error is .Some(_) { f.outcome = .Failed }
+        result.stored += f.stored
+        result.files.push(move f)
+    }
+    result.input = parser.stats()
+    if result.session is .Some(id) { end_session(id, if result.interrupted { "interrupted" } else if result.failed() > 0 { "failed" } else { "complete" })? }
+    result.elapsed_ms = (std.sys.Clock.now() - start) / 1_000_000
+    result
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok().map({ move s => s.len }) ?? 0 }
+
+priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options: ImportOptions, mut parser: logforge.engine.parse.Parser, mut recorder: Recorder, mut result: ImportResult, mut f: FileImport, mut progress: logforge.ingest.Progress, tick: logforge.ingest.Progress -> bool) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let size = file_size(path)
+    let hashing = Hashing { state: std.hash.Blake3.new(), at: 0, head: std.hash.Blake3.new(), head_bytes: 0 }
+    let from: u64 = 0
+    let line: u64 = 1
+    let l = Loader { file: 0, entries: 0, pending: .None, after_known: .None }
+    if !options.again && find_earlier(path, options.choices, size)? is .Some((e, state)) {
+        f.earlier_session = .Some(e.session_id)
+        progress.bytes += e.bytes.to_u64()
+        if e.bytes.to_u64() == size {
+            f.outcome = .Known
+            return
+        }
+        f.outcome = .Continued
+        from = e.resume_at.to_u64()
+        line = e.resume_line.to_u64()
+        hashing = Hashing { state: state.clone(), at: e.bytes.to_u64(), head: std.hash.Blake3.new(), head_bytes: 0 }
+        l.pending = .Some(e.clone())
+    }
+    let source = try { logforge.ingest.Source.open_at(path, from, line, mut parser, options.parse.time)? } catch {
+        e => {
+            f.error = .Some(e.message())
+            return
+        }
+    }
+    defer logforge.ingest.Source.close(move source)
+    let session = if result.session is .Some(id) { id } else { begin_session("import", options.name, options.choices, options.parse.redact is .Some(_))? }
+    result.session = .Some(session)
+    l.file = add_file(session, path)?
+    if l.pending is .Some(e) {
+        let _ = lift(try sql"UPDATE files SET continues = ${e.id}, start_at = ${from.to_i64()} WHERE id = ${l.file}".exec())?
+        // Its head may have been shorter than usual, so it is hashed again.
+        let head_bytes = std.num.min(e.bytes.to_u64(), HEAD_BYTES)
+        hashing.head = hash_to(path, head_bytes).1
+        hashing.head_bytes = head_bytes
+        if e.tail_entries == 0 { l.pending = .None }
+    }
+    let rec = logforge.engine.LogRecord.new()
+    let ending: Option<Ending> = .None
+    while ending is .None {
+        ending = try {
+            sql.tx_write { mut tx =>
+                provide { sql.InTx(tx.id()) } {
+                    read_batch(mut l, mut source, mut parser, filter, mut rec, mut recorder, mut hashing, mut f.error, { n =>
+                        progress.bytes += n
+                        tick(progress)
+                    })?
+                }
+            }?
+        } catch { e => fail from_sql(e) }
+    }
+    if ending is .Some(.Stopped) { result.interrupted = true }
+    f.entries = l.entries
+    f.stored = lift(try sql"SELECT stored FROM files WHERE id = ${l.file}".scalar<i64>())?.to_u64()
+}

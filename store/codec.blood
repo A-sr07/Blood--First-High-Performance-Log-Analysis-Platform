@@ -1,0 +1,122 @@
+/// How a record is laid out in a row of the `records` table.
+///
+/// The text is stored as it is, so that any SQLite tool can read it. The places of its parts are
+/// stored as small numbers, so that reading a record back needs no parsing and gives exactly the
+/// record that was stored.
+namespace logforge.store
+
+const FLAG_LOSSY: u64 = 1
+const FLAG_TRUNCATED: u64 = 2
+const FLAG_LABEL: u64 = 4
+const FLAG_SERVICE: u64 = 8
+const FLAG_THREAD: u64 = 16
+const FLAG_REQUEST: u64 = 32
+
+/// Seven bits for each byte, lowest first; the high bit says that more follow.
+priv fn put(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 128 {
+        out.push((v % 128 + 128).to_u8())
+        v /= 128
+    }
+    out.push(v.to_u8())
+}
+
+priv fn put_span(mut out: Vec<u8>, s: logforge.engine.Span) {
+    put(mut out, s.from)
+    put(mut out, s.len())
+}
+
+fn encode_layout(rec: logforge.engine.LogRecord) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(24)
+    let flags: u64 = 0
+    if rec.lossy { flags += FLAG_LOSSY }
+    if rec.truncated { flags += FLAG_TRUNCATED }
+    if rec.label is .Some(_) { flags += FLAG_LABEL }
+    if rec.service is .Some(_) { flags += FLAG_SERVICE }
+    if rec.thread is .Some(_) { flags += FLAG_THREAD }
+    if rec.request_id is .Some(_) { flags += FLAG_REQUEST }
+    put(mut out, flags)
+    put(mut out, match rec.format { .Text => 0, .Json => 1, .Csv => 2 })
+    put(mut out, match rec.problem { .None => 0, .Some(.InvalidJson) => 1, .Some(.InvalidCsv) => 2, .Some(.ColumnCount) => 3 })
+    put(mut out, rec.line_count)
+    put_span(mut out, rec.message)
+    for s in [rec.label, rec.service, rec.thread, rec.request_id] { if s is .Some(at) { put_span(mut out, at) } }
+    put(mut out, rec.fields.len())
+    for f in rec.fields {
+        put_span(mut out, f.key)
+        put_span(mut out, f.value)
+        put(mut out, match f.kind { .Text => 0, .Number => 1, .Bool => 2, .Null => 3, .Json => 4 })
+    }
+    out
+}
+
+/// Reads numbers and never past the end. `bad` is set when the bytes are no layout.
+priv struct Reader { at: u64, bad: bool }
+
+priv fn Reader.take(mut r: Reader, d: [u8]) -> u64 {
+    let value: u64 = 0
+    let scale: u64 = 1
+    for _ in 0..8 {
+        if r.at >= d.len() {
+            r.bad = true
+            return 0
+        }
+        let b = d[r.at].to_u64()
+        r.at += 1
+        value += b % 128 * scale
+        if b < 128 { return value }
+        scale *= 128
+    }
+    r.bad = true
+    0
+}
+
+/// A part of `text`. One that does not fit, or splits a character, makes the layout bad.
+priv fn Reader.span(mut r: Reader, d: [u8], text: [u8]) -> logforge.engine.Span {
+    let from = r.take(d)
+    let to = from + r.take(d)
+    let fits = to <= text.len() && boundary(text, from) && boundary(text, to)
+    if !fits {
+        r.bad = true
+        return logforge.engine.Span {}
+    }
+    logforge.engine.Span { from, to }
+}
+
+priv fn boundary(text: [u8], at: u64) -> bool { at >= text.len() || (text[at] & 0xc0) != 0x80 }
+
+priv fn Reader.part(mut r: Reader, present: bool, d: [u8], text: [u8]) -> Option<logforge.engine.Span> {
+    if present { .Some(r.span(d, text)) } else { .None }
+}
+
+priv fn has(flags: u64, flag: u64) -> bool { flags / flag % 2 == 1 }
+
+/// Fills `rec` from its stored text and layout. Returns false when they do not belong together,
+/// which only happens in a damaged database.
+fn decode_layout(mut rec: logforge.engine.LogRecord, raw: str, decoded: Option<str>, layout: [u8]) -> bool {
+    rec.reset(raw)
+    if decoded is .Some(more) { rec.data.push_str(more) }
+    let r = Reader { at: 0, bad: false }
+    let flags = r.take(layout)
+    rec.lossy = has(flags, FLAG_LOSSY)
+    rec.truncated = has(flags, FLAG_TRUNCATED)
+    rec.format = match r.take(layout) { 1 => .Json, 2 => .Csv, _ => .Text }
+    rec.problem = match r.take(layout) { 1 => .Some(.InvalidJson), 2 => .Some(.InvalidCsv), 3 => .Some(.ColumnCount), _ => .None }
+    rec.line_count = r.take(layout)
+    rec.message = r.span(layout, rec.data)
+    rec.label = r.part(has(flags, FLAG_LABEL), layout, rec.data)
+    rec.service = r.part(has(flags, FLAG_SERVICE), layout, rec.data)
+    rec.thread = r.part(has(flags, FLAG_THREAD), layout, rec.data)
+    rec.request_id = r.part(has(flags, FLAG_REQUEST), layout, rec.data)
+    let fields = r.take(layout)
+    // Every field takes at least five bytes.
+    if fields > layout.len() { return false }
+    for _ in 0..fields {
+        let key = r.span(layout, rec.data)
+        let value = r.span(layout, rec.data)
+        let kind: logforge.engine.ValueKind = match r.take(layout) { 1 => .Number, 2 => .Bool, 3 => .Null, 4 => .Json, _ => .Text }
+        rec.fields.push(logforge.engine.Field { key, value, kind })
+    }
+    !r.bad && r.at == layout.len()
+}

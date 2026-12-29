@@ -1,0 +1,173 @@
+namespace logforge.store
+
+/// Files and a database in memory, and a clock that stands still.
+layer Desk = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed }
+
+priv fn options() -> ImportOptions { ImportOptions { name: "test", parse: logforge.engine.parse.ParseOptions {}, choices: "" } }
+
+priv fn everything() -> logforge.engine.filter.Condition { .All([]) }
+
+priv fn load(path: str, o: ImportOptions) -> ImportResult needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    import_files([path.clone()], everything(), o, { _ => true })?
+}
+
+/// Every stored entry as `line:message`, in the order it was stored.
+priv fn stored() -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in sql"SELECT line, raw FROM records ORDER BY id".query_as<LineText>()? { out.push("${r.line}:${r.raw}") }
+    std.text.join(out, "|")
+}
+
+@derive(sql.Row)
+priv struct LineText { line: i64, raw: str }
+
+@derive(sql.Row, Eq, Show)
+priv struct Counts { entries: i64, stored: i64, errors: i64, warnings: i64 }
+
+priv fn counts() -> Vec<Counts> needs { sql.Db } fails { sql.Error } { sql"SELECT entries, stored, errors, warnings FROM files ORDER BY id".query_as<Counts>()? }
+
+test "an import stores entries, services and error groups" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        prepare()?
+        std.sys.write_text("a.log", "2026-01-02T03:04:05Z ERROR [api] user 1 failed\n  at x\n2026-01-02T03:04:06Z WARN [web] slow\nERROR [api] user 2 failed\n")?
+        let r = load("a.log", options())?
+        assert r.session == .Some(1) && r.stored == 3 && r.files[0].outcome is .Imported && r.input.entries == 3
+        assert counts()? == [Counts { entries: 3, stored: 3, errors: 2, warnings: 1 }]
+        assert sql"SELECT count(*) FROM services".scalar<i64>()? == 2
+        assert sql"SELECT template FROM error_groups".scalar<str>()? == "user <n> failed"
+        assert sql"SELECT state FROM sessions".scalar<str>()? == "complete"
+        assert sql"SELECT count(*) FROM records WHERE time_ns IS NULL".scalar<i64>()? == 1
+    }
+}
+
+test "a file that was imported before is known by its content" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        std.sys.write_text("a.log", "INFO one\nINFO two\n")?
+        std.sys.write_text("b.log", "INFO one\nINFO two\n")?
+        assert load("a.log", options())?.stored == 2
+        for path in ["a.log", "b.log"] {
+            let r = load(path, options())?
+            assert r.session is .None && r.files[0].outcome is .Known && r.files[0].earlier_session == .Some(1)
+        }
+        assert stored()? == "1:INFO one|2:INFO two"
+        // Other choices may keep other entries, so the file counts as another one.
+        assert load("a.log", ImportOptions { name: "x", parse: logforge.engine.parse.ParseOptions {}, choices: "--level ERROR" })?.stored == 2
+        let again = options()
+        again.again = true
+        assert load("a.log", again)?.stored == 2
+    }
+}
+
+test "of a file that has grown, only the rest is imported" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        std.sys.write_text("a.log", "INFO one\nERROR two\n")?
+        let _ = load("a.log", options())?
+        std.sys.write_text("a.log", "INFO one\nERROR two\nINFO three\nERROR four\n")?
+        let r = load("a.log", options())?
+        assert r.files[0].outcome is .Continued && r.files[0].earlier_session == .Some(1) && r.stored == 2
+        assert stored()? == "1:INFO one|2:ERROR two|3:INFO three|4:ERROR four"
+        // The last entry turns out to have more lines, and the one after it was cut off.
+        std.sys.write_text("a.log", "INFO one\nERROR two\nINFO three\nERROR four\n  at x\nINFO fi")?
+        assert load("a.log", options())?.stored == 2
+        assert stored()? == "1:INFO one|2:ERROR two|3:INFO three|4:ERROR four\n  at x|6:INFO fi"
+        std.sys.write_text("a.log", "INFO one\nERROR two\nINFO three\nERROR four\n  at x\nINFO five\n")?
+        assert load("a.log", options())?.stored == 2
+        assert stored()? == "1:INFO one|2:ERROR two|3:INFO three|4:ERROR four\n  at x|6:INFO five"
+        assert counts()? == [
+            Counts { entries: 2, stored: 2, errors: 1, warnings: 0 }, Counts { entries: 1, stored: 1, errors: 0, warnings: 0 }
+            Counts { entries: 0, stored: 0, errors: 0, warnings: 0 }, Counts { entries: 2, stored: 2, errors: 1, warnings: 0 }
+        ]
+        // Without its first part the rest is not enough to know the file.
+        let _ = sql"DELETE FROM sessions WHERE id = 1".exec()?
+        assert load("a.log", options())?.files[0].outcome is .Imported
+    }
+}
+
+test "a file that has changed is imported anew" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        std.sys.write_text("a.log", "INFO one\n")?
+        let _ = load("a.log", options())?
+        std.sys.write_text("a.log", "INFO two\nINFO three\n")?
+        assert load("a.log", options())?.files[0].outcome is .Imported
+    }
+}
+
+test "importing a growing file in steps stores what one import would" (seed: u64, mut t: std.Tape) {
+    let parts = ["INFO one\n", "ERROR two\n", "  at x\n", "\n", "Traceback (most recent call last)\n", "KeyError: 1\n", "WARN half", "{\"level\":\"error\",\"msg\":\"j\"}\n", "level,message\n", "\"open", "é\n"]
+    let whole = ""
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        for _ in 0..1 + t.pick(5) {
+            for _ in 0..t.pick(5) { whole.push(parts[t.pick(parts.len())]) }
+            std.sys.write_text("a.log", whole)?
+            assert load("a.log", options())?.failed() == 0
+        }
+        let steps = stored()?
+        let _ = sql"DELETE FROM sessions".exec()?
+        assert sql"SELECT count(*) FROM records".scalar<i64>()? == 0
+        let _ = load("a.log", options())?
+        assert stored()? == steps
+    }
+}
+
+test "an interrupted import keeps what was read, and the next one goes on" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let text = ""
+        for i in 0..40_000 { text.push("INFO entry number $i\n") }
+        std.sys.write_text("big.log", text)?
+        let r = import_files(["big.log"], everything(), options(), { _ => false })?
+        assert r.interrupted && r.stored > 100 && r.stored < 40_000
+        assert sql"SELECT state FROM sessions".scalar<str>()? == "interrupted"
+        let rest = load("big.log", options())?
+        assert rest.files[0].outcome is .Continued && r.stored + rest.stored == 40_000
+        assert sql"SELECT count(DISTINCT line) FROM records".scalar<i64>()? == 40_000
+    }
+}
+
+test "a file that cannot be read is reported and the others are stored" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        std.sys.write_text("a.log", "INFO one\n")?
+        std.sys.write_text("empty.log", "")?
+        let r = import_files(["gone.log", "a.log", "empty.log"], everything(), options(), { _ => true })?
+        assert r.failed() == 1 && r.stored == 1 && r.files[0].outcome is .Failed && (r.files[0].error ?? "").contains("gone.log")
+        assert r.files[2].outcome is .Imported && r.files[2].entries == 0
+    }
+}
+
+test "the database of another program is refused" {
+    provide { Desk, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE other(x)")?
+        assert (try prepare()) is .Err(.Refused(_))
+    }
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let _ = sql"UPDATE schema_migrations SET version = 99".exec()?
+        assert (try prepare()) == .Err(.Newer)
+    }
+}
+
+test "every record reads back exactly as it was" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8] = b"\"\\\n\t{}:=,a1 \xc3\xa9\xff[]"
+    let d: Vec<u8> = std.bytes.of_str(["", "level,message,x\n", "{\"level\":\"error\",\"msg\":\"", "2026-01-02T03:04:05Z ERROR [api] "][t.pick(4)])
+    for _ in 0..t.pick(80) { d.push(alphabet[t.pick(alphabet.len())]) }
+    for rec in logforge.engine.parse.parse_all(d, logforge.engine.parse.ParseOptions {}) {
+        let back = logforge.engine.LogRecord.new()
+        let decoded: Option<str> = if rec.data.len() > rec.raw_len { .Some(std.text.from_utf8_lossy(rec.data.view_range(rec.raw_len, rec.data.len()))) } else { .None }
+        assert decode_layout(mut back, rec.raw_text(), decoded, encode_layout(rec))
+        assert std.bytes.eq(back.data, rec.data) && back.raw_len == rec.raw_len && back.message == rec.message && back.label == rec.label
+        assert back.service == rec.service && back.thread == rec.thread && back.request_id == rec.request_id && back.fields == rec.fields
+        assert back.format == rec.format && back.problem == rec.problem && back.lossy == rec.lossy && back.line_count == rec.line_count
+        // Damaged layouts are refused or read, but never trap.
+        let broken = encode_layout(rec)
+        if !broken.is_empty() {
+            broken[t.pick(broken.len())] = t.pick(256).to_u8()
+            let _ = decode_layout(mut back, rec.raw_text(), .None, broken)
+        }
+    }
+}

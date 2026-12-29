@@ -1,0 +1,49 @@
+/// What can go wrong, in words a user understands.
+namespace logforge.store
+
+@derive(Eq, Show)
+pub enum StoreError {
+    /// Another program is writing and did not finish in time.
+    Busy
+    /// SQLite reports damage, or the disk is full. SQLite's Blood package does not say which.
+    Damaged
+    /// The file is not an SQLite database, or cannot be opened.
+    Unreadable
+    /// The database was made by a newer LogForge.
+    Newer
+    /// Something was asked for that does not exist or cannot be done.
+    Refused { reason: str }
+    /// A mistake in LogForge itself.
+    Fault { what: str }
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .Busy => "the database is in use by another program; try again"
+        .Damaged => "the database is damaged, or the disk is full; logforge db check tells which"
+        .Unreadable => "the database cannot be opened; is it an SQLite file that you may read and write?"
+        .Newer => "the database was made by a newer version of LogForge"
+        .Refused(reason) => reason.clone()
+        .Fault(what) => "unexpected database error: $what"
+    }
+}
+
+fn from_sql(e: sql.Error) -> StoreError {
+    match e {
+        .Busy | .Timeout => .Busy
+        .Internal | .Decode => .Damaged
+        .Connection => .Unreadable
+        .MigrationMismatch(_) => .Newer
+        .ForeignKeyViolation => StoreError.Refused { reason: "the session was deleted while entries were added to it" }
+        other => StoreError.Fault { what: std.text.show(other) }
+    }
+}
+
+/// Turns the result of a query into the errors of this package.
+@inline
+fn lift<T>(move r: Result<T, sql.Error>) -> T fails { StoreError } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => fail from_sql(e)
+    }
+}
