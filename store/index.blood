@@ -1,0 +1,92 @@
+/// The text index: which records contain which words.
+///
+/// It is built on request, because it makes storing several times slower. It covers all records up
+/// to one id, and later ones are searched without it, so it never has to be complete.
+namespace logforge.store
+
+priv const STEP_IDS: i64 = 50_000
+
+/// Characters without a meaning in Unicode, such as the icons of terminal fonts. SQLite takes them
+/// for letters and the engine does not, so words next to them are not whole words in the index.
+priv const PRIVATE_USE: str = "*[\u{e000}-\u{f8ff}\u{f0000}-\u{10fffd}]*"
+
+/// The last id that the index covers, or 0 without an index.
+fn indexed_to() -> i64 needs { sql.Db } fails { sql.Error } { setting("indexed_to")? ?? 0 }
+
+/// Adds all records that are not in the index yet, and creates it when there is none. Returns how
+/// many were added. `tick` stops the work when it returns false; the next call goes on from there.
+pub fn build_index(tick: logforge.ingest.Progress -> bool) -> u64 needs { sql.Db } fails { StoreError } {
+    if lift(try setting("indexed_to"))? is .None {
+        // `content` names the table that has the text, so that the index does not store it again.
+        lift(try sql.exec_script("CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(raw, content='records', content_rowid='id')"))?
+        lift(try set_setting("indexed_to", .Some(0)))?
+    }
+    let last = lift(try indexed_to())?
+    let high = lift(try sql"SELECT max(id) FROM records".scalar_opt<i64>())? ?? 0
+    let progress = logforge.ingest.Progress { bytes: 0, total: std.num.max(high - last, 0).to_u64() }
+    let added: u64 = 0
+    while last < high {
+        let end = std.num.min(last + STEP_IDS, high)
+        added += try { sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { index_step(last, end)? } }? } catch { e => fail from_sql(e) }
+        progress.bytes += (end - last).to_u64()
+        last = end
+        if !tick(progress) { break }
+    }
+    added
+}
+
+priv fn index_step(last: i64, end: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    // Another process may have done this step in the meantime.
+    if indexed_to()? != last { return 0 }
+    let n = sql"INSERT INTO search(rowid, raw) SELECT id, CASE WHEN decoded IS NULL THEN raw ELSE raw || decoded END FROM records WHERE id > $last AND id <= $end".exec()?
+    let odd = sql"SELECT count(*) FROM records WHERE id > $last AND id <= $end AND (raw GLOB $PRIVATE_USE OR decoded GLOB $PRIVATE_USE)".scalar<i64>()?
+    if odd > 0 { set_setting("index_has_private_use", .Some(1))? }
+    set_setting("indexed_to", .Some(end))?
+    n.to_u64()
+}
+
+/// Removes the index. Searches still work, by reading every record.
+pub fn drop_index() needs { sql.Db } fails { StoreError } {
+    lift(try sql.exec_script("BEGIN; DROP TABLE IF EXISTS search; DELETE FROM settings WHERE name IN ('indexed_to', 'index_has_private_use'); COMMIT"))?
+}
+
+/// Whether `words` occur in at most `limit` records.
+fn matches_at_most(words: str, limit: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM (SELECT rowid FROM search WHERE search MATCH $words LIMIT ${limit + 1})".scalar<i64>()? <= limit
+}
+
+@inline
+priv fn token_byte(c: u8) -> bool { c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'z' }
+
+/// An index query that finds every record the search can match, and possibly more. Empty when the
+/// index cannot help.
+///
+/// The index knows whole words. A word inside a longer search text is certainly a whole word of the
+/// record too. The first one may be the end of a longer word, which the index cannot find, and the
+/// last one may be the start of one. With whole-word search, all of them count. Only plain ASCII
+/// words are used, because letters are compared differently here and there otherwise.
+///
+/// `whole_words` is false when the index can have a whole word as a part of a longer one.
+fn index_query(search: logforge.engine.search.SearchSpec, whole_words: bool) -> str {
+    let out: Vec<str> = []
+    for t in search.all {
+        if t.kind is .Regex { continue }
+        let d: [u8] = t.text
+        let i: u64 = 0
+        while i < d.len() {
+            if !token_byte(d[i]) {
+                i += 1
+                continue
+            }
+            let from = i
+            while i < d.len() && token_byte(d[i]) { i += 1 }
+            let whole = whole_words && t.kind is .Word | .Exact
+            let clear_start = if from == 0 { whole } else { d[from - 1] < 128 }
+            let clear_end = if i == d.len() { whole } else { d[i] < 128 }
+            if clear_start && (clear_end || i == d.len()) {
+                out.push(if clear_end { "\"${t.text[from..i]}\"" } else { "\"${t.text[from..i]}\"*" })
+            }
+        }
+    }
+    std.text.join(out, " AND ")
+}

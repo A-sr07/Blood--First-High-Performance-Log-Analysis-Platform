@@ -82,7 +82,7 @@ priv fn compile_term(t: Term) -> Finder fails { BadTerm } {
         .Regex => t.text.clone()
     }
     let pattern = if t.case_sensitive { move body } else { "(?i)$body" }
-    let options = regex.CompileOptions { word: t.kind is .Word, budget: .Runtime }
+    let options = regex.CompileOptions { word: t.kind is .Word, ucp: t.kind is .Word, budget: .Runtime }
     let matcher = try { regex.Matcher.compile(pattern, options)? } catch {
         regex.Refused { why, .. } => fail BadTerm { text: t.text.clone(), reason: why.clone() }
     }

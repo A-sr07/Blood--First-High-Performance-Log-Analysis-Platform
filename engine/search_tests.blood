@@ -77,3 +77,9 @@ test "case-insensitive search agrees with lower-casing both sides" (seed: u64, m
     let f = compile_term(Term { text: n.clone() })?
     assert found(f, h) == std.text.ascii_lower_str(h).contains(std.text.ascii_lower_str(n))
 }
+
+test "a whole word ends where letters of any language end" {
+    assert !one("ERROR caf\u{e9}s", "caf", .Word, false)?
+    assert one("ERROR caf\u{e9} open", "caf\u{e9}", .Word, false)?
+    assert !one("ERROR disk_full", "disk", .Word, false)?
+}

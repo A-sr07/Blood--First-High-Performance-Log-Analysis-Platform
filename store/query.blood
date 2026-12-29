@@ -1,0 +1,179 @@
+/// Finds stored records. SQL narrows the search down, and the engine's filter decides.
+namespace logforge.store
+
+/// Which stored records to read. Everything set must hold.
+pub struct Selection {
+    /// Sessions to look in. All of them when empty.
+    pub sessions: Vec<i64> = []
+    pub spec: logforge.engine.filter.FilterSpec = logforge.engine.filter.FilterSpec {}
+    pub index: IndexUse = .Auto
+}
+
+/// When a search uses the text index. The results are the same either way.
+@derive(Copy, Eq, Show)
+pub enum IndexUse {
+    /// When the words are rare enough for it to be faster.
+    Auto
+    Never
+    /// Whenever it can answer.
+    Always
+}
+
+/// What a search went through.
+@derive(Eq, Show)
+pub struct Scanned {
+    /// Records read from the database and checked by the engine.
+    pub records: u64
+    /// Stopped on request.
+    pub stopped: bool
+    /// Sources that were searched, with the number of their stored entries.
+    pub files: Vec<StoredFile>
+}
+
+@derive(Eq, Show, sql.Row)
+pub struct StoredFile { pub id: i64, pub session_id: i64, pub path: str, pub stored: i64 }
+
+@derive(sql.Row)
+priv struct Found { id: i64, file_id: i64, line: i64, time_ns: Option<i64>, severity: i64, raw: str, decoded: Option<str>, layout: Vec<u8> }
+
+@derive(sql.Row)
+priv struct Bounds { low: Option<i64>, high: Option<i64> }
+
+/// Records in one result, and the ids that one query looks at. Short steps keep memory small and
+/// let the caller stop soon.
+priv const PAGE: u64 = 1_000
+priv const STEP: i64 = 50_000
+/// With the text index a query passes over most ids, so its steps are longer.
+priv const INDEX_STEP: i64 = 200_000
+
+/// Text that is matched by at most this share of the records is looked up in the index: one in 20.
+priv const RARE: i64 = 20
+/// Time ranges with at most this many records are turned into a range of ids first.
+priv const NARROW: i64 = 100_000
+/// Most files that are named in a query. With more, each record's file is checked afterwards.
+priv const MAX_NAMED: u64 = 5_000
+
+/// The files that belong to the selection.
+pub fn select_files(sel: Selection) -> Vec<StoredFile> needs { sql.Db } fails { StoreError } {
+    for id in sel.sessions {
+        if lift(try sql"SELECT count(*) FROM sessions WHERE id = $id".scalar<i64>())? == 0 { fail StoreError.Refused { reason: "there is no session $id; logforge sessions lists them" } }
+    }
+    let all = lift(try sql"SELECT id, session_id, path, stored FROM files ORDER BY id".query_as<StoredFile>())?
+    let out: Vec<StoredFile> = []
+    for f in move all {
+        if !sel.sessions.is_empty() && !sel.sessions.contains(f.session_id) { continue }
+        let wanted = sel.spec.sources.is_empty()
+        for s in sel.spec.sources { if logforge.engine.filter.source_matches(s, f.path) { wanted = true } }
+        if wanted { out.push(move f) }
+    }
+    out
+}
+
+/// Conditions that every wanted record meets. `+` keeps the database from sorting whole time ranges.
+priv fn conditions(sel: Selection, files: Vec<StoredFile>) -> Option<Vec<sql.Query>> needs { sql.Db } fails { sql.Error } {
+    let spec = sel.spec
+    let out: Vec<sql.Query> = []
+    if !(sel.sessions.is_empty() && spec.sources.is_empty()) && files.len() <= MAX_NAMED {
+        let ids: Vec<i64> = []
+        for f in files { ids.push(f.id) }
+        out.push(sql"+file_id IN ${sql.list(ids)}")
+    }
+    if spec.from is .Some(t) { out.push(sql"+time_ns >= ${t.ns}") }
+    if spec.to is .Some(t) { out.push(sql"+time_ns <= ${t.ns}") }
+    if spec.min_severity is .Some(s) { out.push(sql"severity >= ${s.rank().to_i64()}") }
+    if !spec.categories.is_empty() { out.push(sql"severity >= ${logforge.engine.Severity.Error.rank().to_i64()}") }
+    if !spec.severities.is_empty() {
+        let ranks: Vec<i64> = []
+        for s in spec.severities { ranks.push(s.rank().to_i64()) }
+        out.push(sql"severity IN ${sql.list(ranks)}")
+    }
+    if spec.request_id is .Some(id) { out.push(sql"request_id = $id") }
+    if !spec.services.is_empty() {
+        let ids: Vec<i64> = []
+        for name in spec.services {
+            for id in sql"SELECT id FROM services WHERE name = $name COLLATE NOCASE".query_as<Id>()? { ids.push(id.id) }
+        }
+        if ids.is_empty() { return .None }
+        out.push(sql"service_id IN ${sql.list(ids)}")
+    }
+    .Some(move out)
+}
+
+/// The ids between which all wanted records lie.
+priv fn bounds(sel: Selection, files: Vec<StoredFile>) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT min(id) AS low, max(id) AS high FROM records".query_one<Bounds>()?
+    let low = all.low ?? 1
+    let high = all.high ?? 0
+    let spec = sel.spec
+    if spec.from is .Some(_) || spec.to is .Some(_) {
+        let from = match spec.from { .Some(t) => t.ns, .None => std.i64.MIN }
+        let to = match spec.to { .Some(t) => t.ns, .None => std.i64.MAX }
+        let count = sql"SELECT count(*) FROM (SELECT 1 FROM records WHERE time_ns BETWEEN $from AND $to LIMIT ${NARROW + 1})".scalar<i64>()?
+        if count <= NARROW {
+            let b = sql"SELECT min(id) AS low, max(id) AS high FROM records WHERE time_ns BETWEEN $from AND $to".query_one<Bounds>()?
+            low = std.num.max(low, b.low ?? 1)
+            high = std.num.min(high, b.high ?? 0)
+        }
+    }
+    if !sel.sessions.is_empty() && files.len() <= MAX_NAMED {
+        let least = std.i64.MAX
+        let most: i64 = 0
+        for f in files {
+            let b = sql"SELECT min(id) AS low, max(id) AS high FROM records WHERE file_id = ${f.id}".query_one<Bounds>()?
+            if b.low is .Some(x) { least = std.num.min(least, x) }
+            if b.high is .Some(x) { most = std.num.max(most, x) }
+        }
+        low = std.num.max(low, least)
+        high = std.num.min(high, most)
+    }
+    (low, high)
+}
+
+/// Passes every selected record to `each`, in the order they were stored, until it returns false.
+///
+/// `tick` runs often, with the share of the database that was searched, and stops the search when
+/// it returns false. The record is only valid during the call.
+pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logforge.ingest.Progress -> bool) -> Scanned needs { sql.Db } fails { StoreError, logforge.engine.search.BadTerm } {
+    let filter = sel.spec.compile()?
+    let files = select_files(sel)?
+    let out = Scanned { records: 0, stopped: false, files: move files }
+    let place = std.Map.new<i64, u64>()
+    for i in 0..out.files.len() { place.insert(out.files[i].id, i) }
+    let .Some(parts) = lift(try conditions(sel, out.files))? else { return out }
+    if out.files.is_empty() { return out }
+    let (low, high) = lift(try bounds(sel, out.files))?
+    let indexed: i64 = 0
+    let words = if sel.index is .Never { "" } else { index_query(sel.spec.text, lift(try setting("index_has_private_use"))? is .None) }
+    if !words.is_empty() { indexed = lift(try indexed_to())? }
+    if indexed >= low && sel.index is .Auto && !lift(try matches_at_most(words, indexed / RARE))? { indexed = 0 }
+
+    let rec = logforge.engine.LogRecord.new()
+    let progress = logforge.ingest.Progress { bytes: 0, total: std.num.max(high - low + 1, 0).to_u64() }
+    let last = low - 1
+    while last < high {
+        let by_index = last < indexed
+        let end = std.num.min(last + (if by_index { INDEX_STEP } else { STEP }), high)
+        if by_index { end = std.num.min(end, indexed) }
+        let where = sql"id > $last AND id <= $end"
+        for p in parts { where = sql"$where AND $p" }
+        if by_index { where = sql"$where AND id IN (SELECT rowid FROM search WHERE search MATCH $words AND rowid > $last AND rowid <= $end)" }
+        let page = lift(try sql"SELECT id, file_id, line, time_ns, severity, raw, decoded, layout FROM records WHERE $where ORDER BY id LIMIT ${PAGE.to_i64()}".query_as<Found>())?
+        for r in page {
+            let .Some(i) = place.lookup(r.file_id) else { continue }
+            out.records += 1
+            if !decode_layout(mut rec, r.raw, r.decoded, r.layout) { fail StoreError.Damaged }
+            if rec.source != out.files[i].path { rec.source = out.files[i].path.clone() }
+            rec.line = r.line.to_u64()
+            rec.timestamp = match r.time_ns { .Some(ns) => .Some(std.time.Timestamp { ns }), .None => .None }
+            rec.severity = logforge.engine.Severity.from_rank(r.severity.to_u64())
+            if filter.matches(rec) && !each(rec) { return out }
+        }
+        last = if page.len() == PAGE { page[page.len() - 1].id } else { end }
+        progress.bytes = (last - low + 1).to_u64()
+        if !tick(progress) {
+            out.stopped = true
+            return out
+        }
+    }
+    out
+}

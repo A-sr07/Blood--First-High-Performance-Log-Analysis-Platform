@@ -58,7 +58,7 @@ priv fn key_span(src: [u8], base: u64, before: u64, raw: [u8], prefix: [u8], mut
         let from = base + quote + 1
         return logforge.engine.Span { from, to: from + raw.len() }
     }
-    let from = rec.data.len()
+    let from = rec.begin_part()
     rec.data.push_bytes(prefix)
     if escaped { rec.data.push_str(std.json.key_str(raw)?) } else { rec.data.push_bytes(raw) }
     logforge.engine.Span { from, to: rec.data.len() }

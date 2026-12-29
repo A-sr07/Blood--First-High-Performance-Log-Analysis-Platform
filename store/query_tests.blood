@@ -1,0 +1,121 @@
+namespace logforge.store
+
+priv fn found(sel: Selection) -> Vec<str> needs { sql.Db } fails { StoreError, logforge.engine.search.BadTerm } {
+    let out: Vec<str> = []
+    let _ = scan(sel, { rec =>
+        out.push("${rec.source}:${rec.line}")
+        true
+    }, { _ => true })?
+    out
+}
+
+test "a search in the history finds what a search in the files finds" (seed: u64, mut t: std.Tape) {
+    let words = ["foo", "Foo", "foobar", "caf\u{e9}", "cafe", "e\u{301}x", "\u{212a}elvin", "kelvin", "\u{17f}low", "slow", "10.0.0.1", "disk_full", "disk", "\u{65e5}\u{672c}", "\u{e000}", "x", "a-b", "\0", "\\\"", "n"]
+    let glue = [" ", "", ".", "_", "\u{e000}", "\u{e9}", " "]
+    let heads = ["ERROR [api] ", "WARN [web] ", "2026-01-02T03:04:05Z INFO [Api] request_id=r1 ", "2026-01-02T05:00:00Z ERROR ", "FATAL "]
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        std.sys.Fs.make_dir_all("dir")?
+        let expected: Vec<logforge.engine.LogRecord> = []
+        for name in ["a.log", "dir/b.log", "c.log"] {
+            let text = ""
+            for _ in 0..t.pick(12) {
+                if t.pick(4) == 0 {
+                    text.push("{\"level\":\"error\",\"service\":\"api\",\"msg\":${std.json.encode("${words[t.pick(words.len())]}${glue[t.pick(glue.len())]}${words[t.pick(words.len())]}")}}\n")
+                } else {
+                    text.push(heads[t.pick(heads.len())])
+                    for _ in 0..1 + t.pick(3) {
+                        text.push(words[t.pick(words.len())])
+                        text.push(glue[t.pick(glue.len())])
+                    }
+                    text.push("\n")
+                }
+            }
+            std.sys.write_text(name, text)?
+            let _ = load(name, options())?
+            if t.pick(3) == 0 { let _ = build_index({ _ => true })? }
+            for rec in logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {}) {
+                let r = rec.clone()
+                r.source = name.clone()
+                expected.push(move r)
+            }
+        }
+        for _ in 0..6 {
+            let spec = logforge.engine.filter.FilterSpec {}
+            for _ in 0..1 + t.pick(2) {
+                let kinds: [logforge.engine.search.Match; 3] = [.Contains, .Word, .Exact]
+                let text = words[t.pick(words.len())].clone()
+                if t.pick(3) == 0 { text.push("${glue[t.pick(glue.len())]}${words[t.pick(words.len())]}") }
+                spec.text.all.push(logforge.engine.search.Term { text: move text, kind: kinds[t.pick(3)], case_sensitive: t.pick(2) == 0 })
+            }
+            if t.pick(3) == 0 { spec.text.all.clear() }
+            match t.pick(9) {
+                0 => spec.min_severity = .Some(.Warn)
+                1 => spec.severities = [.Error, .Info]
+                2 => spec.services = ["API"]
+                3 => spec.request_id = .Some("r1")
+                4 => spec.sources = ["b.*"]
+                5 => spec.from = .Some(std.time.Timestamp { ns: 1_767_326_645_000_000_000 })
+                6 => spec.to = .Some(std.time.Timestamp { ns: 1_767_326_645_000_000_000 })
+                7 => spec.categories = [.Other]
+                _ => ()
+            }
+            let filter = spec.compile()?
+            let want: Vec<str> = []
+            for r in expected { if filter.matches(r) { want.push("${r.source}:${r.line}") } }
+            let sel = Selection { spec: move spec }
+            for use in [IndexUse.Always, .Auto, .Never] {
+                sel.index = use
+                assert found(sel)? == want
+            }
+        }
+    }
+}
+
+test "a search can be limited to sessions and stopped" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        assert found(Selection {})? == []
+        std.sys.write_text("a.log", "INFO one\nERROR two\n")?
+        std.sys.write_text("b.log", "INFO three\n")?
+        let _ = load("a.log", options())?
+        let _ = load("b.log", options())?
+        assert found(Selection {})? == ["a.log:1", "a.log:2", "b.log:1"]
+        assert found(Selection { sessions: [2] })? == ["b.log:1"]
+        let missing = try { found(Selection { sessions: [3] })?.len() } catch { _ => 99 }
+        assert missing == 99
+        let n: u64 = 0
+        let _ = scan(Selection {}, { _ =>
+            n += 1
+            n < 2
+        }, { _ => true })?
+        assert n == 2
+        assert scan(Selection {}, { _ => true }, { _ => false })?.stopped
+    }
+}
+
+test "the index is built in steps, brought up to date and removed" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        assert build_index({ _ => true })? == 0
+        std.sys.write_text("a.log", "INFO one\nERROR two\n")?
+        let _ = load("a.log", options())?
+        assert build_index({ _ => true })? == 2 && build_index({ _ => true })? == 0
+        assert indexed_to()? == 2
+        drop_index()?
+        drop_index()?
+        assert indexed_to()? == 0 && build_index({ _ => false })? == 2
+    }
+}
+
+priv fn words_of(text: str, kind: logforge.engine.search.Match) -> str {
+    index_query(logforge.engine.search.SearchSpec { all: [logforge.engine.search.Term { text: text.clone(), kind }] }, true)
+}
+
+test "only words that the index certainly has are looked up" {
+    assert words_of("foo", .Contains) == ""
+    assert words_of("connection to db", .Contains) == "\"to\" AND \"db\"*"
+    assert words_of("foo bar", .Word) == "\"foo\" AND \"bar\""
+    assert words_of("caf\u{e9} x", .Word) == "\"x\""
+    assert words_of("a.*b", .Regex) == ""
+}

@@ -140,9 +140,16 @@ pub fn LogRecord.part(r: LogRecord, s: Option<Span>) -> [u8] from { r } {
     match s { .Some(at) => r.bytes(at), .None => r.data.view_range(0, 0) }
 }
 
+/// Begins a decoded text after the original entry and returns where it starts. A line break sets it
+/// apart from what comes before, so that a search never finds a word made of two parts.
+pub fn LogRecord.begin_part(mut r: LogRecord) -> u64 {
+    r.data.push_byte('\n')
+    r.data.len()
+}
+
 /// Appends decoded text after the original entry and returns where it is.
 pub fn LogRecord.append(mut r: LogRecord, text: [u8]) -> Span {
-    let from = r.data.len()
+    let from = r.begin_part()
     r.data.push_bytes(text)
     Span { from, to: r.data.len() }
 }

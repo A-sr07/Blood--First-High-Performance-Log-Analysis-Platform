@@ -364,7 +364,7 @@ priv fn pair_value(d: [u8], i: u64, head: u64) -> (logforge.engine.Span, u64, bo
 /// Copies a quoted value without its backslashes when it has any.
 priv fn unquote(d: [u8], value: logforge.engine.Span, mut rec: logforge.engine.LogRecord) -> logforge.engine.Span {
     if std.bytes.find_byte(d, value.from, value.to, '\\') == value.to { return value }
-    let from = rec.data.len()
+    let from = rec.begin_part()
     let i = value.from
     while i < value.to {
         let c = d[i]
