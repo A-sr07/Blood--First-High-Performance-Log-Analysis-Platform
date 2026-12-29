@@ -56,6 +56,61 @@ contains "the other file still counts" "2 entries" out
 $as_user ./program analyze app.log -o locked/x > out 2> err
 check "a folder without permission exits 1" 1 $?
 contains "a folder without permission is named" "locked/x: Permission denied" err
+$as_user ./program import app.log --db locked/l.db > out 2> err
+check "a database without permission exits 1" 1 $?
+
+# The database. Each interrupted import must leave whole batches behind and go on from there.
+head -n 300000 big.log > part.log
+LOGFORGE_DB="$dir/data/l.db"; export LOGFORGE_DB
+stored() { "$bin" db info --json | sed -n 's/^ *"entries": \([0-9]*\).*/\1/p'; }
+
+start import part.log > out 2> err
+sleep 0.9; kill -INT $pid; wait $pid
+check "Ctrl+C during import exits 130" 130 $?
+contains "Ctrl+C during import says how to go on" "goes on from here" err
+first=$(stored)
+check "Ctrl+C during import keeps what was read" yes "$([ "$first" -gt 0 ] && [ "$first" -lt 300000 ] && echo yes)"
+start import part.log > out 2> err
+sleep 0.9; kill -KILL $pid; wait $pid 2> /dev/null
+second=$(stored)
+check "a killed import leaves whole batches" yes "$([ "$second" -gt "$first" ] && [ "$second" -lt 300000 ] && echo yes)"
+"$bin" import part.log > out 2> err
+check "importing again finishes the file" "0 300000" "$? $(stored)"
+"$bin" filter --stored > back.log
+check "every entry is stored once, in order" yes "$(cmp -s part.log back.log && echo yes)"
+"$bin" db check > out
+check "the database is sound after that" 0 $?
+check "only its owner can read the database" "600 700" "$(stat -c %a data/l.db data | xargs)"
+
+"$bin" db delete 1 2 3 > out; echo "2026-01-02T10:00:00Z INFO [api] zero" > live.log
+start watch live.log --store --every 20 -q > out 2> err
+sleep 0.4; for i in 1 2 3 4 5; do echo "2026-01-02T10:00:0${i}Z INFO [api] live $i" >> live.log; sleep 0.05; done
+"$bin" import app.log > out2 2> err2
+check "import works while watch is storing" 0 $?
+sleep 1.5; kill -KILL $pid; wait $pid 2> /dev/null
+for i in 6 7 8; do echo "2026-01-02T10:00:0${i}Z INFO [api] live $i" >> live.log; done
+start watch live.log --store --every 20 -q > out 2> err
+sleep 0.6; kill -INT $pid; wait $pid
+check "watch --store ends with success" 0 $?
+check "a killed watch goes on without gaps" "1 2 3 4 5 6 7 8" "$("$bin" filter --stored --source live.log | awk '{ print $NF }' | xargs)"
+
+# A small disk of its own where the system allows that, and otherwise a limit on the size of files.
+mkdir small
+if unshare -rm mount -t tmpfs none small 2> /dev/null; then
+    unshare -rm sh -c 'mount -t tmpfs -o size=8m none small && "$1" import part.log --db small/l.db > out 2> err; echo $? > code
+        cp small/l.db small.db; cp small/l.db-wal small.db-wal' sh "$bin"
+    contains "a full disk during import is reported" "the disk is full" err
+else
+    (trap '' XFSZ; ulimit -f 8000; "$bin" import part.log --db small.db > out 2> err; echo $? > code)
+fi
+check "a full disk during import exits 1" 1 "$(cat code)"
+"$bin" import part.log --db small.db > out 2> err
+check "the import finishes once there is room" 0 $?
+"$bin" db check --db small.db > out
+check "a full disk does no damage" 0 $?
+"$bin" db backup /dev/full > out 2> err
+check "a backup never overwrites anything" 2 $?
+unset LOGFORGE_DB
 
 "$bin" export app.log --records --format jsonl | "$bin" stats --json > out
 contains "commands can be combined" '"entries": 2' out

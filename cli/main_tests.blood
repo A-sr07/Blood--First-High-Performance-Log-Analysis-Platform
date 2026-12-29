@@ -55,7 +55,7 @@ test "help lists every command and explains each" {
     provide { Desk } {
         let r = ran(["help"])?
         assert r.code == 0
-        for name in ["analyze", "search", "filter", "stats", "export", "watch", "compare", "version", "help"] {
+        for name in ["analyze", "search", "filter", "stats", "export", "watch", "compare", "import", "sessions", "groups", "reports", "db", "version", "help"] {
             assert r.out.contains("\n  $name")
             let one = ran(["help", name.clone()])?
             assert one.code == 0 && one.out.contains("Usage: logforge $name")

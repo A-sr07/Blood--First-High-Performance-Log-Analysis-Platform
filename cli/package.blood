@@ -6,5 +6,8 @@ Package {
     deps: [
         Dep { name: "logforge.engine", caps: [] }
         Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "logforge.store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }

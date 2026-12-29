@@ -72,16 +72,18 @@ fn copy_matches(path: str, time: logforge.engine.timestamp.Context, mut parser: 
     }
 }
 
-fn records_command(files: Vec<str>, query: Option<str>, args: RecordArgs, screen_args: ScreenArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError } {
+fn records_command(files: Vec<str>, query: Option<str>, args: RecordArgs, screen_args: ScreenArgs, filters: FilterArgs, input: InputArgs, history: HistoryArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
     one_of("--format", args.format, ["text", "json", "jsonl", "csv"])?
     let filter = filters.compile(query, input)?
-    let options = input.options()?
-    let stdin = reads_stdin(files)?
+    let options = input.options(false)?
+    let stored = history.wanted(files, false)?
+    let stdin = !stored && reads_stdin(files)?
+    let database = if stored { open_database(history.db, .Read)? } else { "" }
     let screen = Screen.new(screen_args, args.output is .Some(_))
     let format: RecordFormat = if args.json { .JsonLines } else { match args.format { "json" => .Json, "jsonl" => .JsonLines, "csv" => .Csv, _ => .Text } }
     let limit = args.limit ?? std.u64.MAX
     let writer = RecordWriter.new(move format, screen, args.position, if args.raw_cells { .Exact } else { .Guarded }, limit)
-    let out = Out.open(args.output, files)?
+    let out = Out.open(args.output, if stored { [database.clone()] } else { files.clone() })?
     errdefer Out.discard(move out)
     writer.begin()
 
@@ -90,7 +92,16 @@ fn records_command(files: Vec<str>, query: Option<str>, args: RecordArgs, screen
     let meter = Meter.new(screen)
     let interrupted = false
     let failed: u64 = 0
-    if stdin {
+    let searched: u64 = 0
+    if stored {
+        let selection = history.selection(query, filters, input)?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer close_signals(move signals)
+        let (n, stopped) = copy_stored(database, selection, mut writer, mut out, mut meter, signals)?
+        searched = n
+        interrupted = stopped
+        meter.clear()
+    } else if stdin {
         // Without a signal watcher Ctrl+C ends the program at once, even while it waits for input.
         let stream = logforge.ingest.Stream.new("<stdin>", mut parser)
         let chunk = std.bytes.Bytes.new()
@@ -134,7 +145,9 @@ fn records_command(files: Vec<str>, query: Option<str>, args: RecordArgs, screen
     }
     writer.end()
     let _ = out.take(mut writer.text)
-    if screen.verbose {
+    if screen.verbose && stored {
+        screen.remark("${logforge.engine.render.number(writer.count)} entries matched, ${logforge.engine.render.number(searched)} were read from the database in ${(std.sys.Clock.now() - meter.start) / 1_000_000} ms")
+    } else if screen.verbose {
         let s = parser.stats()
         screen.remark("${logforge.engine.render.number(writer.count)} of ${logforge.engine.render.number(s.entries)} entries matched, ${logforge.engine.render.size(s.bytes)} in ${(std.sys.Clock.now() - meter.start) / 1_000_000} ms")
     }

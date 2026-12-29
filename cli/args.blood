@@ -43,6 +43,12 @@ pub struct InputArgs {
     zone: str
     @cli.Command(value_name: "RULE", section: "Input", default: "indented", complete: "off indented timestamp", help: "Lines that continue an entry: off, indented, or timestamp for all lines without one")
     multiline: str
+    @cli.Command(section: "Input", conflicts: "keep_secrets", help: "Hide passwords, tokens and keys in what is shown and written; this always happens to what is stored")
+    redact: bool
+    @cli.Command(value_name: "REGEX", section: "Input", conflicts: "keep_secrets", help: "Hide text that matches as well; repeat for several, which turns on --redact")
+    hide: Vec<str>
+    @cli.Command(section: "Input", help: "Store entries with their passwords, tokens and keys")
+    keep_secrets: bool
 }
 
 @derive(cli.Command, Copy)
@@ -82,12 +88,21 @@ fn one_of(option: str, value: str, accepted: Vec<str>) fails { BadOption } {
     if !accepted.contains(value) { fail bad(option, value, "use ${std.text.join(accepted, ", ")}") }
 }
 
-fn InputArgs.context(a: InputArgs) -> logforge.engine.timestamp.Context fails { BadOption } {
-    let offset = try { logforge.engine.timestamp.parse_offset(a.zone)? } catch { _ => fail bad("--zone", a.zone, "use an offset such as +05:30") }
+fn zone_context(zone: str) -> logforge.engine.timestamp.Context fails { BadOption } {
+    let offset = try { logforge.engine.timestamp.parse_offset(zone)? } catch { _ => fail bad("--zone", zone, "use an offset such as +05:30") }
     logforge.engine.timestamp.Context { offset_seconds: offset }
 }
 
-fn InputArgs.options(a: InputArgs) -> logforge.engine.parse.ParseOptions fails { BadOption } {
+fn InputArgs.context(a: InputArgs) -> logforge.engine.timestamp.Context fails { BadOption } { zone_context(a.zone)? }
+
+/// What hides secrets, if anything does. `storing` is for commands that write to the database.
+fn InputArgs.redactor(a: InputArgs, storing: bool) -> Option<logforge.engine.redact.Redactor> fails { BadOption } {
+    if a.keep_secrets && !storing { fail bad("--keep-secrets", "", "this command stores nothing") }
+    if !a.redact && a.hide.is_empty() && (!storing || a.keep_secrets) { return .None }
+    try { .Some(logforge.engine.redact.Redactor.compile(a.hide)?) } catch { logforge.engine.redact.BadPattern { pattern, reason } => fail bad("--hide", pattern, reason) }
+}
+
+fn InputArgs.options(a: InputArgs, storing: bool) -> logforge.engine.parse.ParseOptions fails { BadOption } {
     one_of("--input-format", a.input_format, ["auto", "text", "json", "csv"])?
     one_of("--multiline", a.multiline, ["off", "indented", "timestamp"])?
     let fields = logforge.engine.fields.FieldMap.default()
@@ -111,6 +126,7 @@ fn InputArgs.options(a: InputArgs) -> logforge.engine.parse.ParseOptions fails {
         fields: move fields
         time: a.context()?
         multiline: match a.multiline { "off" => .Off, "timestamp" => .UntilTimestamp, _ => .Indented }
+        redact: a.redactor(storing)?
     }
 }
 
@@ -126,18 +142,25 @@ fn FilterArgs.terms(a: FilterArgs, texts: Vec<str>) -> Vec<logforge.engine.searc
     out
 }
 
+/// The first and last moment to include.
+fn time_range(from: Option<str>, to: Option<str>, context: logforge.engine.timestamp.Context) -> (Option<std.time.Timestamp>, Option<std.time.Timestamp>) fails { BadOption } {
+    let help = "use a date or a time such as 2026-01-02T15:04:05Z"
+    let out: (Option<std.time.Timestamp>, Option<std.time.Timestamp>) = (.None, .None)
+    if from is .Some(t) { out.0 = .Some(try { logforge.engine.timestamp.parse_from(t, context)? } catch { _ => fail bad("--from", t, help) }) }
+    if to is .Some(t) { out.1 = .Some(try { logforge.engine.timestamp.parse_to(t, context)? } catch { _ => fail bad("--to", t, help) }) }
+    if out.0 is .Some(x) && out.1 is .Some(y) && x.ns > y.ns { fail bad("--from", from ?? "", "it is later than --to") }
+    out
+}
+
 /// The filter that the options describe, together with `query` when there is one.
-fn FilterArgs.compile(a: FilterArgs, query: Option<str>, input: InputArgs) -> logforge.engine.filter.Condition fails { BadOption } {
+fn FilterArgs.spec(a: FilterArgs, query: Option<str>, input: InputArgs) -> logforge.engine.filter.FilterSpec fails { BadOption } {
     let context = input.context()?
-    let spec = logforge.engine.filter.FilterSpec { offset_seconds: context.offset_seconds, sources: a.source.clone(), services: a.service.clone(), request_id: a.request_id.clone() }
+    let (from, to) = time_range(a.from, a.to, context)?
+    let spec = logforge.engine.filter.FilterSpec { from, to, offset_seconds: context.offset_seconds, sources: a.source.clone(), services: a.service.clone(), request_id: a.request_id.clone() }
     if a.level is .Some(l) {
         spec.min_severity = logforge.engine.Severity.parse(l)
         if spec.min_severity is .None { fail bad("--level", l, "use TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL") }
     }
-    let time_help = "use a date or a time such as 2026-01-02T15:04:05Z"
-    if a.from is .Some(t) { spec.from = .Some(try { logforge.engine.timestamp.parse_from(t, context)? } catch { _ => fail bad("--from", t, time_help) }) }
-    if a.to is .Some(t) { spec.to = .Some(try { logforge.engine.timestamp.parse_to(t, context)? } catch { _ => fail bad("--to", t, time_help) }) }
-    if spec.from is .Some(x) && spec.to is .Some(y) && x.ns > y.ns { fail bad("--from", a.from ?? "", "it is later than --to") }
     if a.daily is .Some(d) {
         let ends = d.split("-")
         if ends.len() != 2 { fail bad("--daily", d, "use two times, such as 22:00-06:00") }
@@ -154,7 +177,53 @@ fn FilterArgs.compile(a: FilterArgs, query: Option<str>, input: InputArgs) -> lo
     let all = a.terms(a.matching)
     if query is .Some(q) { for t in a.terms([q.clone()]) { all.push(t.clone()) } }
     spec.text = logforge.engine.search.SearchSpec { all: move all, any: a.terms(a.any), none: a.terms(a.exclude) }
-    try { spec.compile()? } catch { logforge.engine.search.BadTerm { text, reason } => fail bad("search text", text, reason) }
+    spec
+}
+
+fn FilterArgs.compile(a: FilterArgs, query: Option<str>, input: InputArgs) -> logforge.engine.filter.Condition fails { BadOption } {
+    try { a.spec(query, input)?.compile()? } catch {
+        logforge.engine.search.BadTerm { text, reason } => fail bad("search text", text, reason)
+        _ => ?
+    }
+}
+
+/// The options that decide which entries are kept and what is in them, in one fixed form. Two
+/// imports of a file with the same text here keep the same entries.
+fn choices(filters: FilterArgs, input: InputArgs) -> str {
+    let out: Vec<str> = []
+    let add = Vec.new<(str, Vec<str>)>()
+    add.push(("--level", listed(filters.level)))
+    add.push(("--from", listed(filters.from)))
+    add.push(("--to", listed(filters.to)))
+    add.push(("--daily", listed(filters.daily)))
+    add.push(("--service", filters.service.clone()))
+    add.push(("--source", filters.source.clone()))
+    add.push(("--category", filters.category.clone()))
+    add.push(("--request-id", listed(filters.request_id)))
+    add.push(("--match", filters.matching.clone()))
+    add.push(("--any", filters.any.clone()))
+    add.push(("--exclude", filters.exclude.clone()))
+    if input.input_format != "auto" { add.push(("--input-format", [input.input_format.clone()])) }
+    add.push(("--field", input.field.clone()))
+    if input.zone != "UTC" { add.push(("--zone", [input.zone.clone()])) }
+    if input.multiline != "indented" { add.push(("--multiline", [input.multiline.clone()])) }
+    add.push(("--hide", input.hide.clone()))
+    for (name, values) in add { for v in values { out.push("$name ${word(v)}") } }
+    if filters.regex { out.push("--regex") }
+    if filters.word { out.push("--word") }
+    if filters.case_sensitive { out.push("--case-sensitive") }
+    if input.keep_secrets { out.push("--keep-secrets") }
+    std.text.join(out, " ")
+}
+
+priv fn listed(v: Option<str>) -> Vec<str> { if v is .Some(x) { [x.clone()] } else { [] } }
+
+/// Quotes a value unless it is one plain word.
+priv fn word(v: str) -> str {
+    let plain = !v.is_empty()
+    let d: [u8] = v
+    for c in d { plain = plain && (std.text.is_ascii_alnum(c) || c == '-' || c == '.' || c == ':' || c == '_' || c == '/' || c == '+') }
+    if plain { v.clone() } else { std.json.encode(v) }
 }
 
 fn ReportArgs.options(a: ReportArgs) -> logforge.engine.analyze.AnalyzeOptions needs { std.sys.Random } fails { BadOption, std.os.Errno } {

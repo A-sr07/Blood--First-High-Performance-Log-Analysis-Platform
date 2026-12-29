@@ -1,0 +1,104 @@
+/// `import`: read logs into the database.
+namespace logforge
+
+struct ImportJob { name: Option<str>, again: bool, index: bool, json: bool, db: Option<str> }
+
+fn import_command(files: Vec<str>, job: ImportJob, screen_args: ScreenArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    let filter = filters.compile(.None, input)?
+    let stdin = reads_stdin(files)?
+    let names: Vec<str> = if stdin { ["<stdin>"] } else { files.clone() }
+    let options = logforge.store.ImportOptions {
+        name: job.name.clone() ?? std.text.join(names, ", ")
+        parse: input.options(true)?
+        choices: choices(filters, input)
+        again: job.again
+    }
+    let screen = Screen.new(screen_args, false)
+    let path = open_database(job.db, .Create)?
+    let meter = Meter.new(screen)
+    let signals = std.sys.Signals.open(if stdin { [.Int] } else { [.Int, .Term] })?
+    defer close_signals(move signals)
+    let code: u8 = 0
+    provide { sql.sqlite.Open(path, trusted: true) } {
+        let r = if stdin {
+            logforge.store.import_stream("<stdin>", filter, options, { mut chunk =>
+                let c = read_stdin(mut chunk)
+                // The writer of the pipe ends with the same Ctrl+C, so ask after reading.
+                if was_interrupted(signals) { return .Stop }
+                c
+            })?
+        } else {
+            logforge.store.import_files(files, filter, options, { p =>
+                meter.progress(p)
+                !was_interrupted(signals)
+            })?
+        }
+        meter.clear()
+        for f in r.files { if f.error is .Some(e) { complain(e) } }
+        if job.json {
+            std.sys.Stdio.write_out("${std.json.encode_pretty(r)}\n")?
+        } else {
+            std.sys.Stdio.write_out(import_text(r, screen.style))?
+        }
+        if r.interrupted { screen.remark("stopped early; importing the same files again goes on from here") }
+        if screen.verbose {
+            let ms = std.num.max(r.elapsed_ms, 1)
+            screen.remark("${logforge.engine.render.number(r.input.entries)} entries, ${logforge.engine.render.size(r.input.bytes)} in ${r.elapsed_ms} ms (${logforge.engine.render.size(r.input.bytes * 1_000 / ms)}/s); secrets were hidden in ${logforge.engine.render.number(r.input.redacted)} of them")
+        }
+        code = if r.interrupted { 130 } else if r.failed() > 0 { 1 } else { 0 }
+        if !r.interrupted {
+            apply_retention(screen, signals)?
+            if job.index { let _ = update_index(screen, signals)? }
+        }
+    }
+    code
+}
+
+/// What an import did, one line for each file.
+fn import_text(r: logforge.store.ImportResult, style: logforge.engine.render.Style) -> str {
+    let out = ""
+    for f in r.files {
+        let path = logforge.engine.render.one_line(f.path)
+        let earlier = if f.earlier_session is .Some(id) { "session $id" } else { "an earlier session" }
+        out.push(match f.outcome {
+            .Imported => "$path: ${stored_text(f)}\n"
+            .Continued => "$path: ${stored_text(f)}; what came before is in $earlier\n"
+            .Known => "$path: nothing new, it is in $earlier\n"
+            .Failed => "$path: ${style.paint("failed", .Red)}, ${stored_text(f)}\n"
+        })
+    }
+    if r.session is .Some(id) { out.push("Session $id: ${logforge.engine.render.plural_entries(r.stored)} stored.\n") }
+    out
+}
+
+priv fn stored_text(f: logforge.store.FileImport) -> str {
+    if f.stored == f.entries { return "${logforge.engine.render.plural_entries(f.stored)} stored" }
+    "${logforge.engine.render.number(f.stored)} of ${logforge.engine.render.plural_entries(f.entries)} stored"
+}
+
+/// Deletes what the retention rule does not keep. Without a rule nothing is deleted.
+fn apply_retention(screen: Screen, signals: std.sys.SignalWatcher) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { logforge.store.StoreError } {
+    let rule = logforge.store.retention()?
+    if rule.is_empty() { return }
+    let meter = Meter.new(screen)
+    let n = logforge.store.prune(rule, { p =>
+        meter.steps(p, "Deleting old entries")
+        !was_interrupted(signals)
+    })?
+    meter.clear()
+    if n > 0 { screen.remark("the retention rule removed ${logforge.engine.render.plural_entries(n)}") }
+}
+
+/// Brings the text index up to date, and creates it when there is none.
+fn update_index(screen: Screen, signals: std.sys.SignalWatcher) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Signals } fails { logforge.store.StoreError } {
+    let meter = Meter.new(screen)
+    let stopped = false
+    let n = logforge.store.build_index({ p =>
+        meter.steps(p, "Indexing")
+        stopped = was_interrupted(signals)
+        !stopped
+    })?
+    meter.clear()
+    screen.remark("added ${logforge.engine.render.plural_entries(n)} to the text index")
+    !stopped
+}

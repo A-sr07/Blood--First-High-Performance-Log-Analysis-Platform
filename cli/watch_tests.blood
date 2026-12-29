@@ -92,3 +92,51 @@ test "watch stops by itself after the time asked for" {
         assert std.sys.Clock.now() < 30_000_000_000
     }
 }
+
+/// Runs `watch app.log --store` with a story, and then lists what is stored.
+priv fn watched(story: str, more: Vec<str>) -> str needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks, std.sys.Signals.TestControl, std.sys.Clock.TestControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.write_text("story", story)?
+    let args: Vec<str> = ["watch", "app.log", "--store", "--db", "w.db"]
+    for a in more { args.push(a.clone()) }
+    std.sys.Stdio.Capture.clear_stdout()
+    let code = provide { Story } { run(args) }
+    assert code == 0 && !std.sys.Stdio.Capture.stdout_text()?.contains("abcdef")
+    ran(["filter", "--stored", "--db", "w.db"])?.out
+}
+
+test "watch --store goes on where it stopped" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "INFO before\n")?
+        // The last entry has only just arrived when Ctrl+C is pressed.
+        assert watched("\n+ERROR one\n+  at x\n+INFO two\n!\n", [])? == "ERROR one\n  at x\nINFO two\n"
+        // Written while nobody was watching.
+        assert watched("+INFO four\n\n\n\n\n\n!\n", [])? == "ERROR one\n  at x\nINFO two\nINFO four\n"
+        // With --all, too, what is stored already is not stored again.
+        assert watched("+INFO five\n!\n", ["--all"])? == "ERROR one\n  at x\nINFO two\nINFO four\nINFO five\n"
+        // Nothing new, so there is no new session.
+        let _ = watched("\n!\n", [])?
+        assert ran(["sessions", "--db", "w.db"])?.out.lines().len() == 4
+        // Another file has taken the name in the meantime.
+        std.sys.write_text("app.log", "WARN new file\n")?
+        assert watched("\n!\n", [])?.ends_with("INFO five\nWARN new file\n")
+        assert ran(["db", "check", "--db", "w.db"])?.code == 0
+    }
+}
+
+test "watch --store stores only what passes the filter, without secrets" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "ERROR a\nINFO b\nERROR token=abcdef123456\nERROR half")?
+        // The last line is not complete, so it could still belong to the entry before it.
+        assert watched("\n\n\n\n\n\n!\n", ["--all", "--level", "ERROR"])? == "ERROR a\n"
+        assert watched("+ done\n\n\n\n\n\n!\n", ["--level", "ERROR"])? == "ERROR a\nERROR token=[redacted]\nERROR half done\n"
+    }
+}
+
+test "watch --store follows the retention rule" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "INFO 1\nINFO 2\nINFO 3\n")?
+        assert watched("\n\n\n\n\n\n!\n", ["--all"])? == "INFO 1\nINFO 2\nINFO 3\n"
+        assert ran(["db", "retention", "--entries", "2", "--db", "w.db"])?.code == 0
+        assert watched("!\n", [])? == "INFO 2\nINFO 3\n"
+    }
+}

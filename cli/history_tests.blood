@@ -1,0 +1,226 @@
+namespace logforge
+
+priv const DB: str = "data/l.db"
+
+/// Like `Desk`, for tests that choose the environment.
+layer Home = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Signals.Test, std.sys.Stdio.Capture, Terminal.Fixed, std.tasks.Tasks.Deterministic }
+
+/// Runs a command on the database of these tests.
+priv fn db(move args: Vec<str>) -> Ran needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { std.Malformed } {
+    args.push("--db")
+    args.push(DB.clone())
+    ran(args)?
+}
+
+test "import stores files once and says what it did" {
+    provide { Desk } {
+        logs()?
+        let first = db(["import", "a.log", "b.log", "--name", "january"])?
+        assert first.code == 0 && first.out == "a.log: 5 entries stored\nb.log: 3 entries stored\nSession 1: 8 entries stored.\n" && first.err == ""
+        assert db(["import", "a.log"])?.out == "a.log: nothing new, it is in session 1\n"
+        std.sys.write_text("b.log", "${NEWER}2026-01-03T10:00:04Z ERROR [web] request 9 timed out\n")?
+        assert db(["import", "b.log"])?.out == "b.log: 1 entry stored; what came before is in session 1\nSession 2: 1 entry stored.\n"
+        assert db(["import", "a.log", "--level", "ERROR"])?.out == "a.log: 3 of 5 entries stored\nSession 3: 3 entries stored.\n"
+        assert db(["import", "a.log", "--level", "ERROR", "--again", "--quiet"])?.code == 0
+        let list = db(["sessions"])?.out
+        assert list.contains("january") && list.contains("--level ERROR") && list.lines().len() == 5
+        assert db(["sessions", "1"])?.out.contains("b.log") && db(["sessions", "2"])?.out.contains("session 1")
+        assert db(["sessions", "--json", "--limit", "1"])?.out.contains("\"id\": 4")
+        assert db(["sessions", "1", "--json"])?.out.contains("\"path\": \"a.log\"")
+        let json = db(["import", "a.log", "--json"])?.out
+        assert json.contains("\"outcome\": \"Known\"") && json.contains("\"session\": null")
+    }
+}
+
+test "a file that cannot be read is reported, and the others are stored" {
+    provide { Desk } {
+        logs()?
+        let r = db(["import", "gone.log", "a.log"])?
+        assert r.code == 1 && r.err.contains("gone.log") && r.out.contains("a.log: 5 entries stored")
+    }
+}
+
+test "import reads standard input" {
+    provide { Desk } {
+        std.sys.Stdio.Capture.feed_text(LOG)
+        let r = db(["import", "-"])?
+        assert r.code == 0 && r.out == "<stdin>: 5 entries stored\nSession 1: 5 entries stored.\n"
+    }
+}
+
+test "stored entries give the same results as the files" {
+    provide { Desk } {
+        logs()?
+        assert db(["import", "a.log"])?.code == 0 && db(["import", "b.log"])?.code == 0
+        let choices: Vec<Vec<str>> = [
+            [], ["--level", "WARN"], ["--service", "WEB"], ["--from", "2026-01-03"], ["--match", "timed", "--word"], ["--category", "timeout"]
+            ["--source", "b*"], ["--any", "slow", "--any", "memory"], ["--exclude", "timed"], ["--regex", "--match", "request \\d"]
+        ]
+        let starts: Vec<Vec<str>> = [["filter"], ["filter", "--json"], ["filter", "--format", "csv"], ["search", "request", "-p"], ["export", "--records"]]
+        for c in choices {
+            for start in starts {
+                let files = start.clone()
+                files.push("a.log")
+                files.push("b.log")
+                let stored = start.clone()
+                stored.push("--stored")
+                for x in c {
+                    files.push(x.clone())
+                    stored.push(x.clone())
+                }
+                let want = ran(files)?
+                let got = db(move stored)?
+                assert got.code == 0 && got.out == want.out && got.err == ""
+            }
+            let files: Vec<str> = ["stats", "a.log", "b.log"]
+            let stored: Vec<str> = ["stats", "--stored"]
+            for x in c {
+                files.push(x.clone())
+                stored.push(x.clone())
+            }
+            // A report over files also lists those that --source leaves out.
+            if !c.contains("--source") { assert db(move stored)?.out == ran(files)?.out }
+        }
+        assert db(["analyze", "--session", "2"])?.out == ran(["analyze", "b.log"])?.out
+        assert db(["filter", "--session", "2", "--session", "1", "--limit", "2"])?.out.lines().len() == 3
+        assert db(["export", "--stored", "--format", "html"])?.out.contains("<html")
+        let old = ran(["compare", "a.log", "b.log", "--json"])?.out
+        assert db(["compare", "1", "2", "--stored", "--json"])?.out == old
+        assert db(["compare", "1", "2", "--stored"])?.out.contains("session 2")
+    }
+}
+
+test "groups lists errors over all sessions" {
+    provide { Desk } {
+        logs()?
+        let _ = db(["import", "a.log"])?
+        let _ = db(["import", "b.log"])?
+        let r = db(["groups"])?
+        assert r.code == 0 && r.out.lines()[1].contains("request <n> timed out") && r.out.lines()[1].contains("       3         2  2026-01-02 10:00:02  2026-01-03 10:00:02")
+        assert db(["groups", "--session", "1", "--json"])?.out.contains("\"errors\": 2")
+        assert db(["groups", "--from", "2027-01-01"])?.out == "No errors are stored for that.\n"
+        assert db(["groups", "--limit", "1"])?.out.lines().len() == 2
+    }
+}
+
+test "reports are saved, shown and deleted" {
+    provide { Desk } {
+        logs()?
+        assert db(["reports"])?.code == 2
+        let shown = db(["analyze", "a.log", "--save", "monday"])?
+        assert shown.code == 0 && shown.out == ran(["analyze", "a.log"])?.out && shown.err == "logforge: saved as report 1\n"
+        assert db(["reports", "1"])?.out == shown.out
+        assert db(["reports", "1", "--format", "json"])?.out.contains("\"error_groups\"")
+        assert db(["reports", "1", "--format", "csv", "--output", "r.csv"])?.out == "" && read_back("r.csv")?.contains("timed out")
+        let _ = db(["import", "a.log"])?
+        assert db(["analyze", "--stored", "--save", "all", "--level", "ERROR"])?.code == 0
+        let list = db(["reports"])?.out
+        assert list.contains("monday") && list.contains("all stored entries with --level ERROR")
+        assert db(["reports", "--format", "json"])?.out.contains("\"name\": \"monday\"")
+        assert db(["reports", "1", "--delete"])?.code == 0 && db(["reports", "1"])?.code == 2
+    }
+}
+
+test "secrets are hidden before anything is stored" {
+    provide { Desk } {
+        std.sys.write_text("s.log", "ERROR login failed password=hunter2 for ticket-42\n")?
+        assert ran(["filter", "s.log"])?.out.contains("hunter2")
+        assert ran(["filter", "s.log", "--redact"])?.out == "ERROR login failed password=[redacted] for ticket-42\n"
+        assert ran(["filter", "s.log", "--hide", "ticket-\\d+"])?.out == "ERROR login failed password=[redacted] for [redacted]\n"
+        assert !ran(["analyze", "s.log", "--redact", "--json"])?.out.contains("hunter2")
+        assert db(["import", "s.log"])?.code == 0 && db(["analyze", "s.log", "--save", "x"])?.code == 0
+        let bytes = std.sys.Fs.read(DB)?
+        assert std.bytes.find(bytes, 0, bytes.len(), b"hunter2") == bytes.len()
+        assert std.bytes.find(bytes, 0, bytes.len(), b"ticket-42") < bytes.len()
+        assert db(["filter", "--stored", "--hide", "ticket-\\d+"])?.out.contains("for [redacted]")
+        assert db(["import", "s.log", "--keep-secrets"])?.code == 0
+        assert db(["filter", "--session", "2"])?.out.contains("hunter2") && !db(["filter", "--session", "2", "--redact"])?.out.contains("hunter2")
+        // Text that is hidden cannot be found either, or a search would reveal it.
+        assert db(["search", "hunter2", "--stored", "--redact"])?.out == "" && db(["search", "redacted", "--session", "2", "--redact"])?.out.contains("redacted")
+    }
+}
+
+test "the database is looked after with db" {
+    provide { Desk } {
+        logs()?
+        assert db(["import", "a.log", "--index"])?.err == "logforge: added 5 entries to the text index\n"
+        assert db(["import", "b.log"])?.code == 0
+        assert db(["db", "info"])?.out.contains("5 of 8 entries; logforge db index adds the rest") && db(["db", "info", "--json"])?.out.contains("\"entries\": 8")
+        assert db(["db", "index"])?.code == 0 && db(["db", "info"])?.out.contains("all entries")
+        assert db(["search", "timed out", "--stored"])?.out.lines().len() == 3
+        assert db(["db", "check"])?.out == "The database is sound.\n"
+        assert db(["db", "backup", "copy.db"])?.code == 0 && db(["db", "backup", "copy.db"])?.code == 2
+        assert db(["db", "delete", "1"])?.out == "Session 1 is deleted, with 5 entries.\n"
+        assert db(["db", "compact"])?.code == 0 && db(["db", "index", "--drop"])?.code == 0
+        assert db(["db", "restore", "copy.db"])?.code == 2 && db(["db", "restore", "copy.db", "--replace"])?.out.contains("before-restore")
+        assert db(["filter", "--stored"])?.out.lines().len() == 9 && db(["db", "check"])?.code == 0
+    }
+}
+
+test "entries are only deleted by a rule that was set" {
+    provide { Desk } {
+        logs()?
+        let _ = db(["import", "a.log"])?
+        assert db(["db", "retention"])?.out == "Everything is kept.\n" && db(["db", "prune"])?.code == 2
+        assert db(["db", "prune", "--entries", "4", "--dry-run"])?.out == "A prune would delete 1 entry.\n"
+        assert db(["db", "prune", "--entries", "4"])?.out == "Deleted 1 entry.\n"
+        assert db(["db", "retention", "--entries", "3"])?.out == "The 3 entries stored last are kept. The next import or logforge db prune deletes 1 entry.\n"
+        let r = db(["import", "b.log"])?
+        assert r.code == 0 && r.err == "logforge: the retention rule removed 4 entries\n" && db(["filter", "--stored"])?.out == ran(["filter", "b.log"])?.out
+        assert db(["db", "retention", "--days", "0"])?.code == 2 && db(["db", "retention", "--off"])?.out == "Everything is kept.\n"
+    }
+}
+
+test "wrong usage of the history exits 2 with a reason" {
+    provide { Desk } {
+        logs()?
+        let nothing = db(["filter", "--stored"])?
+        assert nothing.code == 2 && nothing.err.contains("logforge import creates it")
+        assert ran(["import", "a.log"])?.err.contains("--db")
+        let _ = db(["import", "a.log"])?
+        let wrong: Vec<Vec<str>> = [
+            ["filter", "a.log", "--stored"], ["filter", "a.log"], ["filter", "--stored", "--input-format", "json"], ["filter", "--session", "9"]
+            ["filter", "--session", "99999999999999999999"], ["filter", "--session", "18446744073709551615"], ["analyze", "--stored", "--keep-secrets"]
+            ["analyze", "a.log", "--save", ""], ["import", "a.log", "--hide", "("], ["import", "a.log", "--hide", "x", "--keep-secrets"], ["import", "a.log", "--level", "LOUD"]
+            ["compare", "1", "x", "--stored"], ["compare", "1", "7", "--stored"], ["compare", "a.log", "b.log"], ["sessions", "9"], ["reports", "9"], ["reports", "--delete"]
+            ["reports", "--format", "html"], ["groups", "--from", "never"], ["groups", "--session", "9"], ["db", "delete"], ["db", "delete", "9"], ["db", "retention", "--off", "--days", "1"]
+            ["db", "restore", "a.log"], ["watch", "a.log"], ["analyze", "--stored", "--output", DB]
+        ]
+        for args in wrong {
+            let r = db(args.clone())?
+            assert r.code != 0 && r.out.is_empty() && !r.err.is_empty()
+        }
+        assert db(["db", "check"])?.code == 0 && db(["filter", "--stored"])?.out == ran(["filter", "a.log"])?.out
+    }
+}
+
+test "files that are not a LogForge database are left alone" {
+    provide { Desk } {
+        logs()?
+        std.sys.write_text("text.db", "this is not a database, only some text that is long enough to look at")?
+        let commands: Vec<Vec<str>> = [["import", "a.log"], ["filter", "--stored"], ["db", "info"], ["db", "compact"]]
+        for args in commands {
+            let all = args.clone()
+            all.push("--db")
+            all.push("text.db")
+            assert ran(all)?.code == 1
+        }
+        assert read_back("text.db")?.starts_with("this is not")
+    }
+}
+
+test "the database lies in the data folder unless told otherwise" {
+    provide { Home, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ana")])?) } {
+        logs()?
+        assert ran(["import", "a.log"])?.code == 0 && std.sys.Fs.exists("/home/ana/.local/share/logforge/logforge.db")?
+    }
+    provide { Home, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ana"), ("XDG_DATA_HOME", "/data")])?) } {
+        logs()?
+        assert ran(["import", "a.log"])?.code == 0 && std.sys.Fs.exists("/data/logforge/logforge.db")?
+    }
+    provide { Home, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ana"), ("LOGFORGE_DB", "here.db")])?) } {
+        logs()?
+        assert ran(["import", "a.log"])?.code == 0 && std.sys.Fs.exists("here.db")?
+        assert ran(["filter", "--stored"])?.out == ran(["filter", "a.log"])?.out
+    }
+}

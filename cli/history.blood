@@ -1,0 +1,144 @@
+/// Where the database is, and how the commands that read files read stored entries instead.
+namespace logforge
+
+@derive(cli.Command)
+pub struct HistoryArgs {
+    @cli.Command(section: "History", help: "Read the entries that logforge import and watch --store have stored, instead of files")
+    stored: bool
+    @cli.Command(value_name: "ID", section: "History", help: "Read only this stored session; repeat for several")
+    session: Vec<u64>
+    @cli.Command(value_name: "FILE", section: "History", complete: "files", help: "Database file, instead of $$LOGFORGE_DB or logforge/logforge.db in your data folder")
+    db: Option<str>
+}
+
+@derive(cli.Command)
+pub struct DatabaseArgs {
+    @cli.Command(value_name: "FILE", section: "History", complete: "files", help: "Database file, instead of $$LOGFORGE_DB or logforge/logforge.db in your data folder")
+    db: Option<str>
+}
+
+/// Whether stored entries are wanted. `saves` is for commands that use the database in another way.
+fn HistoryArgs.wanted(a: HistoryArgs, files: Vec<str>, saves: bool) -> bool fails { BadOption } {
+    let wanted = a.stored || !a.session.is_empty()
+    if wanted && !files.is_empty() { fail bad("file", files[0], "stored entries and files cannot be read together; --source chooses among the stored files") }
+    if !wanted && !saves && a.db is .Some(p) { fail bad("--db", p, "add --stored to read the database") }
+    wanted
+}
+
+fn session_ids(ids: Vec<u64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in ids { out.push(std.num.min(id, std.i64.MAX.to_u64()).to_i64()) }
+    out
+}
+
+/// The entries that the options choose.
+fn HistoryArgs.selection(a: HistoryArgs, query: Option<str>, filters: FilterArgs, input: InputArgs) -> logforge.store.Selection fails { BadOption } {
+    if input.input_format != "auto" || !input.field.is_empty() || input.multiline != "indented" {
+        fail bad("--stored", "", "how entries are read was decided when they were stored, so --input-format, --field and --multiline have no effect")
+    }
+    logforge.store.Selection { sessions: session_ids(a.session), spec: filters.spec(query, input)?, redact: input.redactor(false)? }
+}
+
+/// What a report over stored entries covers, in words.
+fn HistoryArgs.describe(a: HistoryArgs) -> str {
+    if a.session.is_empty() { return "all stored entries" }
+    let ids: Vec<str> = []
+    for id in a.session { ids.push("$id") }
+    "stored ${if ids.len() == 1 { "session" } else { "sessions" }} ${std.text.join(ids, ", ")}"
+}
+
+/// How a command uses the database.
+@derive(Copy)
+enum Access {
+    /// Only reads, so damage is noticed only where it matters.
+    Read
+    /// Writes to a database that must exist.
+    Change
+    /// Writes, and creates the database when there is none.
+    Create
+}
+
+fn database_path(given: Option<str>) -> str needs { std.sys.Env } fails { BadOption } {
+    if given is .Some(p) {
+        if p.is_empty() { fail bad("--db", "", "name a file") }
+        return p.clone()
+    }
+    if std.sys.Env.var_non_empty("LOGFORGE_DB") is .Some(p) { return p.clone() }
+    let folder = match std.sys.Env.var_non_empty("XDG_DATA_HOME") {
+        .Some(d) => d.clone()
+        .None => {
+            let .Some(home) = std.sys.home_dir() else { fail bad("--db", "", "name a database file, because this account has no home folder") }
+            std.path.join(home, ".local/share")
+        }
+    }
+    std.path.join(folder, "logforge/logforge.db")
+}
+
+/// Finds the database and makes it ready. Afterwards, open it with `trusted: true`.
+fn open_database(given: Option<str>, access: Access) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { BadOption, std.sys.IoError, logforge.store.StoreError } {
+    let path = database_path(given)?
+    if access is .Create {
+        let _ = logforge.store.create(path)?
+    } else if !std.sys.Fs.exists(path)? {
+        fail logforge.store.StoreError.Refused { reason: "there is no database at $path yet; logforge import creates it" }
+    }
+    logforge.store.make_ready(path, !(access is .Read))?
+    path
+}
+
+/// Shows how much of the database was searched or changed.
+fn Meter.steps(mut m: Meter, p: logforge.ingest.Progress, what: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !m.screen.live { return }
+    let now = std.sys.Clock.now()
+    let seconds = (now - m.start).to_f64() / 1_000_000_000.0
+    if seconds < 0.3 || now < m.next { return }
+    m.next = now + 100_000_000
+    if p.total == 0 || p.bytes == 0 {
+        m.draw("$what: ${logforge.engine.render.number(p.bytes)}")
+        return
+    }
+    let left = p.total.saturating_sub(p.bytes).to_f64() / (p.bytes.to_f64() / seconds)
+    m.draw("$what: ${logforge.engine.render.percent(std.num.min(p.bytes, p.total), p.total)}, ${logforge.engine.render.duration(left.to_u64().to_f64() + 1.0)} left")
+}
+
+/// Analyses stored entries, with progress, until done or interrupted.
+fn analyze_history(path: str, selection: logforge.store.Selection, options: logforge.engine.analyze.AnalyzeOptions, screen: Screen) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, BadOption, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
+    let meter = Meter.new(screen)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    let result = try {
+        provide { sql.sqlite.Open(path, trusted: true) } {
+            logforge.store.analyze_stored(selection, options, { p =>
+                meter.steps(p, "Searching")
+                !was_interrupted(signals)
+            })?
+        }
+    } catch {
+        logforge.engine.search.BadTerm { text, reason } => fail bad("search text", text, reason)
+        _ => ?
+    }
+    meter.clear()
+    move result
+}
+
+/// Writes the stored entries that match. Returns how many entries were searched, and whether that
+/// was interrupted.
+fn copy_stored(path: str, selection: logforge.store.Selection, mut writer: RecordWriter, mut out: Out, mut meter: Meter, signals: std.sys.SignalWatcher) -> (u64, bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } fails { BadOption, logforge.store.StoreError, sql.Error } {
+    // On a terminal, each entry shows at once, and a progress line would mix with them.
+    let terminal = writer.screen.terminal
+    let done = try {
+        provide { sql.sqlite.Open(path, trusted: true) } {
+            logforge.store.scan(selection, { rec =>
+                writer.add(rec)
+                (!terminal && writer.text.len() < 65_536 || out.take(mut writer.text)) && writer.count < writer.limit
+            }, { p =>
+                if !terminal { meter.steps(p, "Searching") }
+                !was_interrupted(signals)
+            })?
+        }
+    } catch {
+        logforge.engine.search.BadTerm { text, reason } => fail bad("search text", text, reason)
+        _ => ?
+    }
+    (done.records, done.stopped)
+}

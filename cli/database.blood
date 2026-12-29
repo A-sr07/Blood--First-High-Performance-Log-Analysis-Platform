@@ -1,0 +1,377 @@
+/// `sessions`, `groups`, `reports` and `db`: look at what is stored and look after it.
+namespace logforge
+
+/// Look after the database
+@derive(cli.Command)
+pub enum DatabaseCommand {
+    /// Show what the database contains and how large it is
+    Info {
+        @cli.Command(section: "Output", help: "Print JSON")
+        json: bool
+        database: DatabaseArgs
+    }
+    /// Look for damage.
+    ///
+    /// Reads the whole database. Exits with 1 when something is wrong.
+    Check {
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Create the text index, or bring it up to date.
+    ///
+    /// It makes searches for rare words fast, and the database about half as large again. Results
+    /// are the same without it. Later imports are not indexed until this runs again, or with
+    /// import --index.
+    Index {
+        @cli.Command(section: "Index", help: "Remove the index instead")
+        drop: bool
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Give unused space back and remove deleted text for good.
+    ///
+    /// Deleting entries only marks their space as unused. No other program may use the database
+    /// meanwhile, and there must be room on the disk for a second copy.
+    Compact {
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Copy the database into a new file and check the copy.
+    ///
+    /// The database may be in use.
+    Backup {
+        @cli.Command(positional: true, help: "File to create", complete: "files")
+        file: str
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Use a backup as the database
+    Restore {
+        @cli.Command(positional: true, help: "Backup to restore", complete: "files")
+        file: str
+        @cli.Command(section: "Restore", help: "Replace the database that is there; the old one is kept beside it")
+        replace: bool
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Delete sessions with their entries
+    Delete {
+        @cli.Command(positional: true, help: "Numbers of the sessions; logforge sessions lists them")
+        sessions: Vec<u64>
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Delete old entries now.
+    ///
+    /// Uses the retention rule, or --days and --entries when they are given.
+    Prune {
+        @cli.Command(value_name: "N", section: "Retention", help: "Keep the entries of the last N days")
+        days: Option<u64>
+        @cli.Command(value_name: "N", section: "Retention", help: "Keep the N entries that were stored last")
+        entries: Option<u64>
+        @cli.Command(section: "Retention", help: "Only say how many entries would be deleted")
+        dry_run: bool
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Show or change how long entries are kept.
+    ///
+    /// Without a rule, nothing is ever deleted. With one, each import and watch --store deletes what
+    /// it does not keep.
+    Retention {
+        @cli.Command(value_name: "N", section: "Retention", help: "From now on keep the entries of the last N days")
+        days: Option<u64>
+        @cli.Command(value_name: "N", section: "Retention", help: "From now on keep the N entries that were stored last")
+        entries: Option<u64>
+        @cli.Command(section: "Retention", conflicts: "days entries", help: "Keep everything again")
+        off: bool
+        database: DatabaseArgs
+    }
+}
+
+/// A moment for people, or a dash.
+priv fn time_of(ns: Option<i64>) -> str {
+    if ns is .Some(n) { logforge.engine.render.moment(std.time.format_rfc3339(std.time.Timestamp { ns: n })) } else { "-" }
+}
+
+priv fn amount(n: i64) -> str { logforge.engine.render.number(std.num.max(n, 0).to_u64()) }
+
+priv fn plain(text: str) -> (str, logforge.engine.render.Ink) { (text.clone(), .Plain) }
+
+fn sessions_command(id: Option<u64>, limit: u64, json: bool, db: Option<str>, screen_args: ScreenArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    let screen = Screen.new(screen_args, false)
+    let path = open_database(db, .Read)?
+    let out = ""
+    provide { sql.sqlite.Open(path, trusted: true) } {
+        if id is .Some(n) {
+            let files = logforge.store.session_files(session_ids([n])[0])?
+            out = if json { "${std.json.encode_pretty(files)}\n" } else { files_text(files, screen.style) }
+        } else {
+            let all = logforge.store.sessions(limit)?
+            out = if json { "${std.json.encode_pretty(all)}\n" } else { sessions_text(all, screen.style) }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn sessions_text(all: Vec<logforge.store.SessionInfo>, style: logforge.engine.render.Style) -> str {
+    if all.is_empty() { return "Nothing is stored yet.\n" }
+    let t = logforge.engine.render.Table.new([">ID", "Kind", "Started", "State", ">Files", ">Entries", ">Errors", "Name", "Options"])
+    for s in all {
+        let state: logforge.engine.render.Ink = match s.state { "complete" => .Green, "failed" => .Red, _ => .Yellow }
+        t.row([plain("${s.id}"), plain(s.kind), plain(time_of(.Some(s.started_ns))), (s.state.clone(), state), plain(amount(s.files)), plain(amount(s.stored)), (amount(s.errors), if s.errors > 0 { .Red } else { .Plain }), plain(logforge.engine.render.one_line(s.name)), plain(logforge.engine.render.one_line(s.options))])
+    }
+    let out = ""
+    t.draw(style, mut out)
+    out
+}
+
+fn files_text(files: Vec<logforge.store.SessionFile>, style: logforge.engine.render.Style) -> str {
+    let t = logforge.engine.render.Table.new([">Read", ">Stored", ">Errors", ">Warnings", "Continues", "File"])
+    for f in files {
+        let from = if f.continues_session is .Some(s) { "session $s" } else { "" }
+        t.row([plain(amount(f.entries)), plain(amount(f.stored)), (amount(f.errors), if f.errors > 0 { .Red } else { .Plain }), plain(amount(f.warnings)), plain(from), plain(logforge.engine.render.one_line(f.path))])
+    }
+    let out = ""
+    t.draw(style, mut out)
+    for f in files { if f.error is .Some(e) { out.push("${style.paint("Failed:", .Red)} ${logforge.engine.render.one_line(e)}\n") } }
+    out
+}
+
+struct GroupsJob { sessions: Vec<u64>, from: Option<str>, to: Option<str>, zone: str, limit: u64, json: bool, db: Option<str> }
+
+fn groups_command(job: GroupsJob, screen_args: ScreenArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    let (from, to) = time_range(job.from, job.to, zone_context(job.zone)?)?
+    let screen = Screen.new(screen_args, false)
+    let path = open_database(job.db, .Read)?
+    let groups: Vec<logforge.store.StoredGroup> = []
+    provide { sql.sqlite.Open(path, trusted: true) } { groups = logforge.store.error_groups(session_ids(job.sessions), from, to, job.limit)? }
+    if job.json {
+        std.sys.Stdio.write_out("${std.json.encode_pretty(groups)}\n")?
+        return 0
+    }
+    if groups.is_empty() {
+        std.sys.Stdio.write_out("No errors are stored for that.\n")?
+        return 0
+    }
+    let t = logforge.engine.render.Table.new([">Errors", ">Sessions", "First", "Last", "Category", "Message"])
+    for g in groups { t.row([(amount(g.errors), .Red), plain(amount(g.sessions)), plain(time_of(g.first_ns)), plain(time_of(g.last_ns)), plain(g.category), plain(logforge.engine.render.one_line(g.template))]) }
+    let out = ""
+    t.draw(screen.style, mut out)
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+struct SavedJob { id: Option<u64>, format: str, output: Option<str>, delete: bool, limit: u64, db: Option<str> }
+
+fn reports_command(job: SavedJob, screen_args: ScreenArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    one_of("--format", job.format, ["text", "json", "csv", "html"])?
+    if job.id is .None {
+        if job.delete { fail bad("--delete", "", "name the report to delete") }
+        if job.format is "csv" | "html" { fail bad("--format", job.format, "name the report to show; the list is text or json") }
+    }
+    let screen = Screen.new(screen_args, job.output is .Some(_))
+    let path = open_database(job.db, if job.delete { .Change } else { .Read })?
+    let text = ""
+    provide { sql.sqlite.Open(path, trusted: true) } {
+        if job.id is .Some(n) {
+            let id = session_ids([n])[0]
+            if job.delete {
+                logforge.store.delete_report(id)?
+                text = "Report $id is deleted.\n"
+            } else {
+                text = render_analysis(logforge.store.load_report(id)?, job.format, .Full, .Guarded, screen.style)
+            }
+        } else {
+            let all = logforge.store.saved_reports(job.limit)?
+            if job.format == "json" {
+                text = "${std.json.encode_pretty(all)}\n"
+            } else if all.is_empty() {
+                text = "No reports are saved; logforge analyze --save NAME saves one.\n"
+            } else {
+                let t = logforge.engine.render.Table.new([">ID", "Saved", ">Entries", ">Errors", "Name", "Of"])
+                for r in all { t.row([plain("${r.id}"), plain(time_of(.Some(r.created_ns))), plain(amount(r.entries)), plain(amount(r.errors)), plain(logforge.engine.render.one_line(r.name)), plain(logforge.engine.render.one_line(r.source))]) }
+                t.draw(screen.style, mut text)
+            }
+        }
+    }
+    let out = Out.open(job.output, [path])?
+    out.buffer.push_str(text)
+    out_code(move out, 0, false)
+}
+
+/// A limit from the command line. Values that are too large are refused by the store.
+priv fn limit_of(n: Option<u64>) -> Option<i64> { if n is .Some(x) { .Some(session_ids([x])[0]) } else { .None } }
+
+priv fn rule_text(r: logforge.store.Retention) -> str {
+    match (r.days, r.entries) {
+        (.None, .None) => "Everything is kept."
+        (.Some(d), .None) => "Entries of the last $d days are kept."
+        (.None, .Some(n)) => "The ${amount(n)} entries stored last are kept."
+        (.Some(d), .Some(n)) => "Entries of the last $d days are kept, and of those at most the ${amount(n)} stored last."
+    }
+}
+
+fn info_text(path: str, i: logforge.store.Info) -> str {
+    let out = "Database:     $path\n"
+    out.push("Size:         ${logforge.engine.render.size(std.num.max(i.bytes, 0).to_u64())}, of which ${logforge.engine.render.size(std.num.max(i.free_bytes, 0).to_u64())} are unused\n")
+    out.push("Entries:      ${amount(i.entries)} in ${amount(i.sessions)} sessions and ${amount(i.files)} files\n")
+    out.push("Time:         ${time_of(i.oldest_ns)} to ${time_of(i.newest_ns)}\n")
+    out.push("Services:     ${amount(i.services)}\n")
+    out.push("Error groups: ${amount(i.error_groups)}\n")
+    out.push("Reports:      ${amount(i.reports)}\n")
+    out.push("Text index:   ${if i.indexed is .Some(n) { if n == i.entries { "all entries" } else { "${amount(n)} of ${amount(i.entries)} entries; logforge db index adds the rest" } } else { "none; logforge db index creates it" }}\n")
+    out.push("Retention:    ${rule_text(logforge.store.Retention { days: i.keep_days, entries: i.keep_entries })}\n")
+    out
+}
+
+fn database_command(c: DatabaseCommand) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    match c {
+        .Info { json, database } => {
+            let path = open_database(database.db, .Read)?
+            provide { sql.sqlite.Open(path, trusted: true) } {
+                let i = logforge.store.info()?
+                std.sys.Stdio.write_out(if json { "${std.json.encode_pretty(i)}\n" } else { info_text(path, i) })?
+            }
+            0
+        }
+        .Retention { days, entries, off, database } => {
+            let path = open_database(database.db, .Change)?
+            provide { sql.sqlite.Open(path, trusted: true) } {
+                let rule = logforge.store.retention()?
+                if days is .Some(_) { rule.days = limit_of(days) }
+                if entries is .Some(_) { rule.entries = limit_of(entries) }
+                if off { rule = logforge.store.Retention {} }
+                // Refuses a rule that cannot be right before it is kept.
+                let n = logforge.store.count_expired(rule)?
+                if off || days is .Some(_) || entries is .Some(_) { logforge.store.set_retention(rule)? }
+                let next = if n > 0 { " The next import or logforge db prune deletes ${logforge.engine.render.plural_entries(n)}." } else { "" }
+                std.sys.Stdio.write_out("${rule_text(rule)}$next\n")?
+            }
+            0
+        }
+        .Check { screen, database } => with_signals(screen, database.db, .Read, .Check)?
+        .Index { drop, screen, database } => with_signals(screen, database.db, .Change, .Index { drop })?
+        .Compact { screen, database } => with_signals(screen, database.db, .Change, .Compact)?
+        .Backup { file, screen, database } => with_signals(screen, database.db, .Read, .Backup { file: file.clone() })?
+        .Delete { sessions, screen, database } => {
+            if sessions.is_empty() { fail bad("session", "", "name the sessions to delete; logforge sessions lists them") }
+            with_signals(screen, database.db, .Change, .Delete { ids: session_ids(sessions) })?
+        }
+        .Prune { days, entries, dry_run, screen, database } => with_signals(screen, database.db, .Change, .Prune { rule: logforge.store.Retention { days: limit_of(days), entries: limit_of(entries) }, dry_run })?
+        .Restore { file, replace, screen, database } => restore_command(file, replace, screen, database.db)?
+    }
+}
+
+/// Work on the database that takes long enough to be interrupted.
+priv enum Job { Check, Index { drop: bool }, Compact, Backup { file: str }, Delete { ids: Vec<i64> }, Prune { rule: logforge.store.Retention, dry_run: bool } }
+
+priv fn with_signals(screen_args: ScreenArgs, db: Option<str>, access: Access, job: Job) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, logforge.store.StoreError, sql.Error } {
+    let screen = Screen.new(screen_args, false)
+    let path = open_database(db, access)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    provide { sql.sqlite.Open(path, trusted: true) } { run_job(job, path, screen, signals)? }
+}
+
+priv fn run_job(job: Job, path: str, screen: Screen, signals: std.sys.SignalWatcher) -> u8 needs { sql.Db, sql.sqlite.Sqlite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { BadOption, std.sys.IoError, logforge.store.StoreError } {
+    let meter = Meter.new(screen)
+    let stopped = false
+    let what = match job { .Check => "Checking", .Index(_) => "Indexing", .Compact => "Rebuilding the index", .Backup(_) => "Copying", .Delete(_) | .Prune { .. } => "Deleting" }
+    let text = ""
+    let code: u8 = 0
+    match job {
+        .Check => {
+            let problems = logforge.store.check({ p =>
+                meter.steps(p, what)
+                stopped = was_interrupted(signals)
+                !stopped
+            })?
+            for p in problems { text.push("${logforge.engine.render.one_line(p)}\n") }
+            if !problems.is_empty() { code = 1 } else if !stopped { text = "The database is sound.\n" }
+        }
+        .Index(drop) => {
+            if drop {
+                logforge.store.drop_index()?
+                text = "The text index is removed. logforge db compact gives its space back.\n"
+            } else {
+                stopped = !update_index(screen, signals)?
+            }
+        }
+        .Compact => {
+            let before = logforge.store.info()?.bytes
+            if logforge.store.compact({ p =>
+                meter.steps(p, what)
+                !was_interrupted(signals)
+            })? {
+                let after = logforge.store.info()?.bytes
+                text = "The database went from ${logforge.engine.render.size(before.to_u64())} to ${logforge.engine.render.size(after.to_u64())}.\n"
+            } else {
+                stopped = true
+            }
+        }
+        .Backup(file) => {
+            if logforge.store.backup(path, file, { p =>
+                meter.progress(p)
+                !was_interrupted(signals)
+            })? {
+                text = "The database was copied to ${logforge.engine.render.one_line(file)}, and the copy is sound.\n"
+            } else {
+                stopped = true
+            }
+        }
+        .Delete(ids) => {
+            for id in ids {
+                if stopped { break }
+                let n = logforge.store.delete_session(id, { p =>
+                    meter.steps(p, what)
+                    stopped = was_interrupted(signals)
+                    !stopped
+                })?
+                text.push(if stopped { "Session $id still has some of its entries; delete it again to finish.\n" } else { "Session $id is deleted, with ${logforge.engine.render.plural_entries(n)}.\n" })
+            }
+        }
+        .Prune { rule, dry_run } => {
+            let used = if rule.is_empty() { logforge.store.retention()? } else { rule }
+            if used.is_empty() { fail bad("--days", "", "say what to keep with --days or --entries, or set a rule with logforge db retention") }
+            if dry_run {
+                text = "A prune would delete ${logforge.engine.render.plural_entries(logforge.store.count_expired(used)?)}.\n"
+            } else {
+                let n = logforge.store.prune(used, { p =>
+                    meter.steps(p, what)
+                    stopped = was_interrupted(signals)
+                    !stopped
+                })?
+                text = "Deleted ${logforge.engine.render.plural_entries(n)}.\n"
+            }
+        }
+    }
+    meter.clear()
+    std.sys.Stdio.write_out(text)?
+    if stopped {
+        screen.remark("stopped early")
+        code = 130
+    }
+    code
+}
+
+priv fn restore_command(file: str, replace: bool, screen_args: ScreenArgs, db: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, logforge.store.StoreError } {
+    let screen = Screen.new(screen_args, false)
+    let path = database_path(db)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer close_signals(move signals)
+    let meter = Meter.new(screen)
+    let done = logforge.store.restore(file, path, replace, { p =>
+        meter.progress(p)
+        !was_interrupted(signals)
+    })?
+    meter.clear()
+    if done is .Stopped {
+        screen.remark("stopped early, and nothing was changed")
+        return 130
+    }
+    std.sys.Stdio.write_out("${logforge.engine.render.one_line(file)} is now the database at $path.\n")?
+    if done is .Replaced(kept) { std.sys.Stdio.write_out("The one that was there is now $kept.\n")? }
+    0
+}

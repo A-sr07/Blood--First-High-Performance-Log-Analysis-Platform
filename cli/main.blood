@@ -3,7 +3,7 @@ namespace logforge
 
 /// Analyse, search and follow application logs.
 @derive(cli.Command)
-@cli.Command(after_help: "Examples:\n  logforge analyze app.log\n  logforge search \"timed out\" app.log --level ERROR\n  logforge filter --level ERROR --from 2026-01-02 app.log\n  logforge export --format html --output report.html app.log\n  logforge watch app.log\n\nExit codes: 0 success, 1 something could not be read or written, 2 wrong usage,\n130 interrupted.")
+@cli.Command(after_help: "Examples:\n  logforge analyze app.log\n  logforge search \"timed out\" app.log --level ERROR\n  logforge filter --level ERROR --from 2026-01-02 app.log\n  logforge export --format html --output report.html app.log\n  logforge watch app.log\n  logforge import app.log\n  logforge search \"timed out\" --stored --from 2026-01-02\n\nExit codes: 0 success, 1 something could not be read or written, 2 wrong usage,\n130 interrupted.")
 pub enum Command {
     /// Report errors, anomalies, services and activity.
     ///
@@ -17,10 +17,13 @@ pub enum Command {
         json: bool
         @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
         output: Option<str>
+        @cli.Command(value_name: "NAME", section: "History", help: "Also save the report in the database under this name")
+        save: Option<str>
         screen: ScreenArgs
         report: ReportArgs
         filters: FilterArgs
         input: InputArgs
+        history: HistoryArgs
     }
     /// Print the entries that contain a text.
     ///
@@ -34,6 +37,7 @@ pub enum Command {
         screen: ScreenArgs
         filters: FilterArgs
         input: InputArgs
+        history: HistoryArgs
     }
     /// Print the entries that pass the filters.
     ///
@@ -45,6 +49,7 @@ pub enum Command {
         screen: ScreenArgs
         filters: FilterArgs
         input: InputArgs
+        history: HistoryArgs
     }
     /// Count entries by severity, service and time.
     Stats {
@@ -58,6 +63,7 @@ pub enum Command {
         report: ReportArgs
         filters: FilterArgs
         input: InputArgs
+        history: HistoryArgs
     }
     /// Write a report or the entries themselves for use elsewhere.
     ///
@@ -77,6 +83,7 @@ pub enum Command {
         report: ReportArgs
         filters: FilterArgs
         input: InputArgs
+        history: HistoryArgs
     }
     /// Follow growing files, print new entries and report bursts of errors.
     ///
@@ -92,6 +99,9 @@ pub enum Command {
         every: u64
         @cli.Command(long: "for", value_name: "SECONDS", section: "Watching", help: "Stop after this time")
         seconds: Option<u64>
+        @cli.Command(section: "History", help: "Also store the entries, going on where the last watch --store of the file stopped")
+        store: bool
+        database: DatabaseArgs
         screen: ScreenArgs
         report: ReportArgs
         filters: FilterArgs
@@ -99,10 +109,13 @@ pub enum Command {
     }
     /// Show which errors are new, changed or gone between two logs.
     Compare {
-        @cli.Command(positional: true, help: "Older log", complete: "files")
+        @cli.Command(positional: true, help: "Older log, or the number of a stored session", complete: "files")
         old: str
-        @cli.Command(positional: true, help: "Newer log", complete: "files")
+        @cli.Command(positional: true, help: "Newer log, or the number of a stored session", complete: "files")
         new: str
+        @cli.Command(section: "History", help: "Compare two stored sessions, named by their numbers, instead of files")
+        stored: bool
+        database: DatabaseArgs
         @cli.Command(section: "Output", help: "Print JSON")
         json: bool
         @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
@@ -112,6 +125,71 @@ pub enum Command {
         filters: FilterArgs
         input: InputArgs
     }
+    /// Store logs in the database, to search and compare them later.
+    ///
+    /// Files that were imported before are recognised by their content, and of a file that has grown
+    /// only the rest is added. Passwords, tokens and keys are hidden unless --keep-secrets is given.
+    Import {
+        @cli.Command(positional: true, help: "Log files, or - for standard input", complete: "files")
+        files: Vec<str>
+        @cli.Command(value_name: "NAME", section: "History", help: "Name in the list of sessions, instead of the names of the files")
+        name: Option<str>
+        @cli.Command(section: "History", help: "Import files again although they were imported before")
+        again: bool
+        @cli.Command(section: "History", help: "Also bring the text index up to date; see logforge db index --help")
+        index: bool
+        database: DatabaseArgs
+        @cli.Command(section: "Output", help: "Print JSON")
+        json: bool
+        screen: ScreenArgs
+        filters: FilterArgs
+        input: InputArgs
+    }
+    /// List what was imported and watched, or the files of one session
+    Sessions {
+        @cli.Command(positional: true, help: "Number of the session to show")
+        id: Option<u64>
+        @cli.Command(short: "n", value_name: "N", section: "Output", default: "50", help: "Most sessions to list, newest first")
+        limit: u64
+        @cli.Command(section: "Output", help: "Print JSON")
+        json: bool
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// List the errors in the database, grouped by message
+    Groups {
+        @cli.Command(value_name: "ID", section: "Filters", help: "Only this session; repeat for several")
+        session: Vec<u64>
+        @cli.Command(value_name: "TIME", section: "Filters", help: "Only errors at or after this time")
+        from: Option<str>
+        @cli.Command(value_name: "TIME", section: "Filters", help: "Only errors at or before this time; a date includes the whole day")
+        to: Option<str>
+        @cli.Command(value_name: "OFFSET", section: "Filters", default: "UTC", allow_hyphen_values: true, help: "Zone of --from and --to when they do not name one")
+        zone: str
+        @cli.Command(short: "n", value_name: "N", section: "Output", default: "20", help: "Most groups to list")
+        limit: u64
+        @cli.Command(section: "Output", help: "Print JSON")
+        json: bool
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// List the reports that analyze --save has saved, or show one
+    Reports {
+        @cli.Command(positional: true, help: "Number of the report to show")
+        id: Option<u64>
+        @cli.Command(short: "f", section: "Output", default: "text", complete: "text json csv html", help: "text, json, csv (error groups only) or html")
+        format: str
+        @cli.Command(short: "o", value_name: "FILE", section: "Output", complete: "files", help: "Write to this file instead of standard output")
+        output: Option<str>
+        @cli.Command(short: "n", value_name: "N", section: "Output", default: "50", help: "Most reports to list, newest first")
+        limit: u64
+        @cli.Command(section: "Output", conflicts: "format output", help: "Delete the report")
+        delete: bool
+        screen: ScreenArgs
+        database: DatabaseArgs
+    }
+    /// Look after the database: size, checks, text index, retention, backup and restore
+    Db(DatabaseCommand)
     /// Print the application name and version
     Version
     /// Print this help, or the help of one command
@@ -126,30 +204,36 @@ pub enum Command {
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } {
     try {
         match cli.parse_versioned<Command>("logforge", logforge.engine.VERSION, args)? {
-            .Analyze { files, format, json, output, screen, report, filters, input } => {
+            .Analyze { files, format, json, output, save, screen, report, filters, input, history } => {
                 one_of("--format", format, ["text", "json", "csv", "html"])?
-                let job = ReportJob { format: if json { "json" } else { format.clone() }, detail: .Full, output: output.clone(), cells: .Guarded }
-                report_command(files, job, screen, report, filters, input)?
+                if save == .Some("") { fail bad("--save", "", "give the report a name") }
+                let job = ReportJob { format: if json { "json" } else { format.clone() }, detail: .Full, output: output.clone(), cells: .Guarded, save: save.clone() }
+                report_command(files, job, screen, report, filters, input, history)?
             }
-            .Stats { files, json, output, screen, report, filters, input } => {
-                let job = ReportJob { format: if json { "json" } else { "text" }, detail: .Statistics, output: output.clone(), cells: .Guarded }
-                report_command(files, job, screen, report, filters, input)?
+            .Stats { files, json, output, screen, report, filters, input, history } => {
+                let job = ReportJob { format: if json { "json" } else { "text" }, detail: .Statistics, output: output.clone(), cells: .Guarded, save: .None }
+                report_command(files, job, screen, report, filters, input, history)?
             }
-            .Search { query, files, records, screen, filters, input } => records_command(files, .Some(query.clone()), records, screen, filters, input)?
-            .Filter { files, records, screen, filters, input } => records_command(files, .None, records, screen, filters, input)?
-            .Export { files, format, records, output, raw_cells, screen, report, filters, input } => {
+            .Search { query, files, records, screen, filters, input, history } => records_command(files, .Some(query.clone()), records, screen, filters, input, history)?
+            .Filter { files, records, screen, filters, input, history } => records_command(files, .None, records, screen, filters, input, history)?
+            .Export { files, format, records, output, raw_cells, screen, report, filters, input, history } => {
                 if records {
                     one_of("--format", format, ["json", "jsonl", "csv", "text"])?
                     let r = RecordArgs { format: format.clone(), json: false, output: output.clone(), limit: .None, position: false, raw_cells }
-                    records_command(files, .None, r, screen, filters, input)?
+                    records_command(files, .None, r, screen, filters, input, history)?
                 } else {
                     one_of("--format", format, ["json", "csv", "text", "html"])?
-                    let job = ReportJob { format: format.clone(), detail: .Full, output: output.clone(), cells: if raw_cells { .Exact } else { .Guarded } }
-                    report_command(files, job, screen, report, filters, input)?
+                    let job = ReportJob { format: format.clone(), detail: .Full, output: output.clone(), cells: if raw_cells { .Exact } else { .Guarded }, save: .None }
+                    report_command(files, job, screen, report, filters, input, history)?
                 }
             }
-            .Watch { files, json, all, every, seconds, screen, report, filters, input } => watch_command(files, WatchJob { json, all, every_ms: every, seconds }, screen, report, filters, input)?
-            .Compare { old, new, json, output, screen, report, filters, input } => compare_command(old, new, json, output, screen, report, filters, input)?
+            .Watch { files, json, all, every, seconds, store, database, screen, report, filters, input } => watch_command(files, WatchJob { json, all, every_ms: every, seconds, store, db: database.db.clone() }, screen, report, filters, input)?
+            .Compare { old, new, stored, database, json, output, screen, report, filters, input } => compare_command(old, new, stored, database.db, json, output, screen, report, filters, input)?
+            .Import { files, name, again, index, database, json, screen, filters, input } => import_command(files, ImportJob { name: name.clone(), again, index, json, db: database.db.clone() }, screen, filters, input)?
+            .Sessions { id, limit, json, screen, database } => sessions_command(id, limit, json, database.db, screen)?
+            .Groups { session, from, to, zone, limit, json, screen, database } => groups_command(GroupsJob { sessions: session.clone(), from: from.clone(), to: to.clone(), zone: zone.clone(), limit, json, db: database.db.clone() }, screen)?
+            .Reports { id, format, output, limit, delete, screen, database } => reports_command(SavedJob { id, format: format.clone(), output: output.clone(), delete, limit, db: database.db.clone() }, screen)?
+            .Db(command) => database_command(command)?
             .Version => {
                 std.sys.Stdio.write_out("${logforge.engine.banner()}\n")?
                 0
@@ -173,8 +257,27 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             complain("--group '$pattern': $reason")
             2
         }
-        usage => cli.report(usage)
+        logforge.store.StoreError.Refused { reason } => {
+            complain(reason)
+            2
+        }
+        logforge.store.StoreError.Fault { what } => {
+            complain(logforge.store.StoreError.Fault { what: what.clone() }.message())
+            1
+        }
+        logforge.store.StoreError.Busy => database_failed(.Busy)
+        logforge.store.StoreError.Damaged => database_failed(.Damaged)
+        logforge.store.StoreError.Unreadable => database_failed(.Unreadable)
+        logforge.store.StoreError.Newer => database_failed(.Newer)
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage { message: message.clone(), usage: usage.clone(), code, kind: kind.clone() })
+        // Only opening the database fails like this, when something happened to it just now.
+        e => database_failed(logforge.store.from_sql(e))
     }
+}
+
+priv fn database_failed(e: logforge.store.StoreError) -> u8 needs { std.sys.Stdio } {
+    complain(e.message())
+    1
 }
 
 priv fn help(command: Option<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, BadOption } {

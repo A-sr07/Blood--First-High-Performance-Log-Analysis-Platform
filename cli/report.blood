@@ -1,11 +1,10 @@
 /// `analyze`, `stats`, `export` and `compare`: summarise logs.
 namespace logforge
 
-struct ReportJob { format: str, detail: logforge.engine.render.Detail, output: Option<str>, cells: logforge.engine.export.Cells }
+struct ReportJob { format: str, detail: logforge.engine.render.Detail, output: Option<str>, cells: logforge.engine.export.Cells, save: Option<str> }
 
 /// Analyses the inputs, with progress, until done or interrupted.
-fn analyze_inputs(files: Vec<str>, stdin: bool, args: ReportArgs, options: logforge.engine.analyze.AnalyzeOptions, filter: logforge.engine.filter.Condition, input: InputArgs, screen: Screen) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, logforge.engine.group.BadRule } {
-    let parse = input.options()?
+fn analyze_inputs(files: Vec<str>, stdin: bool, args: ReportArgs, options: logforge.engine.analyze.AnalyzeOptions, filter: logforge.engine.filter.Condition, parse: logforge.engine.parse.ParseOptions, screen: Screen) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, logforge.engine.group.BadRule } {
     let meter = Meter.new(screen)
     // Opened before any thread starts, so that every thread leaves the signals to this one.
     // With standard input, only Ctrl+C is held back: it also ends whatever writes to the pipe, so
@@ -51,46 +50,79 @@ fn remarks(a: logforge.ingest.Analysis, screen: Screen) needs { std.sys.Stdio } 
     }
 }
 
-fn report_command(files: Vec<str>, job: ReportJob, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule } {
+/// Turns an analysis into text of the given format.
+fn render_analysis(a: logforge.ingest.Analysis, format: str, detail: logforge.engine.render.Detail, cells: logforge.engine.export.Cells, style: logforge.engine.render.Style) -> str {
+    match format {
+        "json" => "${std.json.encode_pretty(a)}\n"
+        "csv" => logforge.engine.export.error_groups_csv(a.report, cells)
+        "html" => logforge.engine.render.report_html(a.report, a.run())
+        _ => logforge.engine.render.report_text(a.report, a.run(), detail, style)
+    }
+}
+
+fn report_command(files: Vec<str>, job: ReportJob, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs, history: HistoryArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
+    let saving = job.save is .Some(_)
     let filter = filters.compile(.None, input)?
     let options = args.options()?
-    let stdin = reads_stdin(files)?
+    let stored = history.wanted(files, saving)?
+    let stdin = !stored && reads_stdin(files)?
+    // Examples of messages become a part of the saved report.
+    let parse = input.options(saving)?
     let screen = Screen.new(screen_args, job.output is .Some(_))
-    let out = Out.open(job.output, files)?
+    // Opened early, so that a mistake shows before the work and not after it.
+    let database = if saving { open_database(history.db, .Create)? } else if stored { open_database(history.db, .Read)? } else { "" }
+    let inputs = files.clone()
+    if !database.is_empty() { inputs.push(database.clone()) }
+    let out = Out.open(job.output, inputs)?
     errdefer Out.discard(move out)
-    let (a, _) = analyze_inputs(files, stdin, args, options, filter, input, screen)?
+    let (a, _) = if stored {
+        analyze_history(database, history.selection(.None, filters, input)?, options, screen)?
+    } else {
+        analyze_inputs(files, stdin, args, options, filter, parse, screen)?
+    }
     remarks(a, screen)
-    if a.failed_files == a.files.len() && a.input.entries == 0 {
+    if a.failed_files > 0 && a.failed_files == a.files.len() && a.input.entries == 0 {
         // Nothing was read, so a report would only look as if the logs were empty.
         Out.discard(move out)
         return 1
     }
-    match job.format {
-        "json" => {
-            out.buffer.push_str(std.json.encode_pretty(a))
-            out.buffer.push_byte('\n')
+    if a.interrupted && saving { screen.remark("not saved, because it covers only a part") }
+    if job.save is .Some(name) && !a.interrupted {
+        let what = if stored { history.describe() } else if stdin { "standard input" } else { std.text.join(files, ", ") }
+        let how = choices(filters, input)
+        provide { sql.sqlite.Open(database, trusted: true) } {
+            let id = logforge.store.save_report(name, if how.is_empty() { what } else { "$what with $how" }, a)?
+            screen.remark("saved as report $id")
         }
-        "csv" => out.buffer.push_str(logforge.engine.export.error_groups_csv(a.report, job.cells))
-        "html" => out.buffer.push_str(logforge.engine.render.report_html(a.report, a.run()))
-        _ => out.buffer.push_str(logforge.engine.render.report_text(a.report, a.run(), job.detail, screen.style))
     }
+    out.buffer.push_str(render_analysis(a, job.format, job.detail, job.cells, screen.style))
     out_code(move out, a.failed_files, a.interrupted)
 }
 
-fn compare_command(old: str, new: str, json: bool, output: Option<str>, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule } {
-    let filter = filters.compile(.None, input)?
+/// One side of a comparison: a file, or a stored session.
+priv fn analyze_side(name: str, stored: bool, database: str, args: ReportArgs, options: logforge.engine.analyze.AnalyzeOptions, filters: FilterArgs, input: InputArgs, screen: Screen) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
+    if !stored { return analyze_inputs([name.clone()], false, args, options, filters.compile(.None, input)?, input.options(false)?, screen)? }
+    let id = try { std.num.parse_u64(name)? } catch { _ => fail bad("session", name, "logforge sessions lists the numbers of stored sessions") }
+    let history = HistoryArgs { stored: true, session: [id], db: .None }
+    analyze_history(database, history.selection(.None, filters, input)?, options, screen)?
+}
+
+fn compare_command(old: str, new: str, stored: bool, db: Option<str>, json: bool, output: Option<str>, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
+    let _ = filters.compile(.None, input)?
     // Both analyses need the same options, including the key.
     let options = args.options()?
+    if !stored && db is .Some(p) { fail bad("--db", p, "add --stored to compare stored sessions") }
+    let database = if stored { open_database(db, .Read)? } else { "" }
     let screen = Screen.new(screen_args, output is .Some(_))
-    let out = Out.open(output, [old.clone(), new.clone()])?
+    let out = Out.open(output, if stored { [database.clone()] } else { [old.clone(), new.clone()] })?
     errdefer Out.discard(move out)
-    let (a, before) = analyze_inputs([old.clone()], false, args, options, filter, input, screen)?
+    let (a, before) = analyze_side(old, stored, database, args, options, filters, input, screen)?
     remarks(a, screen)
     if a.interrupted || a.failed_files > 0 {
         Out.discard(move out)
         return if a.interrupted { 130 } else { 1 }
     }
-    let (b, after) = analyze_inputs([new.clone()], false, args, options, filter, input, screen)?
+    let (b, after) = analyze_side(new, stored, database, args, options, filters, input, screen)?
     remarks(b, screen)
     if b.interrupted || b.failed_files > 0 {
         Out.discard(move out)
@@ -101,7 +133,8 @@ fn compare_command(old: str, new: str, json: bool, output: Option<str>, screen_a
         out.buffer.push_str(std.json.encode_pretty(c))
         out.buffer.push_byte('\n')
     } else {
-        out.buffer.push_str(logforge.engine.render.comparison_text(c, old, new, screen.style))
+        let (x, y) = if stored { ("session $old", "session $new") } else { (old.clone(), new.clone()) }
+        out.buffer.push_str(logforge.engine.render.comparison_text(c, x, y, screen.style))
     }
     out_code(move out, 0, false)
 }
