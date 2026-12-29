@@ -5,6 +5,7 @@
 /// merged in the order of the input, which makes them the same as those of a single thread.
 namespace logforge.ingest
 
+@derive(Copy)
 pub struct RunOptions {
     /// Threads to use. 0 uses one for each processor.
     pub jobs: u64 = 0
@@ -134,18 +135,25 @@ priv fn find_cut(fd: std.os.Fd, at: u64) -> Option<u64> needs { std.sys.Fs } {
     .None
 }
 
+/// Size and identity of a file. One that cannot be opened counts as empty here, and is reported when
+/// a worker tries to read it.
+priv fn probe(path: str) -> (u64, Option<FileId>) needs { std.sys.Fs } {
+    let .Some(open) = (try open_file(path)).ok() else { return (0, .None) }
+    let (fd, stat) = move open
+    std.sys.Fs.close_quiet(move fd)
+    (stat.len, .Some(id_of(stat)))
+}
+
 /// Cuts the input into shares of about equal size, one list of pieces for each worker. Also returns
 /// the total size. A file that cannot be opened stays whole, so that reading it reports why.
 priv fn divide(paths: [str], parse: logforge.engine.parse.ParseOptions, jobs: u64, min_share: u64) -> (Vec<Vec<Piece>>, u64) needs { std.sys.Fs } {
     let sizes: Vec<u64> = []
+    let ids: Vec<Option<FileId>> = []
     let total: u64 = 0
     for path in paths {
-        let size = try {
-            let (fd, stat) = open_file(path)?
-            std.sys.Fs.close_quiet(move fd)
-            stat.len
-        } catch { _ => 0 }
+        let (size, id) = probe(path)
         sizes.push(size)
+        ids.push(id)
         total += size
     }
     let workers = std.num.clamp(total / std.num.max(min_share, 1), 1, std.num.clamp(jobs, 1, MAX_JOBS))
@@ -158,20 +166,15 @@ priv fn divide(paths: [str], parse: logforge.engine.parse.ParseOptions, jobs: u6
         let end = base + sizes[i]
         let first = base / share
         let last = if sizes[i] == 0 { first } else { (end - 1) / share }
-        let cuts: Vec<u64> = if first == last { [] } else { cut_file(paths[i], parse, base, share, first, last) }
+        let cuts: Vec<u64> = if first == last { [] } else { cut_file(paths[i], ids[i], parse, base, share, first, last) }
         if cuts.is_empty() {
             // Goes to the worker whose share holds its middle.
             shares[(base + sizes[i] / 2) / share].push(Piece { file: i, from: 0, to: std.u64.MAX, id: .None })
         } else {
-            let id = try {
-                let (fd, stat) = open_file(paths[i])?
-                std.sys.Fs.close_quiet(move fd)
-                Option.Some(id_of(stat))
-            } catch { _ => .None }
             let from: u64 = 0
             for k in 0..=cuts.len() {
                 let to = if k < cuts.len() { cuts[k] } else { std.u64.MAX }
-                if to > from { shares[first + k].push(Piece { file: i, from, to, id }) }
+                if to > from { shares[first + k].push(Piece { file: i, from, to, id: ids[i] }) }
                 from = to
             }
         }
@@ -185,10 +188,12 @@ priv fn divide(paths: [str], parse: logforge.engine.parse.ParseOptions, jobs: u6
 
 /// Offsets that divide a file between the workers `first` to `last`, in ascending order. Empty when
 /// it cannot be divided safely.
-priv fn cut_file(path: str, parse: logforge.engine.parse.ParseOptions, base: u64, share: u64, first: u64, last: u64) -> Vec<u64> needs { std.sys.Fs } {
+priv fn cut_file(path: str, id: Option<FileId>, parse: logforge.engine.parse.ParseOptions, base: u64, share: u64, first: u64, last: u64) -> Vec<u64> needs { std.sys.Fs } {
     let cuts: Vec<u64> = []
-    let (fd, stat) = try { open_file(path)? } catch { _ => return cuts }
+    let .Some(open) = (try open_file(path)).ok() else { return cuts }
+    let (fd, stat) = move open
     defer std.sys.Fs.close_quiet(move fd)
+    if id != .Some(id_of(stat)) { return cuts }
     let head = std.bytes.Bytes.new()
     let _ = std.sys.Fs.read_at(fd, 0, WINDOW, mut head) ?? 0
     if wide_encoding(head) || !logforge.engine.parse.can_split(head, parse) { return cuts }

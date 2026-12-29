@@ -6,6 +6,7 @@
 /// would observe the whole folder.
 namespace logforge
 
+@derive(Copy)
 struct WatchJob { json: bool, all: bool, every_ms: u64, seconds: Option<u64> }
 
 /// Seconds of one step when looking for bursts, and how long an entry waits for a continuation.

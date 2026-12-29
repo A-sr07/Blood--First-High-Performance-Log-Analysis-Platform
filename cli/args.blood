@@ -45,7 +45,7 @@ pub struct InputArgs {
     multiline: str
 }
 
-@derive(cli.Command)
+@derive(cli.Command, Copy)
 pub struct ScreenArgs {
     @cli.Command(value_name: "WHEN", section: "Output", default: "auto", help: "Use colour")
     color: std.sys.ColorMode

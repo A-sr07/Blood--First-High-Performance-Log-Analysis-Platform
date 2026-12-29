@@ -49,7 +49,8 @@ Run these in the repository root.
 | Run tests with optimisation | `blood test cli engine --release` | The same |
 | Lint | `blood lint` | `ok: 0 lint findings` |
 | Build | `mkdir -p build && blood build logforge.main -o build/logforge` | `ok: built logforge.main` |
-| Run | `./build/logforge version` | `LogForge 0.1.0` |
+| Run | `./build/logforge analyze samples/app.log` | A report that begins `13 entries` |
+| Check the built program | `tests/end_to_end.sh` | `0 failed` |
 | Build the developer tool | `blood build logforge.bench.main -o build/logforge-bench` | `ok: built logforge.bench.main` |
 | Analyse the samples | `./build/logforge-bench report samples/app.log` | JSON with `"entries": 13` |
 | Measure the engine | See [benchmarks](docs/BENCHMARKS.md) | One line with time and peak memory |

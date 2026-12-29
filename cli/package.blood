@@ -1,6 +1,6 @@
 Package {
     name: "logforge"
-    version: "0.2.0"
+    version: "0.1.0"
     entry: "logforge.main"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [

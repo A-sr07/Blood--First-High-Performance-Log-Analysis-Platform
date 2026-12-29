@@ -14,7 +14,7 @@ priv layer Story: std.sys.Signals needs { std.sys.Signals, std.sys.Signals.TestC
 }
 
 priv fn tell(step: u64) needs { std.sys.Fs, std.sys.Signals.TestControl, std.sys.Clock.TestControl } {
-    try { do_step(step)? } catch { _ => std.sys.Signals.Test.inject(.Int) }
+    try { do_step(step)? } catch { std.sys.IoError { .. } => std.sys.Signals.Test.inject(.Int), std.Malformed { .. } => std.sys.Signals.Test.inject(.Int) }
 }
 
 priv fn do_step(step: u64) needs { std.sys.Fs, std.sys.Signals.TestControl, std.sys.Clock.TestControl } fails { std.sys.IoError, std.Malformed } {

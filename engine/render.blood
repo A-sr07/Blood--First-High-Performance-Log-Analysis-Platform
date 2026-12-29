@@ -322,11 +322,20 @@ pub fn notes(r: logforge.engine.analyze.Report, run: Run) -> Vec<str> {
     out
 }
 
+/// How an entry is shown as text.
+@derive(Copy)
+pub struct RecordView {
+    /// Remove control characters, which must not reach a terminal.
+    pub terminal: bool
+    /// Put file and line in front.
+    pub position: bool
+}
+
 /// A record as it was written. With colour its severity stands out; for a terminal it is cleaned.
-pub fn push_record_text(mut out: std.bytes.Bytes, rec: logforge.engine.LogRecord, style: Style, terminal: bool, position: bool) {
-    if position { out.push_str(style.paint("${if terminal { one_line(rec.source) } else { rec.source.clone() }}:${rec.line}: ", .Dim)) }
+pub fn push_record_text(mut out: std.bytes.Bytes, rec: logforge.engine.LogRecord, style: Style, view: RecordView) {
+    if view.position { out.push_str(style.paint("${if view.terminal { one_line(rec.source) } else { rec.source.clone() }}:${rec.line}: ", .Dim)) }
     let raw = rec.raw()
-    if !terminal && !style.color {
+    if !view.terminal && !style.color {
         out.push_bytes(raw)
     } else if style.color && rec.label is .Some(l) && l.to <= raw.len() {
         out.push_str(clean(raw[..l.from]))

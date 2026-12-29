@@ -23,7 +23,10 @@ How to read the evidence:
 | Regex | `regex.Matcher.compile`, `regex.is_match`, `regex.find`, `regex.find_all`, `regex.Matcher.captures` | Tested, including a pattern that ruins backtracking engines |
 | Gzip | `std.compress.gzip.compress`, `decompress(input, max_out)`, `Decoder.push_bounded` | Tested, including an output limit and chunked decoding |
 | Command line | `@derive(cli.Command)`, `cli.parse_versioned`, `cli.help`, `cli.report` | Tested, `cli/` |
-| Parallel work | `std.tasks.PoolTasks`, `par_map`, `all`, `scope`, `std.sync.Channel` | Tested |
+| Parallel work | `std.tasks.PoolTasks`, `run_workers`, `par_map`, `all`, `scope`, `std.sync.Channel` | Tested, `ingest/parallel.blood` |
+| Ctrl+C and termination | `std.sys.Signals.open`, `try_recv`, `wait` | Tested, `tests/end_to_end.sh`. Usable only on the thread that opened it |
+| Replacing a file as a whole | `std.sys.AtomicFile` | Tested |
+| HTML escaping | `html.escape_text` | Tested, `engine/render_tests.blood` |
 | Tests | `test`, `std.Tape`, `std.sys.MemFs`, `std.sys.Stdio.Capture`, `std.r#test.TempDir` | Tested |
 
 ## Partially supported
@@ -34,7 +37,7 @@ How to read the evidence:
 | HTTP through `http` | `@derive(http.Api)`, `http.App`, `http.call`, `http.BoundServer`. JSON, 404 and 405 tested in memory | No multipart parser was found in the source. Request bodies are buffered, with a 1 MiB default limit (`Config.max_body`) |
 | Live events | `http.Outcome.Sse`, `http.SseHub.Memory`, `http.Ticker`. Tested over a real local socket | Not in the basic `http.App` interface; needs `http.Exchange` |
 | Timestamps through `std.time` | `parse_rfc3339`, `format_rfc3339`. Tested | No parser for Apache, syslog or comma-fraction formats (tested: refused). LogForge must write these |
-| Following a growing file | `std.sys.Fs.read_some` continues after the end. Tested | `FdLineReader` stays at the end of the file. Tested |
+| Following a growing file | `std.sys.Fs.read_some` and `read_at` continue after the end. Tested, and used by `watch` | `FdLineReader` stays at the end of the file. Tested |
 | File change events through `watch` | `watch.Watch.open`, `attach`, `next_batch`. Tested | `next_batch` needs `std.os.Libc`, so the package that uses it must declare `ffi` |
 | Benchmarks and profiles | `blood bench`, `blood profile --alloc`. Both ran | `blood bench` functions cannot use files or other services. CPU counters were not available in the container |
 | Editors | Syntax highlighting for VS Code; `blood lsp` reported a type error in a live check | The VS Code extension does not start `blood lsp`. Completion and rename are missing |
@@ -73,7 +76,7 @@ This was one run on a 4-core cloud machine with the file already in memory, and 
 
 | Package | Capabilities |
 |---|---|
-| `regex`, `csv` | None |
+| `regex`, `csv`, `html` | None |
 | `sql` | `Clock` |
 | `sql.sqlite` | `Clock`, `Fs`, `Stdio` |
 | `http` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |

@@ -17,6 +17,7 @@ pub struct RecordArgs {
     raw_cells: bool
 }
 
+@derive(Copy)
 enum RecordFormat { Text, Json, JsonLines, Csv }
 
 /// Writes entries in one format.
@@ -37,7 +38,7 @@ fn RecordWriter.begin(mut w: RecordWriter) {
 
 fn RecordWriter.add(mut w: RecordWriter, rec: logforge.engine.LogRecord) {
     match w.format {
-        .Text => logforge.engine.render.push_record_text(mut w.text, rec, w.screen.style, w.screen.terminal, w.position)
+        .Text => logforge.engine.render.push_record_text(mut w.text, rec, w.screen.style, logforge.engine.render.RecordView { terminal: w.screen.terminal, position: w.position })
         .JsonLines => logforge.engine.export.push_record_json(mut w.text, rec)
         .Json => {
             if w.count > 0 { w.text.push_byte(',') }
@@ -156,4 +157,6 @@ fn read_stdin(mut chunk: std.bytes.Bytes) -> logforge.ingest.Chunk needs { std.s
 
 fn was_interrupted(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { ((try std.sys.Signals.try_recv(w)).ok() ?? .None) is .Some(_) }
 
-fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
+fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    try { std.sys.Signals.close(move w)? } catch { std.sys.IoError { kind, .. } => complain("signals: ${std.sys.IoKind.message(kind)}") }
+}

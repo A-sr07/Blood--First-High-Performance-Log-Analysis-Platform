@@ -141,20 +141,24 @@ fn Screen.remark(s: Screen, text: str) needs { std.sys.Stdio } { if !s.quiet { s
 fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("logforge: ${logforge.engine.render.one_line(text)}") }
 
 /// One line on standard error that is drawn over itself.
+@derive(Copy)
 struct Meter { screen: Screen, start: u64, shown: bool, next: u64 }
 
 fn Meter.new(screen: Screen) -> Meter needs { std.sys.Clock } { Meter { screen, start: std.sys.Clock.now(), shown: false, next: 0 } }
 
+/// Returns whether the text could be written. A closed standard error only ends the progress line.
+fn draw_err(text: str) -> bool needs { std.sys.Stdio } { (try std.sys.Stdio.write_err_bytes(text)) is .Ok(_) }
+
 fn Meter.draw(mut m: Meter, text: str) needs { std.sys.Stdio } {
     if !m.screen.live { return }
     let line = logforge.engine.render.shorten(text, 78)
-    let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K$line")
+    m.screen.live = draw_err("\r\u{1b}[2K$line")
     m.shown = true
 }
 
 /// Removes the line, so that other output does not mix with it.
 fn Meter.clear(mut m: Meter) needs { std.sys.Stdio } {
-    if m.shown { let _ = try std.sys.Stdio.write_err_bytes("\r\u{1b}[2K") }
+    if m.shown { m.screen.live = draw_err("\r\u{1b}[2K") }
     m.shown = false
 }
 

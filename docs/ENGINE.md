@@ -9,11 +9,22 @@ The engine turns bytes into records, selects records and summarises them. The co
 ```blood
 let filter = logforge.engine.filter.FilterSpec { min_severity: .Some(.Warn), services: ["billing"] }.compile()?
 let options = logforge.engine.analyze.AnalyzeOptions { key: logforge.ingest.random_key()? }
-let result = logforge.ingest.analyze_files(["app.log"], logforge.engine.parse.ParseOptions {}, filter, move options)?
+let (result, _) = logforge.ingest.analyze(["app.log"], logforge.engine.parse.ParseOptions {}, filter, options, logforge.ingest.RunOptions {}, { _ => true })?
 let text = logforge.engine.export.report_json(result.report)
 ```
 
-To handle records one at a time, use `logforge.ingest.read_file`. To handle input that is not a file, such as an upload, use `logforge.engine.parse.Parser` directly: `begin`, `feed` each chunk, call `next` until it returns false, then `finish` and call `next` again.
+| To | Use |
+|---|---|
+| Analyse files on several threads | `ingest.analyze`. Its last argument receives progress and returns false to stop |
+| The same, but stop on a signal | `ingest.prepare`, then `Plan.run_here` or `Plan.run_workers` |
+| Analyse files on the calling thread, without `Tasks` | `ingest.analyze_files` |
+| Analyse input that is not a file | `ingest.analyze_stream` |
+| Handle records one at a time | `ingest.read_file`, or `ingest.Source` to stop early |
+| Follow a growing file | `ingest.Tail`: call `poll` at an interval |
+| Parse bytes from anywhere | `engine.parse.Parser`: `begin`, `feed` each chunk, call `next` until it returns false, then `finish` and call `next` again |
+| Combine analyses | `Analyzer.merge`, in input order and with the same options |
+| Compare two analyses | `engine.analyze.compare` |
+| Show a report | `engine.render.report_text`, `report_html`, or `engine.export` |
 
 A parser fills the same `LogRecord` every time. Clone what you keep.
 
@@ -77,6 +88,16 @@ A number after words such as `HTTP`, `status` or `code` is kept, so different st
 
 Names are not recognised as variable: `login failed for ana` and `login failed for bob` are two groups unless you add a rule.
 
+`similar_percent` also joins groups whose words mostly agree, position by position. It is 0, which means off, by default.
+
+A group has `every_seconds`, the average time between its errors, and a `trend` between the halves of the period. `repeated_error_count` counts groups with at least three errors.
+
+## Anomalies
+
+`engine.anomaly.Detector` receives one count per step and compares it with the average and standard deviation of the last 20. It needs five steps of history, and a count must be at least five to be high. The spread is never taken as less than the square root of the average, because independent events vary by that much.
+
+The report lists bursts of errors, overall and for each frequent group, and unusually high or low numbers of entries. These rules find sudden changes. They do not learn, and they do not know weekends or nights.
+
 ## Limits
 
 | Limit | Default | When reached |
@@ -87,5 +108,6 @@ Names are not recognised as variable: `login failed for ana` and `login failed f
 | Services | 10,000 | `complete` is false |
 | Distinct entries remembered for duplicates | 1,048,576 | `duplicates_complete` is false |
 | Timeline steps | 1,000 | Steps become longer |
+| Threads | 64 | More are not started |
 
 Not supported: UTF-16 (refused with an error), JSON objects spread over several lines, and timestamps with month names in other languages.

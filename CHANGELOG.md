@@ -4,6 +4,12 @@
 
 ### Added
 
+- Commands `analyze`, `search`, `filter`, `stats`, `export`, `watch` and `compare`, with filters, colour, progress and clean interruption.
+- Analysis on several threads, with the same result as on one.
+- Following of growing files through rotation, truncation and read errors.
+- Unusual periods, trends, repeated errors, custom grouping rules and joining of similar messages.
+- Text and HTML reports, and protection of CSV cells from spreadsheet formulas.
+- An end-to-end check of the built program.
 - Processing engine: a structured record, streaming text, JSON and CSV parsers, severity and timestamp recognition, search, composable filters, error grouping, statistics, and JSON and CSV export.
 - `logforge.ingest`, which streams one or more files through the engine and reports unreadable ones.
 - `logforge.bench`, a developer tool that makes invented logs, measures the engine and prints reports.
