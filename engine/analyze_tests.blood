@@ -115,3 +115,45 @@ test "the order of entries never changes the totals" (seed: u64, mut t: std.Tape
     assert a.severities == b.severities && a.duplicates == b.duplicates
     for i in 0..a.error_groups.len() { assert a.error_groups[i].template == b.error_groups[i].template }
 }
+
+/// Errors at the times `at`, in seconds, through an analysis with these options.
+priv fn errors_at(at: Vec<i64>, move opts: AnalyzeOptions) -> Report fails { logforge.engine.group.BadRule } {
+    let a = Analyzer.new(move opts)?
+    let rec = logforge.engine.LogRecord.new()
+    for s in at {
+        let p = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+        p.begin("x.log")
+        p.feed("${std.time.format_rfc3339(std.time.Timestamp { ns: s * 1_000_000_000 })} ERROR [api] it broke\n")
+        p.finish()
+        while p.next(mut rec) { a.add(rec) }
+    }
+    a.report()
+}
+
+test "an interval that shares no multiple with the usual lengths" {
+    // More than 1,000 seconds with errors, so that the group's own series has steps of 5 seconds.
+    let at: Vec<i64> = []
+    for i in 0..1_500i64 { at.push(1_767_322_800 + i * 2) }
+    for (chosen, compared) in [(11u64, 55u64), (7, 35), (3_601, 18_005), (90, 90), (45, 45), (1, 10)] {
+        let r = errors_at(at, AnalyzeOptions { interval_seconds: chosen, ..options() })?
+        assert r.anomaly_interval_seconds == compared
+        assert r.interval_seconds == if chosen == 1 { 5 } else { chosen }
+    }
+}
+
+test "any interval, time and number of steps works" (seed: u64, mut t: std.Tape) {
+    let spread = [10u64, 100_000, 50_000_000, 9_000_000_000][t.pick(4)]
+    let at: Vec<i64> = []
+    for _ in 0..t.pick(40) { at.push(t.pick(spread).to_i64() - (spread / 2).to_i64()) }
+    let chosen = if t.pick(8) == 0 { std.u64.MAX } else { t.pick([20u64, 5_000, 31_536_001][t.pick(3)]) }
+    let r = errors_at(at, AnalyzeOptions { interval_seconds: chosen, max_steps: t.pick(30), max_span: t.pick(30), ..options() })?
+    let sum: u64 = 0
+    for s in r.timeline { sum += s.errors }
+    assert sum == at.len() && r.errors == at.len()
+    assert at.is_empty() == (r.anomaly_interval_seconds == 0)
+}
+
+test "times on both sides of 1970 never share a step" {
+    let r = errors_at([-1, 0, 1], AnalyzeOptions { max_steps: 1, max_span: 1, ..options() })?
+    assert r.timeline.len() == 2 && r.timeline[0].errors == 1 && r.timeline[1].errors == 2
+}

@@ -55,6 +55,15 @@ test "rules are configurable" {
     assert out.to_str()? == "order <order> item 7"
 }
 
+test "custom rules never cut a character in two" {
+    for pattern in ["[^a-z ]", "x.", ".x", "\\W"] {
+        let z = Normalizer.compile(GroupingRules { custom: [CustomRule { pattern: pattern.clone(), placeholder: "*" }] })?
+        let out = std.bytes.Bytes.new()
+        z.template("x€x über €x x€", mut out)
+        let _ = std.text.from_utf8_slice(out)?
+    }
+}
+
 test "bad custom rules are refused" {
     for p in ["(", "x*"] {
         assert (try Normalizer.compile(GroupingRules { custom: [CustomRule { pattern: p.clone(), placeholder: "" }] })).is_err()
@@ -65,6 +74,11 @@ test "long messages are cut between characters" {
     let t = template("é".repeat(2_000))?
     assert t.len() <= 512 && t.len() > 500
     assert !t.contains("\u{FFFD}")
+    // The input is cut too, at four times the length. Digits make the template shorter than that.
+    for lead in ["", "a", "ab", "abc"] {
+        let t = template("$lead${"1".repeat(2_040)}${"€".repeat(20)}")?
+        assert !t.contains("\u{FFFD}")
+    }
 }
 
 test "categories" {
@@ -75,6 +89,10 @@ test "categories" {
         ("Out Of Memory", .Memory)
         ("the room is empty", .Other)
         ("Invalid token supplied", .Authentication)
+        ("SyntaxError: Unexpected token < in JSON at position 0", .InvalidInput)
+        ("java.lang.StackOverflowError", .Crash)
+        ("java.io.FileNotFoundException: app.yml", .NotFound)
+        ("java.lang.IllegalArgumentException: count", .InvalidInput)
         ("No such file", .NotFound)
         ("", .Other)
     ]

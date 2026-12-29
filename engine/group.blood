@@ -70,8 +70,7 @@ pub fn headline(message: [u8]) -> [u8] {
 pub fn Normalizer.template(mut z: Normalizer, message: [u8], mut out: std.bytes.Bytes) {
     out.clear()
     let text = headline(message)
-    let limit = z.rules.max_bytes * 4
-    let part = if text.len() > limit { text[..limit] } else { text }
+    let part = text[..boundary(text, z.rules.max_bytes.saturating_mul(4))]
     if z.custom.is_empty() {
         replace_values(part, z.rules, mut out)
     } else {
@@ -90,11 +89,15 @@ pub fn Normalizer.template(mut z: Normalizer, message: [u8], mut out: std.bytes.
         }
         replace_values(z.input, z.rules, mut out)
     }
-    if out.len() > z.rules.max_bytes {
-        let to = z.rules.max_bytes
-        while to > 0 && (out.byte(to) & 0xc0) == 0x80 { to -= 1 }
-        out.truncate(to)
-    }
+    out.truncate(boundary(out, z.rules.max_bytes))
+}
+
+/// The end of the last character that ends at or before `most`.
+priv fn boundary(d: [u8], most: u64) -> u64 {
+    if d.len() <= most { return d.len() }
+    let to = most
+    while to > 0 && (d[to] & 0xc0) == 0x80 { to -= 1 }
+    to
 }
 
 @inline
@@ -308,7 +311,9 @@ pub fn Category.parse(name: str) -> Option<Category> {
 }
 
 /// The first clue that matches decides the category, so specific causes come before general ones.
-priv const CLUES: [(str, Category); 75] = [
+priv const CLUES: [(str, Category); 80] = [
+    // These have a word of another category in them.
+    ("unexpected token", .InvalidInput), ("syntaxerror", .InvalidInput), ("filenotfound", .NotFound),
     ("timeout", .Timeout), ("timed out", .Timeout), ("time out", .Timeout), ("deadline exceeded", .Timeout),
     ("out of memory", .Memory), ("outofmemory", .Memory), ("oom", .Memory), ("cannot allocate", .Memory), ("heap space", .Memory),
     ("no space left", .Storage), ("disk", .Storage), ("i/o error", .Storage), ("read-only file system", .Storage), ("too many open files", .Storage),
@@ -317,9 +322,9 @@ priv const CLUES: [(str, Category); 75] = [
     ("database", .Database), ("sql", .Database), ("deadlock", .Database), ("query", .Database), ("transaction", .Database), ("postgres", .Database), ("mysql", .Database), ("sqlite", .Database), ("mongodb", .Database), ("redis", .Database), ("duplicate key", .Database),
     ("connection", .Network), ("connect", .Network), ("network", .Network), ("socket", .Network), ("dns", .Network), ("unreachable", .Network), ("econnrefused", .Network), ("econnreset", .Network), ("broken pipe", .Network), ("host", .Network), ("upstream", .Network),
     ("configuration", .Configuration), ("config", .Configuration), ("environment variable", .Configuration), ("misconfigured", .Configuration), ("unknown option", .Configuration),
-    ("nullpointer", .Crash), ("null pointer", .Crash), ("segmentation fault", .Crash), ("panic", .Crash), ("stack overflow", .Crash), ("core dumped", .Crash), ("undefined is not", .Crash), ("assertion", .Crash),
-    ("not found", .NotFound), ("no such", .NotFound), ("does not exist", .NotFound), ("missing", .NotFound), ("enoent", .NotFound),
-    ("invalid", .InvalidInput), ("parse", .InvalidInput), ("malformed", .InvalidInput), ("syntax", .InvalidInput), ("unexpected token", .InvalidInput), ("validation", .InvalidInput), ("illegal argument", .InvalidInput), ("bad request", .InvalidInput),
+    ("nullpointer", .Crash), ("null pointer", .Crash), ("segmentation fault", .Crash), ("panic", .Crash), ("stack overflow", .Crash), ("stackoverflow", .Crash), ("core dumped", .Crash), ("undefined is not", .Crash), ("assertion", .Crash),
+    ("not found", .NotFound), ("notfound", .NotFound), ("no such", .NotFound), ("does not exist", .NotFound), ("missing", .NotFound), ("enoent", .NotFound),
+    ("invalid", .InvalidInput), ("parse", .InvalidInput), ("malformed", .InvalidInput), ("syntax", .InvalidInput), ("validation", .InvalidInput), ("illegal argument", .InvalidInput), ("illegalargument", .InvalidInput), ("bad request", .InvalidInput),
 ]
 
 /// Classifies the headline of a message by its words.

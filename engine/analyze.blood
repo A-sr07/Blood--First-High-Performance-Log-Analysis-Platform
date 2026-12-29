@@ -9,9 +9,11 @@ pub struct AnalyzeOptions {
     pub key: std.crypto.SipKey
     /// Entries in each ranking.
     pub top: u64 = 10
-    /// Length of a timeline step in seconds. 0 chooses the shortest one that fits `max_steps`.
+    /// Length of a timeline step in seconds, at most [[MAX_INTERVAL]]. 0 chooses the shortest one
+    /// that fits `max_steps`.
     pub interval_seconds: u64 = 0
-    /// Most timeline steps kept. Steps are merged into longer ones when there would be more.
+    /// Most timeline steps kept. Steps are merged into longer ones when there would be more. A log
+    /// with times before and after 1970 always has two.
     pub max_steps: u64 = 1_000
     /// For charts: most steps from the first to the last one in the report, also counting those
     /// without entries, which `max_steps` does not. 0 sets no such limit. Anomalies do not change.
@@ -27,6 +29,9 @@ pub struct AnalyzeOptions {
     /// How anomalies are judged.
     pub anomalies: logforge.engine.anomaly.Rules = logforge.engine.anomaly.Rules {}
 }
+
+/// Longest timeline step in seconds that can be chosen, which is 365 days.
+pub const MAX_INTERVAL: u64 = 31_536_000
 
 /// Errors of one group from `step` until `step` plus the analyzer's `series_interval`.
 @derive(Copy)
@@ -131,7 +136,7 @@ pub struct Analyzer {
 
 pub fn Analyzer.new(move opts: AnalyzeOptions) -> Analyzer fails { logforge.engine.group.BadRule } {
     let normalizer = logforge.engine.group.Normalizer.compile(copy_rules(opts.grouping))?
-    let interval = if opts.interval_seconds == 0 { 1 } else { opts.interval_seconds.to_i64() }
+    let interval = std.num.clamp(opts.interval_seconds, 1, MAX_INTERVAL).to_i64()
     let key = opts.key
     Analyzer {
         opts: move opts
@@ -229,7 +234,7 @@ priv fn Analyzer.add_step(mut a: Analyzer, t: std.time.Timestamp, severity: logf
     counts[i].add(severity)
     a.last_step = (step, i)
     let limit = if a.opts.max_steps == 0 { 1 } else { a.opts.max_steps }
-    while a.steps.len() > limit { a.coarsen(longer(a.interval)) }
+    while a.steps.len() > limit && a.interval < ALL_TIME { a.coarsen(longer(a.interval)) }
 }
 
 /// The index of a step, which is added when it is new.
@@ -242,10 +247,27 @@ priv fn step_index(mut steps: std.SecureMap<i64, Counts>, step: i64) -> u64 {
 /// Each one is a multiple of those before it, so merging never splits a step.
 priv const LENGTHS: [i64; 14] = [1, 5, 10, 30, 60, 300, 600, 1_800, 3_600, 21_600, 86_400, 604_800, 2_419_200, 31_449_600]
 
+/// Longer than all the time that timestamps can hold. Steps of this length are not merged further:
+/// 1970 begins a step of every length, so times on both sides of it never share one.
+priv const ALL_TIME: i64 = 34_359_738_368
+
 /// The next longer length that `interval` divides.
 priv fn longer(interval: i64) -> i64 {
     for l in LENGTHS { if l > interval && l % interval == 0 { return l } }
     interval * 2
+}
+
+/// The shortest length that both lengths divide. The product cannot overflow: `a` is at most
+/// [[MAX_INTERVAL]] or about twice the time that timestamps can span, and `b` is one of [[LENGTHS]].
+priv fn common_multiple(a: i64, b: i64) -> i64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    a / x * b
 }
 
 /// The same steps merged into longer ones of `next` seconds.
@@ -420,7 +442,7 @@ pub fn Analyzer.merge(mut a: Analyzer, move b: Analyzer, lines_before: u64) {
         k += 1
     }
     a.last_step = (0, std.u64.MAX)
-    while a.steps.len() > std.num.max(a.opts.max_steps, 1) { a.coarsen(longer(a.interval)) }
+    while a.steps.len() > std.num.max(a.opts.max_steps, 1) && a.interval < ALL_TIME { a.coarsen(longer(a.interval)) }
 
     a.duplicates += b.duplicates
     a.seen_full = a.seen_full || b.seen_full
@@ -708,9 +730,10 @@ priv fn Analyzer.anomalies(a: Analyzer, groups: [Group], by_errors: Vec<u64>) ->
     if a.first is .None || a.last is .None { return (0, move out) }
     let first = floor_div((a.first ?? std.time.Timestamp { ns: 0 }).ns, logforge.engine.timestamp.NS)
     let last = floor_div((a.last ?? std.time.Timestamp { ns: 0 }).ns, logforge.engine.timestamp.NS)
-    let length = std.num.max(a.interval, a.series_interval)
-    // One of the two may be a length the caller chose that does not divide the other.
-    while length % a.interval != 0 || length % a.series_interval != 0 || (last - first) / length >= ANOMALY_STEPS { length = longer(length) }
+    // The caller can choose a length that neither divides the other nor is divided by it. Steps
+    // that divide neither would hold more of one series now and then, which looks like a burst.
+    let length = common_multiple(a.interval, a.series_interval)
+    while (last - first) / length >= ANOMALY_STEPS { length = longer(length) }
     let start = floor_div(first, length)
     let n = (floor_div(last, length) - start + 1).to_u64()
     let entries = Vec.filled<u64>(n, 0)
@@ -838,7 +861,7 @@ priv fn Analyzer.report_interval(a: Analyzer) -> i64 {
         first = std.num.min(first, step)
         last = std.num.max(last, step)
     }
-    while (floor_div(last, length) - floor_div(first, length)).to_u64() >= a.opts.max_span { length = longer(length) }
+    while (floor_div(last, length) - floor_div(first, length)).to_u64() >= a.opts.max_span && length < ALL_TIME { length = longer(length) }
     length
 }
 
