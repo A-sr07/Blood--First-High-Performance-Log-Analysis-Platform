@@ -1,0 +1,94 @@
+/// A report as one HTML file that needs no network, script or other file.
+namespace logforge.engine.render
+
+priv const CSS: str = """
+    :root { color-scheme: light dark; --ink: #1c2024; --soft: #60646c; --line: #d9d9e0; --page: #fcfcfd; --bad: #c62a2f; --warn: #946800; --bar: #3e63dd; }
+    @media (prefers-color-scheme: dark) { :root { --ink: #edeef0; --soft: #b0b4ba; --line: #363a3f; --page: #111113; --bad: #ff9592; --warn: #ffca16; --bar: #849dff; } }
+    body { margin: 0 auto; max-width: 70rem; padding: 2rem 1rem; background: var(--page); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+    h1 { font-size: 1.5rem; margin: 0; } h2 { font-size: 1.1rem; margin: 2rem 0 .5rem; }
+    p { margin: .25rem 0; } .soft { color: var(--soft); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+    .wide { overflow-x: auto; } table { border-collapse: collapse; width: 100%; }
+    th, td { border-bottom: 1px solid var(--line); padding: .35rem .75rem .35rem 0; text-align: left; vertical-align: top; }
+    th { color: var(--soft); font-weight: 500; white-space: nowrap; } .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .t { white-space: nowrap; font-variant-numeric: tabular-nums; } code { font: 13px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; }
+    .bar { min-width: 8rem; width: 40%; } .bar i { display: block; height: .7rem; margin-top: .4rem; background: var(--bar); } .bar i.bad { background: var(--bad); }
+    """
+
+/// Escaped text from the log or from LogForge.
+priv fn safe(text: str) -> str { html.escape_text(one_line(text)) }
+
+/// A table cell, which must already be escaped.
+priv struct Cell { class: str, inner: str }
+
+priv fn text_cell(text: str) -> Cell { Cell { class: "", inner: safe(text) } }
+priv fn code_cell(text: str) -> Cell { Cell { class: "", inner: "<code>${safe(text)}</code>" } }
+priv fn time_cell(text: str) -> Cell { Cell { class: "t", inner: safe(moment(text)) } }
+priv fn number_cell(n: u64) -> Cell { Cell { class: "n", inner: number(n) } }
+priv fn bad_cell(n: u64) -> Cell { Cell { class: if n > 0 { "n bad" } else { "n" }, inner: number(n) } }
+priv fn bar_cell(part: u64, most: u64, bad: bool) -> Cell {
+    let share = if most == 0 { 0.0 } else { part.to_f64() * 100.0 / most.to_f64() }
+    Cell { class: "bar", inner: "<i${if bad { " class=\"bad\"" } else { "" }} style=\"width:${std.text.fmt_f64_fixed(share, 1)}%\"></i>" }
+}
+
+/// `heads` that start with `>` are aligned to the right.
+priv fn table(title: str, heads: Vec<str>, rows: Vec<Vec<Cell>>, mut out: str) {
+    if rows.is_empty() { return }
+    out.push("<h2>${safe(title)}</h2>\n<div class=\"wide\"><table>\n<thead><tr>")
+    for h in heads { if h.starts_with(">") { out.push("<th scope=\"col\" class=\"n\">${safe(h[1..])}</th>") } else { out.push("<th scope=\"col\">${safe(h)}</th>") } }
+    out.push("</tr></thead>\n<tbody>\n")
+    for r in rows {
+        out.push("<tr>")
+        for c in r { if c.class.is_empty() { out.push("<td>${c.inner}</td>") } else { out.push("<td class=\"${c.class}\">${c.inner}</td>") } }
+        out.push("</tr>\n")
+    }
+    out.push("</tbody>\n</table></div>\n")
+}
+
+/// A full report. The page forbids scripts and outside content, so a hostile log cannot add any.
+pub fn report_html(r: logforge.engine.analyze.Report, run: Run) -> str {
+    let out: str = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">\n<title>LogForge report</title>\n<style>\n"
+    out.push(CSS)
+    out.push("</style>\n</head>\n<body>\n<h1>LogForge report</h1>\n")
+    if r.first_event is .Some(a) && r.last_event is .Some(b) { out.push("<p class=\"soft\">${safe(moment(a))} to ${safe(moment(b))} UTC</p>\n") }
+    out.push("<p>${plural_entries(r.entries)}, <span class=\"bad\">${plural(r.errors, "error")}</span> (${percent(r.errors, r.entries)}), <span class=\"warn\">${plural(r.warnings, "warning")}</span></p>\n")
+    for n in notes(r, run) { out.push("<p class=\"soft\">${safe(n)}</p>\n") }
+
+    let most: u64 = 0
+    for s in r.severities { most = std.num.max(most, s.entries) }
+    let severities: Vec<Vec<Cell>> = []
+    for s in r.severities {
+        let bad = s.severity == "ERROR" || s.severity == "FATAL"
+        if s.entries > 0 { severities.push([text_cell(s.severity), number_cell(s.entries), Cell { class: "n", inner: percent(s.entries, r.entries) }, bar_cell(s.entries, most, bad)]) }
+    }
+    table("Severity", ["Level", ">Entries", ">Share", ""], severities, mut out)
+
+    let groups: Vec<Vec<Cell>> = []
+    for g in r.error_groups {
+        groups.push([number_cell(g.errors), text_cell(g.trend ?? "-"), text_cell(g.category), time_cell(g.first ?? "-"), time_cell(g.last ?? "-"), code_cell(g.template)])
+    }
+    table("Most frequent errors (${number(r.error_groups.len())} of ${plural(r.error_group_count, "group")})", [">Errors", "Trend", "Category", "First (UTC)", "Last (UTC)", "Message"], groups, mut out)
+
+    let anomalies: Vec<Vec<Cell>> = []
+    for a in r.anomalies {
+        anomalies.push([time_cell(a.start), time_cell(a.end), text_cell(a.kind.replace("_", " ")), number_cell(a.count), number_cell(a.extreme), Cell { class: "n", inner: std.text.fmt_f64_fixed(a.usual, 1) }, if a.template is .Some(x) { code_cell(x) } else { text_cell("whole log") }])
+    }
+    table("Anomalies", ["Start (UTC)", "End (UTC)", "What", ">Count", ">Most extreme step", ">Usual step", "Where"], anomalies, mut out)
+    if !r.anomalies.is_empty() { out.push("<p class=\"soft\">Each step of ${duration(r.anomaly_interval_seconds.to_f64())} is compared with the average and standard deviation of the ordinary steps before it.</p>\n") }
+
+    let services: Vec<Vec<Cell>> = []
+    for s in r.services { services.push([text_cell(s.service), number_cell(s.entries), bad_cell(s.errors), Cell { class: "n", inner: percent(s.errors, s.entries) }]) }
+    table("Services (${number(r.services.len())} of ${number(r.service_count)})", ["Service", ">Entries", ">Errors", ">Error rate"], services, mut out)
+
+    let steps = condensed(r.timeline, 60)
+    let peak: u64 = 0
+    for s in steps { peak = std.num.max(peak, s.entries) }
+    let activity: Vec<Vec<Cell>> = []
+    for s in steps { activity.push([time_cell(s.start), number_cell(s.entries), bad_cell(s.errors), bar_cell(s.entries, peak, false)]) }
+    table("Activity", ["From (UTC)", ">Entries", ">Errors", ""], activity, mut out)
+
+    let files: Vec<Vec<Cell>> = []
+    for f in run.files { files.push([text_cell(f.path), number_cell(f.entries)]) }
+    table("Files", ["File", ">Entries"], files, mut out)
+    out.push("<p class=\"soft\">Written by LogForge ${logforge.engine.VERSION}.</p>\n</body>\n</html>\n")
+    out
+}

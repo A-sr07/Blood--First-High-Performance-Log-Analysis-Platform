@@ -253,3 +253,25 @@ pub fn analyze(paths: [str], parse: logforge.engine.parse.ParseOptions, filter: 
     }
     combine(paths, move whole, move parts, start)
 }
+
+/// Analyses input that is not a file, on the calling thread. See [[read_stream]].
+pub fn analyze_stream(name: str, parse: logforge.engine.parse.ParseOptions, filter: logforge.engine.filter.Condition, options: logforge.engine.analyze.AnalyzeOptions, read: (mut std.bytes.Bytes) -> Chunk) -> (Analysis, logforge.engine.analyze.Analyzer) needs { std.sys.Clock } fails { logforge.engine.group.BadRule } {
+    let start = std.sys.Clock.now()
+    let parser = logforge.engine.parse.Parser.new(parse.clone())
+    let analyzer = logforge.engine.analyze.Analyzer.new(options.clone())?
+    let stopped = false
+    let error: Option<str> = .None
+    try {
+        read_stream(name, mut parser, { rec =>
+            if filter.matches(rec) { analyzer.add(rec) }
+            true
+        }, { mut chunk =>
+            let c = read(mut chunk)
+            if c is .Stop { stopped = true }
+            c
+        })?
+    } catch { e => error = .Some(e.message()) }
+    let stats = parser.stats()
+    let piece = PieceResult { file: 0, info: .None, entries: stats.entries, lines: stats.lines, error: move error }
+    combine([name.clone()], PartResult { analyzer: move analyzer, stats, pieces: [move piece], stopped }, [], start)
+}

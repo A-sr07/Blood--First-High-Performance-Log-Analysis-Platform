@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "csv", source: .Blood }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "html", source: .Blood }
     ]
 }

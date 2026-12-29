@@ -108,6 +108,41 @@ priv fn read_piece(path: str, piece: Piece, mut parser: logforge.engine.parse.Pa
     info
 }
 
+/// What a stream had to offer. See [[read_stream]].
+@derive(Eq, Show)
+pub enum Chunk {
+    /// Something was added; there may be more.
+    More
+    End
+    /// Nothing more is wanted.
+    Stop
+    Failed { reason: str }
+}
+
+/// Reads input that is not a file, such as standard input. `read` adds the next chunk to an empty
+/// buffer. Reading stops without a failure when `each` returns false.
+pub fn read_stream(name: str, mut parser: logforge.engine.parse.Parser, each: logforge.engine.LogRecord -> bool, read: (mut std.bytes.Bytes) -> Chunk) fails { FileError } {
+    parser.begin(name)
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let rec = logforge.engine.LogRecord.new()
+    let first = true
+    loop {
+        chunk.clear()
+        match read(mut chunk) {
+            .More => ()
+            .End => break
+            .Stop => return
+            .Failed(reason) => fail FileError.Io { path: name.clone(), reason: reason.clone() }
+        }
+        if first && wide_encoding(chunk) { fail FileError.Encoding { path: name.clone() } }
+        first = false
+        parser.feed(chunk)
+        while parser.next(mut rec) { if !each(rec) { return } }
+    }
+    parser.finish()
+    while parser.next(mut rec) { if !each(rec) { return } }
+}
+
 /// A UTF-16 or UTF-32 byte order mark.
 priv fn wide_encoding(d: [u8]) -> bool {
     std.bytes.starts_with(d, b"\xff\xfe") || std.bytes.starts_with(d, b"\xfe\xff") || std.bytes.starts_with(d, b"\x00\x00\xfe\xff")
@@ -153,3 +188,10 @@ pub fn analyze_files(paths: [str], move parse: logforge.engine.parse.ParseOption
 
 /// A random key for [[logforge.engine.analyze.AnalyzeOptions]].
 pub fn random_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os.Errno } { std.crypto.SipKey.random()? }
+
+/// How the analysis came about, for the reports in `logforge.engine.render`.
+pub fn Analysis.run(a: Analysis) -> logforge.engine.render.Run {
+    let files: Vec<logforge.engine.render.RunFile> = []
+    for f in a.files { files.push(logforge.engine.render.RunFile { path: f.path.clone(), entries: f.entries, error: f.error.clone() }) }
+    logforge.engine.render.Run { files: move files, input: a.input, elapsed_ms: a.elapsed_ms, interrupted: a.interrupted }
+}

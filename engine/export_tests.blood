@@ -28,7 +28,7 @@ test "a number from text with leading zeros stays text" {
 test "a record exports as CSV and reads back the same" {
     let out = std.bytes.Bytes.new()
     push_csv_header(mut out)
-    push_record_csv(mut out, record("2026-01-02T03:04:05Z ERROR [api] a, \"b\"\n  at c")?)
+    push_record_csv(mut out, record("2026-01-02T03:04:05Z ERROR [api] a, \"b\"\n  at c")?, .Exact)
     let back = record(out.to_str()?)?
     assert back.format is .Csv && back.problem is .None
     assert back.message_text() == "a, \"b\"\n  at c"
@@ -40,7 +40,7 @@ test "a report exports as JSON that decodes to the same report" {
     a.add(record("2026-01-02T03:04:05Z ERROR [api] a, \"b\" 7")?)
     let r = a.report()
     assert std.json.decode<logforge.engine.analyze.Report>(report_json(r))? == r
-    let rows = error_groups_csv(r)
+    let rows = error_groups_csv(r, .Guarded)
     assert rows.lines().len() == 2 && rows.contains("\"a, <text> <n>\"")
 }
 

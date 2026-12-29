@@ -305,3 +305,10 @@ pub fn parse_time_of_day(text: str) -> i64 fails { BadBound } {
     if clock_at(d, 0, false) is .Some(c) && c.end == d.len() { return c.ns }
     fail BadBound { text: text.clone() }
 }
+
+/// Seconds east of UTC for `Z`, `UTC`, `+05:30`, `+0530` or `+05`.
+pub fn parse_offset(text: str) -> i64 fails { BadBound } {
+    let z = zone_at(text, 0, 0)
+    if text.is_empty() || z.end != text.len() || text.starts_with(" ") { fail BadBound { text: text.clone() } }
+    z.offset
+}

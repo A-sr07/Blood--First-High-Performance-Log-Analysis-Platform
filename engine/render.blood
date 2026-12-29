@@ -1,0 +1,372 @@
+/// Draws reports and records as plain text, with or without colour.
+///
+/// Logs are untrusted. Everything taken from them passes through [[clean]] before it reaches a
+/// terminal, because control sequences could move the cursor, change the title or hide text.
+namespace logforge.engine.render
+
+@derive(Copy, Eq, Show)
+pub struct Style {
+    pub color: bool = false
+    /// Columns of the terminal. Messages in tables are shortened to fit.
+    pub width: u64 = 100
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Bold, Dim, Red, BoldRed, Yellow, Green, Cyan }
+
+priv fn Ink.code(i: Ink) -> str {
+    match i {
+        .Plain => "0"
+        .Bold => "1"
+        .Dim => "2"
+        .Red => "31"
+        .BoldRed => "1;31"
+        .Yellow => "33"
+        .Green => "32"
+        .Cyan => "36"
+    }
+}
+
+pub fn Style.paint(s: Style, text: str, ink: Ink) -> str {
+    if !s.color || ink is .Plain { return text.clone() }
+    "\u{1b}[${ink.code()}m$text\u{1b}[0m"
+}
+
+/// The colour of a severity, from its normalised name.
+pub fn severity_ink(name: str) -> Ink {
+    match name {
+        "FATAL" => .BoldRed
+        "ERROR" => .Red
+        "WARN" => .Yellow
+        "NOTICE" => .Green
+        "INFO" => .Cyan
+        _ => .Dim
+    }
+}
+
+/// Characters that could change what a terminal shows around them: controls, and the marks that
+/// reverse the direction of text.
+priv fn is_unsafe(c: u32) -> bool {
+    c < 32 || c >= 127 && c < 160 || c >= 0x202a && c <= 0x202e || c >= 0x2066 && c <= 0x2069 || c == 0x200e || c == 0x200f
+}
+
+/// Replaces unsafe characters by a visible code such as `\x1b`. Line breaks and tabs stay.
+pub fn clean(text: [u8]) -> str {
+    let source = std.text.from_utf8_lossy(text)
+    let bad = false
+    for c in source.chars() { if is_unsafe(c) { bad = true } }
+    if !bad { return source }
+    let out: str = ""
+    for c in source.chars() {
+        if c == '\n' || c == '\t' || !is_unsafe(c) {
+            std.text.push_scalar(mut out, c)
+        } else if c < 256 {
+            out.push("\\x${std.text.fmt_hex_u64(c.to_u64(), 2)}")
+        } else {
+            out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 4)}}")
+        }
+    }
+    out
+}
+
+/// [[clean]] text on one line.
+pub fn one_line(text: [u8]) -> str { clean(text).replace("\n", " ").replace("\t", " ") }
+
+/// Shortens text to `width` columns, ending in `...` when something was cut.
+pub fn shorten(text: str, width: u64) -> str {
+    if std.text.str_width(text) <= width { return text.clone() }
+    let room = if width > 3 { width - 3 } else { 0 }
+    let out: str = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        let one: str = ""
+        std.text.push_scalar(mut one, c)
+        used += std.text.str_width(one)
+        if used > room { break }
+        out.push(one)
+    }
+    out.push("...")
+    out
+}
+
+/// A whole number with separators, such as `1,234,567`.
+pub fn number(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// A size such as `12.3 MB`, in powers of 1,000.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1_000 { return "$bytes B" }
+    let x = bytes.to_f64() / 1_000.0
+    for unit in ["KB", "MB", "GB"] {
+        if x < 999.95 { return "${std.text.fmt_f64_fixed(x, 1)} $unit" }
+        x = x / 1_000.0
+    }
+    "${std.text.fmt_f64_fixed(x, 1)} TB"
+}
+
+/// A share such as `12.3%`.
+pub fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "0.0%" }
+    "${std.text.fmt_f64_fixed(part.to_f64() * 100.0 / whole.to_f64(), 1)}%"
+}
+
+/// A length of time such as `45 s`, `3 min` or `2.5 h`.
+pub fn duration(seconds: f64) -> str {
+    let (x, unit): (f64, str) = if seconds < 120.0 { (seconds, "s") } else if seconds < 7_200.0 { (seconds / 60.0, "min") } else if seconds < 172_800.0 { (seconds / 3_600.0, "h") } else { (seconds / 86_400.0, "days") }
+    let text: str = ""
+    std.text.push_f64_trimmed(mut text, x, 1)
+    "$text $unit"
+}
+
+/// `2026-01-02T03:04:05.678Z` as `2026-01-02 03:04:05`.
+pub fn moment(time: str) -> str {
+    let short: str = if time.len() >= 19 { time[..19].clone() } else { time.clone() }
+    short.replace("T", " ")
+}
+
+/// `error` or `errors`.
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${number(n)} ${one}s" } }
+priv fn plural_entries(n: u64) -> str { if n == 1 { "1 entry" } else { "${number(n)} entries" } }
+
+/// A table whose last column takes the rest of the line.
+pub struct Table {
+    priv heads: Vec<str>
+    priv rows: Vec<Vec<(str, Ink)>>
+}
+
+/// `heads` that start with `>` are aligned to the right.
+pub fn Table.new(move heads: Vec<str>) -> Table { Table { heads: move heads, rows: [] } }
+pub fn Table.row(mut t: Table, move cells: Vec<(str, Ink)>) { t.rows.push(move cells) }
+pub fn Table.is_empty(t: Table) -> bool { t.rows.is_empty() }
+
+pub fn Table.draw(t: Table, style: Style, mut out: str) {
+    let columns = t.heads.len()
+    let widths: Vec<u64> = []
+    for c in 0..columns {
+        let w = std.text.str_width(t.heads[c].replace(">", ""))
+        for r in t.rows { w = std.num.max(w, std.text.str_width(r[c].0)) }
+        widths.push(w)
+    }
+    let used: u64 = 2
+    for c in 0..columns - 1 { used += widths[c] + 2 }
+    // Even a narrow terminal shows the start of a message.
+    let last = std.num.max(if style.width > used { style.width - used } else { 0 }, 20)
+    let head: Vec<(str, Ink)> = []
+    for h in t.heads { head.push((h.replace(">", ""), .Dim)) }
+    draw_row(head, t.heads, widths, last, style, mut out)
+    for r in t.rows { draw_row(r, t.heads, widths, last, style, mut out) }
+}
+
+priv fn draw_row(cells: Vec<(str, Ink)>, heads: Vec<str>, widths: Vec<u64>, last: u64, style: Style, mut out: str) {
+    out.push(" ")
+    for c in 0..cells.len() {
+        out.push(" ")
+        let end = c + 1 == cells.len()
+        let right = heads[c].starts_with(">")
+        let text = if end && !right { shorten(cells[c].0, last) } else { cells[c].0.clone() }
+        let w = std.text.str_width(text)
+        let pad = " ".repeat(if widths[c] > w { widths[c] - w } else { 0 })
+        if right { out.push(pad) }
+        out.push(style.paint(text, cells[c].1))
+        if !right && !end { out.push(pad) }
+        if !end { out.push(" ") }
+    }
+    out.push("\n")
+}
+
+/// A bar of up to `width` marks. Anything above zero gets at least one.
+priv fn bar(part: u64, most: u64, width: u64) -> str {
+    if part == 0 || most == 0 { return "" }
+    "#".repeat(std.num.max((part.to_f64() / most.to_f64() * width.to_f64()).to_u64(), 1))
+}
+
+/// How a report came about.
+@derive(Eq, Show)
+pub struct Run {
+    pub files: Vec<RunFile>
+    pub input: logforge.engine.parse.ParseStats
+    pub elapsed_ms: u64
+    pub interrupted: bool
+}
+
+@derive(Eq, Show)
+pub struct RunFile { pub path: str, pub entries: u64, pub error: Option<str> }
+
+/// Which parts of a report to show.
+@derive(Copy, Eq, Show)
+pub enum Detail {
+    /// Counts, severities, services and activity over time.
+    Statistics
+    /// Also error groups, anomalies and keywords.
+    Full
+}
+
+priv fn heading(style: Style, text: str, mut out: str) { out.push("\n${style.paint(text, .Bold)}\n") }
+
+/// A report for people.
+pub fn report_text(r: logforge.engine.analyze.Report, run: Run, detail: Detail, style: Style) -> str {
+    let out: str = ""
+    let entries = plural_entries(r.entries)
+    out.push(style.paint(entries, .Bold))
+    out.push(", ${style.paint(plural(r.errors, "error"), if r.errors > 0 { .Red } else { .Plain })} (${percent(r.errors, r.entries)}), ${style.paint(plural(r.warnings, "warning"), if r.warnings > 0 { .Yellow } else { .Plain })}\n")
+    if r.first_event is .Some(a) && r.last_event is .Some(b) { out.push("${moment(a)} to ${moment(b)} UTC\n") }
+    if run.files.len() > 1 {
+        let t = Table.new([">Entries", "File"])
+        for f in run.files { t.row([(number(f.entries), .Plain), (one_line(f.path), if f.error is .Some(_) { .Red } else { .Plain })]) }
+        heading(style, "Files", mut out)
+        t.draw(style, mut out)
+    }
+
+    let most: u64 = 0
+    for s in r.severities { most = std.num.max(most, s.entries) }
+    let severities = Table.new(["Level", ">Entries", ">Share", ""])
+    for s in r.severities {
+        if s.entries > 0 {
+            severities.row([(s.severity.clone(), severity_ink(s.severity)), (number(s.entries), .Plain), (percent(s.entries, r.entries), .Plain), (bar(s.entries, most, 30), severity_ink(s.severity))])
+        }
+    }
+    if !severities.is_empty() {
+        heading(style, "Severity", mut out)
+        severities.draw(style, mut out)
+    }
+
+    if detail is .Full {
+        if !r.error_groups.is_empty() {
+            heading(style, "Most frequent errors (${number(r.error_groups.len())} of ${plural(r.error_group_count, "group")})", mut out)
+            let t = Table.new([">Errors", "Trend", ">Every", "Category", "Message"])
+            for g in r.error_groups {
+                let trend = g.trend.clone() ?? "-"
+                let ink: Ink = if trend == "new" || trend == "rising" { .Red } else if trend == "stopped" || trend == "falling" { .Green } else { .Plain }
+                let every = if g.every_seconds is .Some(s) { duration(s) } else { "-" }
+                t.row([(number(g.errors), .Plain), (move trend, ink), (move every, .Plain), (g.category.clone(), .Plain), (one_line(g.template), .Plain)])
+            }
+            t.draw(style, mut out)
+        }
+        if !r.anomalies.is_empty() {
+            heading(style, "Anomalies (steps of ${duration(r.anomaly_interval_seconds.to_f64())} against the average of those before)", mut out)
+            let t = Table.new(["Start (UTC)", "What", ">Count", ">Highest", ">Usual", "Where"])
+            for a in r.anomalies {
+                let low = a.kind == "volume_drop"
+                t.row([(moment(a.start), .Plain), (a.kind.replace("_", " "), if low { .Yellow } else { .Red }), (number(a.count), .Plain), (if low { "-" } else { number(a.extreme) }, .Plain), (std.text.fmt_f64_fixed(a.usual, 1), .Plain), (if a.template is .Some(x) { one_line(x) } else { "whole log" }, .Plain)])
+            }
+            t.draw(style, mut out)
+        }
+    }
+
+    if !r.services.is_empty() {
+        heading(style, "Services (${number(r.services.len())} of ${number(r.service_count)})", mut out)
+        let t = Table.new([">Entries", ">Errors", ">Error rate", "Service"])
+        for s in r.services { t.row([(number(s.entries), .Plain), (number(s.errors), if s.errors > 0 { .Red } else { .Plain }), (percent(s.errors, s.entries), .Plain), (one_line(s.service), .Plain)]) }
+        t.draw(style, mut out)
+    }
+    let steps = condensed(r.timeline, 24)
+    if steps.len() > 1 {
+        heading(style, "Activity", mut out)
+        let peak: u64 = 0
+        for s in steps { peak = std.num.max(peak, s.entries) }
+        let t = Table.new(["From (UTC)", ">Entries", ">Errors", ""])
+        for s in steps { t.row([(moment(s.start), .Plain), (number(s.entries), .Plain), (number(s.errors), if s.errors > 0 { .Red } else { .Plain }), (bar(s.entries, peak, 30), .Cyan)]) }
+        t.draw(style, mut out)
+    }
+    if detail is .Full && !r.keywords.is_empty() {
+        heading(style, "Frequent words", mut out)
+        let words: Vec<str> = []
+        for k in r.keywords { words.push("${one_line(k.keyword)} (${number(k.entries)})") }
+        out.push("  ${std.text.join(words, ", ")}\n")
+    }
+    let notes = notes(r, run)
+    if !notes.is_empty() {
+        heading(style, "Notes", mut out)
+        for n in notes { out.push("  $n\n") }
+    }
+    out
+}
+
+/// Joins neighbouring steps so that at most `limit` remain. Quiet periods are not steps.
+pub fn condensed(steps: Vec<logforge.engine.analyze.TimelineStep>, limit: u64) -> Vec<logforge.engine.analyze.TimelineStep> {
+    let each = (steps.len() + limit - 1) / limit
+    let out: Vec<logforge.engine.analyze.TimelineStep> = []
+    for i in 0..steps.len() {
+        if i % each == 0 {
+            out.push(steps[i].clone())
+        } else {
+            let k = out.len() - 1
+            out[k].entries += steps[i].entries
+            out[k].errors += steps[i].errors
+            out[k].warnings += steps[i].warnings
+        }
+    }
+    out
+}
+
+/// What a reader should know before trusting the numbers.
+pub fn notes(r: logforge.engine.analyze.Report, run: Run) -> Vec<str> {
+    let out: Vec<str> = []
+    if run.interrupted { out.push("Stopped early, so this covers only the part that was read.") }
+    for f in run.files { if f.error is .Some(e) { out.push("Not read completely: ${one_line(e)}") } }
+    if r.duplicates > 0 { out.push("${plural_entries(r.duplicates)} repeated an earlier one exactly.") }
+    if r.undated > 0 { out.push("${plural_entries(r.undated)} had no readable timestamp and are missing from activity, trends and anomalies.") }
+    if run.input.malformed > 0 { out.push("${plural_entries(run.input.malformed)} did not fit the format and were read as text.") }
+    if run.input.invalid_utf8 > 0 { out.push("${plural_entries(run.input.invalid_utf8)} contained invalid UTF-8.") }
+    if run.input.truncated > 0 { out.push("${plural_entries(run.input.truncated)} exceeded the size limit and were cut.") }
+    if r.unrecognized_severities > 0 { out.push("${plural_entries(r.unrecognized_severities)} had a severity LogForge does not know.") }
+    if !r.complete { out.push("Too many different messages or services to count them all; ${plural_entries(r.ungrouped)} not grouped.") }
+    if !r.duplicates_complete { out.push("Too many different entries to remember, so some duplicates may be missed.") }
+    out
+}
+
+/// A record as it was written. With colour its severity stands out; for a terminal it is cleaned.
+pub fn push_record_text(mut out: std.bytes.Bytes, rec: logforge.engine.LogRecord, style: Style, terminal: bool, position: bool) {
+    if position { out.push_str(style.paint("${if terminal { one_line(rec.source) } else { rec.source.clone() }}:${rec.line}: ", .Dim)) }
+    let raw = rec.raw()
+    if !terminal && !style.color {
+        out.push_bytes(raw)
+    } else if style.color && rec.label is .Some(l) && l.to <= raw.len() {
+        out.push_str(clean(raw[..l.from]))
+        out.push_str(style.paint(clean(raw[l.from..l.to]), severity_ink(rec.severity.name())))
+        out.push_str(clean(raw[l.to..]))
+    } else {
+        out.push_str(clean(raw))
+    }
+    out.push_byte('\n')
+}
+
+/// A comparison for people.
+pub fn comparison_text(c: logforge.engine.analyze.Comparison, old: str, new: str, style: Style) -> str {
+    let out: str = ""
+    out.push("${style.paint("Before:", .Bold)} ${one_line(old)}\n${style.paint("After:", .Bold)}  ${one_line(new)}\n")
+    let ink: Ink = match c.error_change { "new" | "rising" => .Red, "falling" | "stopped" => .Green, _ => .Plain }
+    out.push("Error share: ${percent(c.errors.before, c.entries.before)} to ${percent(c.errors.after, c.entries.after)} (${style.paint(c.error_change, ink)})\n")
+    heading(style, "Counts", mut out)
+    let t = Table.new(["", ">Before", ">After"])
+    t.row([("Entries", .Plain), (number(c.entries.before), .Plain), (number(c.entries.after), .Plain)])
+    for s in c.severities { if s.before + s.after > 0 { t.row([(s.name.clone(), severity_ink(s.name)), (number(s.before), .Plain), (number(s.after), .Plain)]) } }
+    t.draw(style, mut out)
+    changes(style, "New errors", c.new_group_count, c.new_groups, .Red, mut out)
+    changes(style, "Errors that changed", c.changed_group_count, c.changed_groups, .Yellow, mut out)
+    changes(style, "Errors that stopped", c.gone_group_count, c.gone_groups, .Green, mut out)
+    if c.steady_group_count > 0 { out.push("\n${plural(c.steady_group_count, "error group")} occurred about as often as before.\n") }
+    if !c.services.is_empty() {
+        heading(style, "Services", mut out)
+        let s = Table.new([">Before", ">After", "Service"])
+        for x in c.services { s.row([(number(x.before), .Plain), (number(x.after), .Plain), (one_line(x.name), .Plain)]) }
+        s.draw(style, mut out)
+    }
+    if !c.complete { out.push("\nA log had too many different messages or services to count them all, so groups may be missing.\n") }
+    out
+}
+
+priv fn changes(style: Style, title: str, count: u64, groups: Vec<logforge.engine.analyze.GroupChange>, ink: Ink, mut out: str) {
+    if groups.is_empty() { return }
+    heading(style, "$title (${number(groups.len())} of ${number(count)})", mut out)
+    let t = Table.new([">Before", ">After", "Category", "Message"])
+    for g in groups { t.row([(number(g.before), .Plain), (number(g.after), ink), (g.category.clone(), .Plain), (one_line(g.template), .Plain)]) }
+    t.draw(style, mut out)
+}
