@@ -1,0 +1,99 @@
+namespace logforge.engine.analyze
+
+priv const KEY: [u8; 16] = b"0123456789abcdef"
+
+priv fn options() -> AnalyzeOptions { AnalyzeOptions { key: std.crypto.SipKey.from_bytes(KEY) } }
+
+priv fn analyze(text: str, move opts: AnalyzeOptions) -> Report fails { logforge.engine.group.BadRule } {
+    let a = Analyzer.new(move opts)?
+    for r in logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {}) { a.add(r) }
+    a.report()
+}
+
+priv const LOG: str = """
+    2026-01-02T03:00:00Z ERROR [api] Database connection failed for user 102
+    2026-01-02T03:00:01Z ERROR [api] Database connection failed for user 203
+    2026-01-02T03:00:02Z FATAL [billing] disk 3 is full
+    2026-01-02T03:00:02Z WARN [api] slow response
+    2026-01-02T02:59:59Z INFO [api] started
+    2026-01-02T03:00:00Z ERROR [api] Database connection failed for user 102
+    level=odd msg=strange
+    """
+
+test "counts, rates and range" {
+    let r = analyze(LOG, options())?
+    assert r.entries == 7 && r.errors == 4 && r.warnings == 1
+    assert r.error_rate > 0.571 && r.error_rate < 0.572
+    assert r.severities[0] == SeverityCount { severity: "FATAL", entries: 1 }
+    assert r.severities[1] == SeverityCount { severity: "ERROR", entries: 3 }
+    let total: u64 = 0
+    for s in r.severities { total += s.entries }
+    assert total == r.entries
+    assert r.unrecognized_severities == 1 && r.undated == 1
+    assert r.first_event == .Some("2026-01-02T02:59:59Z")
+    assert r.last_event == .Some("2026-01-02T03:00:02Z")
+    assert r.duplicates == 1 && r.complete && r.duplicates_complete
+}
+
+test "services and error groups are ranked" {
+    let r = analyze(LOG, options())?
+    assert r.service_count == 2
+    assert r.services[0] == ServiceCount { service: "api", entries: 5, errors: 3, warnings: 1 }
+    assert r.error_group_count == 2
+    let g = r.error_groups[0].clone()
+    assert g.template == "Database connection failed for user <n>"
+    assert g.errors == 3 && g.category == "database" && g.line == 1
+    assert g.first == .Some("2026-01-02T03:00:00Z") && g.last == .Some("2026-01-02T03:00:01Z")
+    assert r.error_groups[1].severity == "FATAL"
+}
+
+test "keywords leave out values and count entries" {
+    let r = analyze(LOG, options())?
+    assert r.keywords[0] == KeywordCount { keyword: "connection", entries: 3 }
+    for k in r.keywords { assert k.keyword != "102" && k.keyword != "for" }
+}
+
+test "the timeline is ordered and adds up" {
+    let r = analyze(LOG, options())?
+    assert r.interval_seconds == 1 && r.timeline.len() == 4
+    assert r.timeline[0].start == "2026-01-02T02:59:59Z"
+    assert r.timeline[1].entries == 2 && r.timeline[1].errors == 2
+}
+
+test "the timeline grows coarser instead of longer" {
+    let text = ""
+    for h in 0..10u64 { for m in 10..60u64 { text.push("2026-01-02T0$h:$m:00Z INFO x\n") } }
+    let r = analyze(text, AnalyzeOptions { max_steps: 19, ..options() })?
+    assert r.interval_seconds == 3_600 && r.timeline.len() == 10
+    for s in r.timeline { assert s.entries == 50 }
+}
+
+test "a chosen interval is used" {
+    let r = analyze(LOG, AnalyzeOptions { interval_seconds: 60, ..options() })?
+    assert r.interval_seconds == 60 && r.timeline.len() == 2
+}
+
+test "no entries give an empty report" {
+    let r = analyze("", options())?
+    assert r.entries == 0 && r.error_rate == 0.0
+    assert r.first_event == .None && r.timeline.is_empty() && r.error_groups.is_empty()
+}
+
+test "limits are reported instead of hidden" {
+    let text = ""
+    for w in ["one", "two", "three", "four"] { text.push("ERROR [svc-$w] $w broke\n") }
+    let r = analyze(text, AnalyzeOptions { max_groups: 2, max_services: 3, max_distinct: 1, ..options() })?
+    assert !r.complete && !r.duplicates_complete && r.ungrouped == 2
+    assert r.error_group_count == 2 && r.service_count == 3 && r.entries == 4
+}
+
+test "the order of entries never changes the totals" (seed: u64, mut t: std.Tape) {
+    let lines: Vec<str> = LOG.lines()
+    let shuffled: Vec<str> = []
+    while !lines.is_empty() { shuffled.push(lines.remove(t.pick(lines.len()))?) }
+    let a = analyze(LOG, AnalyzeOptions { max_steps: 2, ..options() })?
+    let b = analyze(std.text.join(shuffled, "\n"), AnalyzeOptions { max_steps: 2, ..options() })?
+    assert a.timeline == b.timeline && a.services == b.services && a.keywords == b.keywords
+    assert a.severities == b.severities && a.duplicates == b.duplicates
+    for i in 0..a.error_groups.len() { assert a.error_groups[i].template == b.error_groups[i].template }
+}

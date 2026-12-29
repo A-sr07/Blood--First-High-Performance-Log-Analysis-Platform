@@ -12,6 +12,7 @@
 # Local data: never commit real logs or databases
 *.log
 *.log.gz
+!/samples/*.log
 *.db
 *.db-wal
 *.db-shm

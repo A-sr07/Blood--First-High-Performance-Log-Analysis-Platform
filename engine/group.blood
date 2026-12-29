@@ -1,0 +1,343 @@
+/// Groups messages that differ only in values such as numbers, addresses and quoted names.
+///
+/// Grouping is deterministic: each variable part becomes a placeholder, and messages with the same
+/// result belong together. Nothing is learned from the data.
+namespace logforge.engine.group
+
+/// A pattern replaced before the built-in rules run.
+@derive(Eq, Show)
+pub struct CustomRule {
+    pub pattern: str
+    /// Written in place of each match, such as `<order>`.
+    pub placeholder: str
+}
+
+pub struct GroupingRules {
+    /// Replace quoted text with `<text>`.
+    pub quoted: bool = true
+    /// Replace addresses: `<url>`, `<email>` and `<ip>`.
+    pub addresses: bool = true
+    /// Replace UUIDs, hexadecimal values and long mixed identifiers with `<id>`.
+    pub identifiers: bool = true
+    /// Replace digits with `<n>`.
+    pub numbers: bool = true
+    /// A number directly after one of these words is kept, because it says which error it is.
+    pub keep_numbers_after: Vec<str> = ["http", "status", "code", "errno", "error", "signal", "sqlstate", "exit"]
+    pub custom: Vec<CustomRule> = []
+    /// Longest template kept.
+    pub max_bytes: u64 = 512
+}
+
+@derive(Eq, Show)
+pub struct BadRule { pub pattern: str, pub reason: str }
+
+priv struct Compiled { matcher: regex.Matcher, placeholder: str }
+
+/// Compiled rules and working storage.
+pub struct Normalizer {
+    priv rules: GroupingRules
+    priv custom: Vec<Compiled>
+    priv input: std.bytes.Bytes
+    priv other: std.bytes.Bytes
+}
+
+pub fn Normalizer.compile(move rules: GroupingRules) -> Normalizer fails { BadRule } {
+    let custom: Vec<Compiled> = []
+    for r in rules.custom {
+        let matcher = try { regex.Matcher.compile(r.pattern, regex.CompileOptions { budget: .Runtime })? } catch {
+            regex.Refused { why, .. } => fail BadRule { pattern: r.pattern.clone(), reason: why.clone() }
+        }
+        if regex.is_match(matcher, "") { fail BadRule { pattern: r.pattern.clone(), reason: "the pattern matches empty text" } }
+        custom.push(Compiled { matcher: move matcher, placeholder: r.placeholder.clone() })
+    }
+    Normalizer { rules: move rules, custom: move custom, input: std.bytes.Bytes.new(), other: std.bytes.Bytes.new() }
+}
+
+/// The part of a message that says what happened: its first line, or the last line of a Python
+/// traceback, whose first line is always the same.
+pub fn headline(message: [u8]) -> [u8] {
+    let n = message.len()
+    let first = std.bytes.find_byte(message, 0, n, '\n')
+    if first == n || !std.bytes.starts_with(message, "Traceback (most recent call last)") {
+        return std.bytes.trim_ascii(message[..first])
+    }
+    let last = n
+    while last > 0 && message[last - 1] != '\n' { last -= 1 }
+    std.bytes.trim_ascii(message[last..])
+}
+
+/// Writes the template of `message` to `out`, replacing what `out` held.
+pub fn Normalizer.template(mut z: Normalizer, message: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let text = headline(message)
+    let limit = z.rules.max_bytes * 4
+    let part = if text.len() > limit { text[..limit] } else { text }
+    if z.custom.is_empty() {
+        replace_values(part, z.rules, mut out)
+    } else {
+        z.input.clear()
+        z.input.push_bytes(part)
+        for c in z.custom {
+            z.other.clear()
+            let from: u64 = 0
+            for hit in regex.find_all_bytes(c.matcher, z.input).view_of() {
+                z.other.push_bytes(z.input.view_range(from, hit.lo))
+                z.other.push_str(c.placeholder)
+                from = hit.hi
+            }
+            z.other.push_bytes(z.input.view_range(from, z.input.len()))
+            std.mem.swap(mut z.input, mut z.other)
+        }
+        replace_values(z.input, z.rules, mut out)
+    }
+    if out.len() > z.rules.max_bytes {
+        let to = z.rules.max_bytes
+        while to > 0 && (out.byte(to) & 0xc0) == 0x80 { to -= 1 }
+        out.truncate(to)
+    }
+}
+
+@inline
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline
+priv fn letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+@inline
+priv fn word_byte(c: u8) -> bool { digit(c) || letter(c) }
+priv fn hex(c: u8) -> bool { digit(c) || (c | 32) >= 'a' && (c | 32) <= 'f' }
+@inline
+priv fn at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+/// End of a run of letters and digits.
+priv fn word_end(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && word_byte(d[i]) { i += 1 }
+    i
+}
+
+priv const UUID_PARTS: [u64; 5] = [8, 4, 4, 4, 12]
+
+priv fn uuid_end(d: [u8], from: u64) -> Option<u64> {
+    if from + 36 > d.len() { return .None }
+    let i = from
+    for size in UUID_PARTS {
+        if i > from {
+            if d[i] != '-' { return .None }
+            i += 1
+        }
+        for _ in 0..size {
+            if !hex(d[i]) { return .None }
+            i += 1
+        }
+    }
+    if word_byte(at(d, i)) { .None } else { .Some(i) }
+}
+
+/// The end of `1.2.3.4` or `1.2.3.4:80`.
+priv fn ip_end(d: [u8], from: u64) -> Option<u64> {
+    let i = from
+    for part in 0u64..4 {
+        if part > 0 {
+            if at(d, i) != '.' { return .None }
+            i += 1
+        }
+        let start = i
+        while digit(at(d, i)) { i += 1 }
+        if i == start || i - start > 3 { return .None }
+    }
+    if at(d, i) == ':' && digit(at(d, i + 1)) {
+        i += 1
+        while digit(at(d, i)) { i += 1 }
+    }
+    if word_byte(at(d, i)) { .None } else { .Some(i) }
+}
+
+/// The closing quote for the one at `from`, when it closes nearby and is not an apostrophe.
+priv fn quote_end(d: [u8], from: u64) -> Option<u64> {
+    let q = d[from]
+    if from > 0 && word_byte(d[from - 1]) { return .None }
+    let limit = if d.len() - from > 200 { from + 200 } else { d.len() }
+    let i = from + 1
+    while i < limit {
+        if d[i] == '\\' {
+            i += 1
+        } else if d[i] == q && !word_byte(at(d, i + 1)) {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// A long run of letters and digits that alternates like a generated key.
+priv fn generated(d: [u8]) -> bool {
+    if d.len() < 12 { return false }
+    let changes: u64 = 0
+    for i in 1..d.len() { if digit(d[i]) != digit(d[i - 1]) { changes += 1 } }
+    changes >= 4
+}
+
+priv fn replace_values(d: [u8], rules: GroupingRules, mut out: std.bytes.Bytes) {
+    let n = d.len()
+    let i: u64 = 0
+    // The last run of letters, which decides whether a number is kept.
+    let word_from: u64 = 0
+    let word_to: u64 = 0
+    while i < n {
+        let c = d[i]
+        if letter(c) || digit(c) {
+            let end = word_end(d, i)
+            let has_digit = false
+            for b in d[i..end] { if digit(b) { has_digit = true } }
+            if !has_digit {
+                if rules.addresses && at(d, end) == ':' && at(d, end + 1) == '/' && at(d, end + 2) == '/' {
+                    while end < n && !std.bytes.is_space(d[end]) && d[end] != '"' && d[end] != '\'' && d[end] != ')' && d[end] != ',' { end += 1 }
+                    out.push_str("<url>")
+                } else {
+                    out.push_bytes(d[i..end])
+                    word_from = i
+                    word_to = end
+                }
+                i = end
+            } else if rules.identifiers && uuid_end(d, i) is .Some(e) {
+                out.push_str("<id>")
+                i = e
+            } else if rules.addresses && digit(c) && ip_end(d, i) is .Some(e) {
+                out.push_str("<ip>")
+                i = e
+            } else {
+                i = replace_word(d, i, end, d[word_from..word_to], rules, mut out)
+            }
+        } else if (c == '"' || c == '\'') && rules.quoted && quote_end(d, i) is .Some(e) {
+            out.push_str("<text>")
+            i = e
+        } else if c == '@' && rules.addresses && i > 0 && word_byte(d[i - 1]) && word_byte(at(d, i + 1)) {
+            // Take back the local part of the address, which is already written.
+            let to = out.len()
+            while to > 0 && !std.bytes.is_space(out.byte(to - 1)) && !quote_or_bracket(out.byte(to - 1)) { to -= 1 }
+            out.truncate(to)
+            out.push_str("<email>")
+            i += 1
+            while word_byte(at(d, i)) || (at(d, i) == '.' || at(d, i) == '-') && word_byte(at(d, i + 1)) { i += 1 }
+        } else if std.bytes.is_space(c) {
+            if out.len() > 0 && out.byte(out.len() - 1) != ' ' { out.push_byte(' ') }
+            i += 1
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+}
+
+priv fn quote_or_bracket(c: u8) -> bool { c == '"' || c == '\'' || c == '(' || c == '[' || c == '=' || c == ':' || c == ',' }
+
+/// Writes a word that contains digits. Returns the offset after what was read.
+priv fn replace_word(d: [u8], from: u64, end: u64, previous: [u8], rules: GroupingRules, mut out: std.bytes.Bytes) -> u64 {
+    let word = d[from..end]
+    let all_digits = true
+    let all_hex = true
+    for b in word {
+        if !digit(b) { all_digits = false }
+        if !hex(b) { all_hex = false }
+    }
+    if rules.identifiers {
+        let prefixed = word.len() > 2 && word[0] == '0' && (word[1] | 32) == 'x'
+        if prefixed || !all_digits && all_hex && word.len() >= 8 || generated(word) {
+            out.push_str("<id>")
+            return end
+        }
+    }
+    if !rules.numbers || all_digits && kept(previous, rules) {
+        out.push_bytes(word)
+        return end
+    }
+    let i = from
+    while i < end {
+        if digit(d[i]) {
+            while i < end && digit(d[i]) { i += 1 }
+            // A decimal fraction is part of the number.
+            if i == end && at(d, i) == '.' && digit(at(d, i + 1)) {
+                i += 1
+                while digit(at(d, i)) { i += 1 }
+                out.push_str("<n>")
+                return i
+            }
+            out.push_str("<n>")
+        } else {
+            out.push_byte(d[i])
+            i += 1
+        }
+    }
+    end
+}
+
+priv fn kept(previous: [u8], rules: GroupingRules) -> bool {
+    for w in rules.keep_numbers_after {
+        if w.len() == previous.len() && std.bytes.eq_ignore_ascii_case(previous, 0, previous.len(), w) { return true }
+    }
+    false
+}
+
+/// A broad cause, chosen from words in the message.
+@derive(Copy, Eq, Show)
+pub enum Category { Timeout, Database, Network, Authentication, Permission, Memory, Storage, Configuration, InvalidInput, NotFound, Crash, Other }
+
+pub const CATEGORIES: [Category; 12] = [.Timeout, .Database, .Network, .Authentication, .Permission, .Memory, .Storage, .Configuration, .InvalidInput, .NotFound, .Crash, .Other]
+
+pub fn Category.name(c: Category) -> str {
+    match c {
+        .Timeout => "timeout"
+        .Database => "database"
+        .Network => "network"
+        .Authentication => "authentication"
+        .Permission => "permission"
+        .Memory => "memory"
+        .Storage => "storage"
+        .Configuration => "configuration"
+        .InvalidInput => "invalid_input"
+        .NotFound => "not_found"
+        .Crash => "crash"
+        .Other => "other"
+    }
+}
+
+/// Reads a category name in any letter case.
+pub fn Category.parse(name: str) -> Option<Category> {
+    let lower = std.text.ascii_lower_str(name)
+    for c in CATEGORIES { if c.name() == lower { return .Some(c) } }
+    .None
+}
+
+/// The first clue that matches decides the category, so specific causes come before general ones.
+priv const CLUES: [(str, Category); 75] = [
+    ("timeout", .Timeout), ("timed out", .Timeout), ("time out", .Timeout), ("deadline exceeded", .Timeout),
+    ("out of memory", .Memory), ("outofmemory", .Memory), ("oom", .Memory), ("cannot allocate", .Memory), ("heap space", .Memory),
+    ("no space left", .Storage), ("disk", .Storage), ("i/o error", .Storage), ("read-only file system", .Storage), ("too many open files", .Storage),
+    ("authentication", .Authentication), ("unauthorized", .Authentication), ("unauthenticated", .Authentication), ("login", .Authentication), ("password", .Authentication), ("credential", .Authentication), ("token", .Authentication), ("certificate", .Authentication),
+    ("permission", .Permission), ("forbidden", .Permission), ("access denied", .Permission), ("not permitted", .Permission), ("accessdenied", .Permission),
+    ("database", .Database), ("sql", .Database), ("deadlock", .Database), ("query", .Database), ("transaction", .Database), ("postgres", .Database), ("mysql", .Database), ("sqlite", .Database), ("mongodb", .Database), ("redis", .Database), ("duplicate key", .Database),
+    ("connection", .Network), ("connect", .Network), ("network", .Network), ("socket", .Network), ("dns", .Network), ("unreachable", .Network), ("econnrefused", .Network), ("econnreset", .Network), ("broken pipe", .Network), ("host", .Network), ("upstream", .Network),
+    ("configuration", .Configuration), ("config", .Configuration), ("environment variable", .Configuration), ("misconfigured", .Configuration), ("unknown option", .Configuration),
+    ("nullpointer", .Crash), ("null pointer", .Crash), ("segmentation fault", .Crash), ("panic", .Crash), ("stack overflow", .Crash), ("core dumped", .Crash), ("undefined is not", .Crash), ("assertion", .Crash),
+    ("not found", .NotFound), ("no such", .NotFound), ("does not exist", .NotFound), ("missing", .NotFound), ("enoent", .NotFound),
+    ("invalid", .InvalidInput), ("parse", .InvalidInput), ("malformed", .InvalidInput), ("syntax", .InvalidInput), ("unexpected token", .InvalidInput), ("validation", .InvalidInput), ("illegal argument", .InvalidInput), ("bad request", .InvalidInput),
+]
+
+/// Classifies the headline of a message by its words.
+pub fn categorize(message: [u8]) -> Category {
+    let text = headline(message)
+    let lower: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for b in text { lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    for clue in CLUES { if has_word(text, lower, clue.0) { return clue.1 } }
+    .Other
+}
+
+/// Whether `w` begins a word, including a word inside a name such as `SocketTimeoutException`.
+priv fn has_word(text: [u8], lower: [u8], w: [u8]) -> bool {
+    let from: u64 = 0
+    loop {
+        let i = std.bytes.find(lower, from, lower.len(), w)
+        if i >= lower.len() { return false }
+        if i == 0 || !letter(text[i - 1]) || text[i] >= 'A' && text[i] <= 'Z' { return true }
+        from = i + 1
+    }
+}

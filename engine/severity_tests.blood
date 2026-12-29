@@ -1,0 +1,27 @@
+namespace logforge.engine
+
+test "names are normalised in any letter case" {
+    let cases: Vec<(str, Severity)> = [
+        ("TRACE", .Trace), ("debug", .Debug), ("Info", .Info), ("NOTICE", .Notice), ("WARN", .Warn), ("warning", .Warn)
+        ("ERROR", .Error), ("err", .Error), ("SEVERE", .Error), ("FATAL", .Fatal), ("Critical", .Fatal), ("emerg", .Fatal)
+    ]
+    for c in cases { std.test.assert_eq(c.0, Severity.parse(c.0), Option.Some(c.1)) }
+}
+
+test "unknown names are not severities" {
+    for t in ["", "x", "erro", "errors", "informationally", "☃☃", "I"] { std.test.assert_eq(t, Severity.parse(t) is .None, true) }
+}
+
+test "numbers and letters are read only from a severity field" {
+    assert Severity.parse_field("3") == .Some(.Error)
+    assert Severity.parse_field("50") == .Some(.Error)
+    assert Severity.parse_field("W") == .Some(.Warn)
+    assert Severity.parse_field("9") == .None && Severity.parse_field("70") == .None
+}
+
+test "ranks round trip and order severities" {
+    for i in 0..SEVERITY_COUNT { assert Severity.from_rank(i).rank() == i }
+    assert Severity.from_rank(99) is .Unknown
+    assert Severity.Fatal.is_error() && Severity.Error.is_error() && !Severity.Warn.is_error()
+    assert Severity.Warn.cmp(Severity.Error) is .Less
+}

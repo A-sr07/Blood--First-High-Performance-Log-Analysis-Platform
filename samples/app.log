@@ -1,0 +1,18 @@
+2026-01-02T08:00:00.120Z INFO [api] [req-1001] Server started on port 8080
+2026-01-02T08:00:03.450Z DEBUG [api] [req-1002] Cache warmed with 512 entries
+2026-01-02T08:00:09.800Z WARNING [billing] [req-1003] Slow response from upstream: 1840ms
+2026-01-02T08:01:12.031Z ERROR [api] [req-1004] Database connection failed for user 102
+2026-01-02T08:01:12.904Z ERROR [api] [req-1005] Database connection failed for user 203
+2026-01-02T08:01:14.377Z ERROR [api] [req-1006] Database connection failed for user 309
+2026-01-02T08:01:20.000Z CRITICAL [billing] [req-1007] NullPointerException while charging order 7781
+  at shop.billing.Charge.run(Charge.java:88)
+  at shop.billing.Main.main(Main.java:12)
+Caused by: java.lang.IllegalStateException: no customer
+  at shop.billing.Customer.load(Customer.java:41)
+
+2026-01-02T08:02:00.000Z NOTICE [auth] Réseau rétabli, 接続が回復しました
+2026-01-02T08:02:01.000Z VERBOSITY5 [auth] This level is not known
+ERROR This entry has no timestamp
+2026-01-02T08:02:05.000Z ERROR [auth] [req-1008] HTTP 401 for client 10.0.0.7: invalid token
+2026-01-02T08:02:05.000Z ERROR [auth] [req-1008] HTTP 401 for client 10.0.0.7: invalid token
+2026-01-02T08:02:09.000Z INFO [auth] Session refreshed user=ana region=eu-west

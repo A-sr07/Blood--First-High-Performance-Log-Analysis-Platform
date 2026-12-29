@@ -300,7 +300,7 @@ priv const REQUEST_PREFIXES: [str; 6] = ["req-", "req_", "request-", "trace-", "
 priv const THREAD_PREFIXES: [str; 8] = ["main", "thread", "worker", "pool-", "http-nio", "exec-", "pid", "tid"]
 
 priv fn has_prefix(text: [u8], prefix: str) -> bool {
-    text.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
+    text.len() >= prefix.len() && (text[0] | 32) == prefix.byte(0) && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
 }
 
 priv fn request_like(text: [u8]) -> bool {

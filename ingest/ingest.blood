@@ -1,0 +1,134 @@
+/// Streams log files through the engine. A file is read in chunks and never held in memory.
+namespace logforge.ingest
+
+/// Bytes read at a time.
+pub const CHUNK_BYTES: u64 = 262_144
+
+/// Why a file could not be read.
+@derive(Eq, Show)
+pub enum FileError {
+    /// The system refused, for example because the file is missing or access is denied.
+    Io { path: str, reason: str }
+    /// A directory, pipe or device.
+    NotAFile { path: str }
+    /// UTF-16 or UTF-32 text. Convert it to UTF-8 first.
+    Encoding { path: str }
+}
+
+/// One line that explains the failure.
+pub fn FileError.message(e: FileError) -> str {
+    match e {
+        .Io { path, reason } => "$path: $reason"
+        .NotAFile(path) => "$path: not a regular file"
+        .Encoding(path) => "$path: UTF-16 and UTF-32 are not supported; convert the file to UTF-8"
+    }
+}
+
+/// What the system knows about a file.
+@derive(Eq, Show, std.Json)
+pub struct FileInfo {
+    pub path: str
+    pub bytes: u64
+    pub modified: str
+}
+
+priv fn io_error(path: str, e: std.sys.IoError) -> FileError {
+    FileError.Io { path: path.clone(), reason: std.sys.IoKind.message(e.kind) }
+}
+
+/// Reads one file through `parser` and passes each record to `each`. The record is only valid
+/// during the call; clone what must outlive it.
+///
+/// Timestamps without a year are resolved against the time the file was last modified.
+pub fn read_file(path: str, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context, each: logforge.engine.LogRecord -> ()) -> FileInfo needs { std.sys.Fs } fails { FileError } {
+    // Opening without blocking means a named pipe is refused below instead of waiting for a writer.
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => fail io_error(path, e) }
+    let result = try read_open(path, fd, mut parser, time, each)
+    try { std.sys.Fs.close(move fd)? } catch { e => fail io_error(path, e) }
+    result?
+}
+
+priv fn read_open(path: str, fd: std.os.Fd, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context, each: logforge.engine.LogRecord -> ()) -> FileInfo needs { std.sys.Fs } fails { FileError } {
+    let stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_error(path, e) }
+    if !(stat.kind is .File) { fail FileError.NotAFile { path: path.clone() } }
+    parser.begin(path)
+    parser.set_time_context(logforge.engine.timestamp.Context { offset_seconds: time.offset_seconds, reference: .Some(time.reference ?? stat.modified) })
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let rec = logforge.engine.LogRecord.new()
+    let first = true
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Fs.read_some_max(fd, mut chunk, CHUNK_BYTES)? } catch { e => fail io_error(path, e) }
+        if n == 0 { break }
+        if first && wide_encoding(chunk) { fail FileError.Encoding { path: path.clone() } }
+        first = false
+        parser.feed(chunk)
+        while parser.next(mut rec) { each(rec) }
+    }
+    parser.finish()
+    while parser.next(mut rec) { each(rec) }
+    FileInfo { path: path.clone(), bytes: stat.len, modified: std.time.format_rfc3339(stat.modified) }
+}
+
+/// A UTF-16 or UTF-32 byte order mark.
+priv fn wide_encoding(d: [u8]) -> bool {
+    std.bytes.starts_with(d, b"\xff\xfe") || std.bytes.starts_with(d, b"\xfe\xff") || std.bytes.starts_with(d, b"\x00\x00\xfe\xff")
+}
+
+/// The outcome for one of the files given to [[analyze_files]].
+@derive(Eq, Show, std.Json)
+pub struct FileOutcome {
+    pub path: str
+    pub info: Option<FileInfo>
+    /// Entries read, before filtering.
+    pub entries: u64
+    /// Set when the file could not be read, or not to its end.
+    pub error: Option<str>
+}
+
+/// A finished analysis of one or more files.
+@derive(Eq, Show, std.Json)
+pub struct Analysis {
+    pub files: Vec<FileOutcome>
+    pub failed_files: u64
+    /// What was read, before filtering.
+    pub input: logforge.engine.parse.ParseStats
+    pub elapsed_ms: u64
+    /// Statistics of the entries that passed the filter.
+    pub report: logforge.engine.analyze.Report
+}
+
+/// Reads files in order and analyses the records that match `filter`. A file that cannot be read
+/// is recorded in the result and does not stop the others.
+pub fn analyze_files(paths: [str], move parse: logforge.engine.parse.ParseOptions, filter: logforge.engine.filter.Condition, move options: logforge.engine.analyze.AnalyzeOptions) -> Analysis needs { std.sys.Fs, std.sys.Clock } fails { logforge.engine.group.BadRule } {
+    let start = std.sys.Clock.now()
+    let time = parse.time
+    let parser = logforge.engine.parse.Parser.new(move parse)
+    let analyzer = logforge.engine.analyze.Analyzer.new(move options)?
+    let files: Vec<FileOutcome> = []
+    let failed_files: u64 = 0
+    for path in paths {
+        let before = parser.stats().entries
+        let info: Option<FileInfo> = .None
+        let error: Option<str> = .None
+        try {
+            info = .Some(read_file(path, mut parser, time, { rec => if filter.matches(rec) { analyzer.add(rec) } })?)
+        } catch {
+            e => {
+                failed_files += 1
+                error = .Some(e.message())
+            }
+        }
+        files.push(FileOutcome { path: path.clone(), info: move info, entries: parser.stats().entries - before, error: move error })
+    }
+    Analysis {
+        files: move files
+        failed_files
+        input: parser.stats()
+        elapsed_ms: (std.sys.Clock.now() - start) / 1_000_000
+        report: analyzer.report()
+    }
+}
+
+/// A random key for [[logforge.engine.analyze.AnalyzeOptions]].
+pub fn random_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os.Errno } { std.crypto.SipKey.random()? }

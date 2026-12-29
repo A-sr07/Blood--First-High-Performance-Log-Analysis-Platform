@@ -71,7 +71,6 @@ pub struct Slot {
 }
 
 /// Collects the named fields of one entry and picks the preferred one for each part.
-@derive(Copy)
 pub struct Slots { pub items: [Slot; 6] }
 
 pub fn Slots.new() -> Slots {

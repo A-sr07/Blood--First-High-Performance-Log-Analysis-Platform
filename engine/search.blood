@@ -1,0 +1,132 @@
+/// Text search over records: exact, substring, word and regular-expression terms.
+namespace logforge.engine.search
+
+@derive(Copy, Eq, Show)
+pub enum Match {
+    /// The text occurs anywhere.
+    Contains
+    /// The text occurs as a whole word.
+    Word
+    /// The text is the complete message.
+    Exact
+    /// The text is a regular expression in the syntax of the `regex` package.
+    Regex
+}
+
+@derive(Eq, Show)
+pub struct Term {
+    pub text: str
+    pub kind: Match = .Contains
+    pub case_sensitive: bool = false
+}
+
+/// Which text a search reads.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    /// The message only.
+    Message
+    /// The original entry, and the message where decoding changed it.
+    Entry
+}
+
+/// A search. Every list may be empty; an empty search matches everything.
+pub struct SearchSpec {
+    /// All of these must match.
+    pub all: Vec<Term> = []
+    /// At least one of these must match.
+    pub any: Vec<Term> = []
+    /// None of these may match.
+    pub none: Vec<Term> = []
+    pub scope: Scope = .Entry
+}
+
+/// A search term that cannot be used.
+@derive(Eq, Show)
+pub struct BadTerm { pub text: str, pub reason: str }
+
+/// A compiled term. Plain case-sensitive text uses the byte search in `std`; everything else
+/// becomes a pattern for `regex`, whose matching time is linear in the input.
+priv enum Finder {
+    Bytes { needle: Vec<u8> }
+    Whole { needle: Vec<u8> }
+    /// `whole` patterns describe the complete message, so they never see the rest of the entry.
+    Pattern { matcher: regex.Matcher, whole: bool }
+}
+
+/// A compiled search. Build it once and use it for every record.
+pub struct Search {
+    priv all: Vec<Finder>
+    priv any: Vec<Finder>
+    priv none: Vec<Finder>
+    priv scope: Scope
+}
+
+priv fn literal(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if c < 128 && !(c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'z') && c != '_' && c > 32 { out.push("\\") }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+priv fn compile_term(t: Term) -> Finder fails { BadTerm } {
+    if t.text.is_empty() { fail BadTerm { text: "", reason: "the search text is empty" } }
+    if t.case_sensitive {
+        if t.kind is .Contains { return .Bytes(std.bytes.of_str(t.text)) }
+        if t.kind is .Exact { return .Whole(std.bytes.of_str(t.text)) }
+    }
+    let body = match t.kind {
+        .Contains | .Word => literal(t.text)
+        .Exact => "\\A${literal(t.text)}\\z"
+        .Regex => t.text.clone()
+    }
+    let pattern = if t.case_sensitive { move body } else { "(?i)$body" }
+    let options = regex.CompileOptions { word: t.kind is .Word, budget: .Runtime }
+    let matcher = try { regex.Matcher.compile(pattern, options)? } catch {
+        regex.Refused { why, .. } => fail BadTerm { text: t.text.clone(), reason: why.clone() }
+    }
+    .Pattern { matcher: move matcher, whole: t.kind is .Exact }
+}
+
+priv fn compile_terms(terms: Vec<Term>) -> Vec<Finder> fails { BadTerm } {
+    let out: Vec<Finder> = []
+    for t in terms { out.push(compile_term(t)?) }
+    out
+}
+
+pub fn Search.compile(spec: SearchSpec) -> Search fails { BadTerm } {
+    Search {
+        all: compile_terms(spec.all)?
+        any: compile_terms(spec.any)?
+        none: compile_terms(spec.none)?
+        scope: spec.scope
+    }
+}
+
+/// Whether the search selects every record.
+pub fn Search.is_empty(s: Search) -> bool { s.all.is_empty() && s.any.is_empty() && s.none.is_empty() }
+
+pub fn Search.matches(s: Search, rec: logforge.engine.LogRecord) -> bool {
+    for f in s.none { if hit(f, rec, s.scope) { return false } }
+    for f in s.all { if !hit(f, rec, s.scope) { return false } }
+    if s.any.is_empty() { return true }
+    for f in s.any { if hit(f, rec, s.scope) { return true } }
+    false
+}
+
+priv fn hit(f: Finder, rec: logforge.engine.LogRecord, scope: Scope) -> bool {
+    let message = rec.message_bytes()
+    let whole = f is .Whole(_) || f is .Pattern { whole: true, .. }
+    if whole || scope is .Message { return found(f, message) }
+    // A decoded message lies after the original entry, so the entry does not contain it.
+    found(f, rec.raw()) || rec.message.from >= rec.raw_len && found(f, message)
+}
+
+priv fn found(f: Finder, text: [u8]) -> bool {
+    match f {
+        .Bytes(needle) => std.bytes.find(text, 0, text.len(), needle) < text.len()
+        .Whole(needle) => std.bytes.eq(text, needle)
+        .Pattern { matcher, .. } => regex.is_match_bytes(matcher, text)
+    }
+}

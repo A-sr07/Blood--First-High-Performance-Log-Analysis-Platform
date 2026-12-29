@@ -1,0 +1,149 @@
+/// Conditions that select records. They combine freely, and the CLI, the API and tests share them.
+namespace logforge.engine.filter
+
+/// A test on one record. `All`, `Any` and `NoneOf` contain further conditions.
+pub enum Condition {
+    /// Every condition holds. An empty list always holds.
+    All { of: Vec<Condition> }
+    /// At least one condition holds. An empty list never holds.
+    Any { of: Vec<Condition> }
+    /// No condition holds.
+    NoneOf { of: Vec<Condition> }
+    MinSeverity { level: logforge.engine.Severity }
+    SeverityIn { levels: Vec<logforge.engine.Severity> }
+    /// At or after a moment. A record without a timestamp does not match.
+    From { time: std.time.Timestamp }
+    /// At or before a moment. A record without a timestamp does not match.
+    To { time: std.time.Timestamp }
+    /// A daily window, inclusive, in nanoseconds after midnight. It may pass midnight.
+    TimeOfDay { from: i64, to: i64, offset_seconds: i64 }
+    /// The source path or its file name matches a pattern, where `*` and `?` are wildcards.
+    Source { pattern: str }
+    /// The service has one of these names, in any letter case.
+    ServiceIn { names: Vec<str> }
+    RequestId { id: str }
+    CategoryIn { categories: Vec<logforge.engine.group.Category> }
+    Text { search: logforge.engine.search.Search }
+}
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// Whether `rec` meets the condition.
+pub fn Condition.matches(c: Condition, rec: logforge.engine.LogRecord) -> bool {
+    match c {
+        .All(of) => {
+            for x in of { if !x.matches(rec) { return false } }
+            true
+        }
+        .Any(of) => {
+            for x in of { if x.matches(rec) { return true } }
+            false
+        }
+        .NoneOf(of) => {
+            for x in of { if x.matches(rec) { return false } }
+            true
+        }
+        .MinSeverity(level) => rec.severity.rank() >= level.rank()
+        .SeverityIn(levels) => {
+            for l in levels { if l == rec.severity { return true } }
+            false
+        }
+        .From(time) => rec.timestamp is .Some(t) && t.ns >= time.ns
+        .To(time) => rec.timestamp is .Some(t) && t.ns <= time.ns
+        .TimeOfDay { from, to, offset_seconds } => {
+            let .Some(t) = rec.timestamp else { return false }
+            let shift = offset_seconds * logforge.engine.timestamp.NS
+            let of_day = ((t.ns % DAY_NS + shift) % DAY_NS + DAY_NS) % DAY_NS
+            if from <= to { of_day >= from && of_day <= to } else { of_day >= from || of_day <= to }
+        }
+        .Source(pattern) => source_matches(pattern, rec.source)
+        .ServiceIn(names) => {
+            let .Some(s) = rec.service else { return false }
+            let have = rec.bytes(s)
+            for n in names {
+                if n.len() == have.len() && std.bytes.eq_ignore_ascii_case(have, 0, have.len(), n) { return true }
+            }
+            false
+        }
+        .RequestId(id) => rec.request_id is .Some(_) && std.bytes.eq(rec.part(rec.request_id), id)
+        .CategoryIn(categories) => {
+            if !rec.is_error() { return false }
+            let have = logforge.engine.group.categorize(rec.message_bytes())
+            for k in categories { if k == have { return true } }
+            false
+        }
+        .Text(search) => search.matches(rec)
+    }
+}
+
+/// Matches a path, or its last part, against a pattern with `*` and `?`.
+pub fn source_matches(pattern: str, path: str) -> bool {
+    let p: [u8] = path
+    let name = p.len()
+    while name > 0 && p[name - 1] != '/' && p[name - 1] != '\\' { name -= 1 }
+    glob(pattern, p) || glob(pattern, p[name..])
+}
+
+/// `*` matches any bytes and `?` one byte. Backtracks only to the last `*`.
+priv fn glob(p: [u8], s: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while j < s.len() {
+        if i < p.len() && p[i] == '*' {
+            star = .Some(i)
+            resume = j
+            i += 1
+        } else if i < p.len() && (p[i] == '?' || p[i] == s[j]) {
+            i += 1
+            j += 1
+        } else if star is .Some(k) {
+            resume += 1
+            i = k + 1
+            j = resume
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+/// The filters a user can set. All that are set must hold.
+pub struct FilterSpec {
+    pub min_severity: Option<logforge.engine.Severity> = .None
+    pub severities: Vec<logforge.engine.Severity> = []
+    pub from: Option<std.time.Timestamp> = .None
+    pub to: Option<std.time.Timestamp> = .None
+    /// Daily window in nanoseconds after midnight; see [[logforge.engine.timestamp.parse_time_of_day]].
+    pub time_of_day: Option<(i64, i64)> = .None
+    /// Seconds east of UTC for `time_of_day`.
+    pub offset_seconds: i64 = 0
+    pub sources: Vec<str> = []
+    pub services: Vec<str> = []
+    pub request_id: Option<str> = .None
+    pub categories: Vec<logforge.engine.group.Category> = []
+    pub text: logforge.engine.search.SearchSpec = logforge.engine.search.SearchSpec {}
+}
+
+/// Compiles the filters, with the cheapest tests first.
+pub fn FilterSpec.compile(f: FilterSpec) -> Condition fails { logforge.engine.search.BadTerm } {
+    let of: Vec<Condition> = []
+    if f.min_severity is .Some(level) { of.push(.MinSeverity(level)) }
+    if !f.severities.is_empty() { of.push(.SeverityIn(f.severities.clone())) }
+    if f.from is .Some(t) { of.push(.From(t)) }
+    if f.to is .Some(t) { of.push(.To(t)) }
+    if f.time_of_day is .Some(w) { of.push(.TimeOfDay { from: w.0, to: w.1, offset_seconds: f.offset_seconds }) }
+    if !f.services.is_empty() { of.push(.ServiceIn(f.services.clone())) }
+    if f.request_id is .Some(id) { of.push(.RequestId(id.clone())) }
+    if !f.sources.is_empty() {
+        let any: Vec<Condition> = []
+        for s in f.sources { any.push(.Source(s.clone())) }
+        of.push(.Any(move any))
+    }
+    let search = logforge.engine.search.Search.compile(f.text)?
+    if !search.is_empty() { of.push(.Text(move search)) }
+    if !f.categories.is_empty() { of.push(.CategoryIn(f.categories.clone())) }
+    .All(move of)
+}

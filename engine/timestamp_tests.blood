@@ -81,5 +81,6 @@ test "arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
     let d: Vec<u8> = []
     for _ in 0..t.pick(40) { d.push(alphabet[t.pick(22)]) }
     let ctx = Context { reference: .Some(std.time.Timestamp { ns: 0 }) }
-    if scan(d, 0, ctx) is .Some(f) { assert f.end <= d.len() }
+    let end = match scan(d, 0, ctx) { .Some(f) => f.end, .None => 0 }
+    assert end <= d.len()
 }

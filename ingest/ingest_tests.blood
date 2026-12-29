@@ -1,0 +1,70 @@
+namespace logforge.ingest
+
+priv fn options() -> logforge.engine.analyze.AnalyzeOptions {
+    logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([7; 16]) }
+}
+
+priv fn everything() -> logforge.engine.filter.Condition { .All([]) }
+
+test "several formats in one analysis, with source lines" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("a.log", "2026-01-02T03:04:05Z ERROR [api] user 1 failed\n\n2026-01-02T03:04:06Z INFO ok\n")?
+        std.sys.write_text("b.json", "{\"level\":\"error\",\"msg\":\"user 2 failed\"}\n")?
+        std.sys.write_text("c.csv", "level,message\nERROR,user 3 failed\n")?
+        let r = analyze_files(["a.log", "b.json", "c.csv"], logforge.engine.parse.ParseOptions {}, everything(), options())?
+        assert r.failed_files == 0 && r.input.entries == 4 && r.report.entries == 4
+        assert r.report.error_groups[0].errors == 3 && r.report.error_groups[0].source == "a.log"
+        assert r.files[2].entries == 1
+    }
+}
+
+test "a missing file is reported and the others are read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("a.log", "ERROR x\n")?
+        let r = analyze_files(["gone.log", "a.log"], logforge.engine.parse.ParseOptions {}, everything(), options())?
+        assert r.failed_files == 1 && r.report.entries == 1
+        let .Some(e) = r.files[0].error.clone() else { fail std.NotFound {} }
+        assert e.starts_with("gone.log: ")
+        assert r.files[1].error is .None
+    }
+}
+
+test "an empty file is fine" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("empty.log", "")?
+        let r = analyze_files(["empty.log"], logforge.engine.parse.ParseOptions {}, everything(), options())?
+        assert r.failed_files == 0 && r.input == logforge.engine.parse.ParseStats {}
+    }
+}
+
+test "the filter limits the report but not the input counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("a.log", "ERROR x\nINFO y\nINFO z\n")?
+        let r = analyze_files(["a.log"], logforge.engine.parse.ParseOptions {}, .MinSeverity(.Error), options())?
+        assert r.input.entries == 3 && r.report.entries == 1
+    }
+}
+
+test "real files: chunks, directories, UTF-16 and a year from the file time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-ingest")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Several chunks, so entries cross chunk boundaries.
+        let line = "2026-01-02T03:04:05Z ERROR [api] naïve failure for user 12\n"
+        let big = dir.join("big.log")?
+        std.sys.write_text(big, line.repeat(20_000))?
+        let wide = dir.join("wide.log")?
+        std.sys.Fs.write(wide, b"\xff\xfeE\x00")?
+        let old = dir.join("sys.log")?
+        std.sys.write_text(old, "Jan  2 03:04:05 web1 sshd[812]: Failed\n")?
+        let folder = dir.path().clone()
+        let r = analyze_files([big.clone(), wide.clone(), folder, old.clone()], logforge.engine.parse.ParseOptions {}, everything(), options())?
+        assert line.len() * 20_000 > CHUNK_BYTES * 3
+        assert r.files[0].entries == 20_000 && r.input.lines == 20_001 && r.input.invalid_utf8 == 0
+        assert r.failed_files == 2
+        assert (r.files[1].error.clone() ?? "").contains("UTF-16")
+        assert (r.files[2].error.clone() ?? "").contains("not a regular file")
+        assert r.files[3].entries == 1 && r.report.undated == 0
+        assert r.report.error_groups[0].entries == 20_000
+    }
+}

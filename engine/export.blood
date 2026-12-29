@@ -1,0 +1,109 @@
+/// Writes records and reports as JSON and CSV.
+namespace logforge.engine.export
+
+/// A report as indented JSON, with a final line break.
+pub fn report_json(r: logforge.engine.analyze.Report) -> str {
+    let out = std.json.encode_pretty(r)
+    out.push("\n")
+    out
+}
+
+/// The error groups of a report as CSV, with a header.
+pub fn error_groups_csv(r: logforge.engine.analyze.Report) -> str {
+    let out = std.bytes.Bytes.new()
+    push_row(mut out, ["errors", "entries", "severity", "category", "first", "last", "template", "example", "source", "line"])
+    for g in r.error_groups {
+        push_row(mut out, ["${g.errors}", "${g.entries}", g.severity.clone(), g.category.clone(), g.first.clone() ?? "", g.last.clone() ?? "", g.template.clone(), g.example.clone(), g.source.clone(), "${g.line}"])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, cells: Vec<str>) {
+    let first = true
+    for c in cells {
+        if !first { out.push_byte(',') }
+        first = false
+        csv.write_field(mut out, c, csv.Options.rfc4180())
+    }
+    out.push_byte('\n')
+}
+
+/// Appends a record as one line of JSON.
+pub fn push_record_json(mut out: std.bytes.Bytes, rec: logforge.engine.LogRecord) {
+    out.push_str("{\"timestamp\":")
+    if rec.timestamp is .Some(t) { std.json.push_str(mut out, std.time.format_rfc3339(t)) } else { out.push_str("null") }
+    out.push_str(",\"severity\":")
+    std.json.push_str(mut out, rec.severity.name())
+    push_part(mut out, "service", rec, rec.service)
+    push_part(mut out, "thread", rec, rec.thread)
+    push_part(mut out, "request_id", rec, rec.request_id)
+    out.push_str(",\"message\":")
+    std.json.push_str_bytes(mut out, rec.message_bytes())
+    out.push_str(",\"source\":")
+    std.json.push_str(mut out, rec.source)
+    out.push_str(",\"line\":")
+    out.push_u64(rec.line)
+    if !rec.fields.is_empty() {
+        out.push_str(",\"fields\":{")
+        let first = true
+        for i in 0..rec.fields.len() {
+            if !repeated(rec, i) {
+                if !first { out.push_byte(',') }
+                first = false
+                let f = rec.fields[i]
+                std.json.push_str_bytes(mut out, rec.bytes(f.key))
+                out.push_byte(':')
+                let value = rec.bytes(f.value)
+                if json_value(rec, f, value) { out.push_bytes(value) } else { std.json.push_str_bytes(mut out, value) }
+            }
+        }
+        out.push_byte('}')
+    }
+    if rec.problem is .Some(p) {
+        out.push_str(",\"problem\":")
+        std.json.push_str(mut out, p.name())
+    }
+    out.push_str("}\n")
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, name: str, rec: logforge.engine.LogRecord, s: Option<logforge.engine.Span>) {
+    let .Some(at) = s else { return }
+    out.push_str(",\"$name\":")
+    std.json.push_str_bytes(mut out, rec.bytes(at))
+}
+
+/// Whether an earlier field has the same name. JSON objects should not repeat names.
+priv fn repeated(rec: logforge.engine.LogRecord, i: u64) -> bool {
+    let key = rec.bytes(rec.fields[i].key)
+    for j in 0..i { if std.bytes.eq(rec.bytes(rec.fields[j].key), key) { return true } }
+    false
+}
+
+/// Whether a value can be copied without quotes. A number from plain text may have leading zeros,
+/// which JSON does not allow.
+priv fn json_value(rec: logforge.engine.LogRecord, f: logforge.engine.Field, value: [u8]) -> bool {
+    if f.kind is .Text || value.is_empty() { return false }
+    rec.format is .Json || value[0] != '0' || value.len() == 1
+}
+
+/// Appends the header for [[push_record_csv]].
+pub fn push_csv_header(mut out: std.bytes.Bytes) {
+    push_row(mut out, ["timestamp", "severity", "service", "thread", "request_id", "message", "source", "line"])
+}
+
+/// Appends a record as one CSV row. Additional metadata is not included.
+pub fn push_record_csv(mut out: std.bytes.Bytes, rec: logforge.engine.LogRecord) {
+    let o = csv.Options.rfc4180()
+    if rec.timestamp is .Some(t) { out.push_str(std.time.format_rfc3339(t)) }
+    out.push_byte(',')
+    out.push_str(rec.severity.name())
+    for s in [rec.service, rec.thread, rec.request_id, Option.Some(rec.message)] {
+        out.push_byte(',')
+        csv.write_field(mut out, rec.part(s), o)
+    }
+    out.push_byte(',')
+    csv.write_field(mut out, rec.source, o)
+    out.push_byte(',')
+    out.push_u64(rec.line)
+    out.push_byte('\n')
+}

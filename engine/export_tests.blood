@@ -1,0 +1,58 @@
+namespace logforge.engine.export
+
+priv fn record(text: str) -> logforge.engine.LogRecord fails { std.NotFound } {
+    let all = logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {})
+    let .Some(r) = (try all.pop()).ok() else { fail std.NotFound {} }
+    move r
+}
+
+test "a record exports as valid JSON and reads back the same" {
+    let line = r#"{"ts":"2026-01-02T03:04:05Z","level":"error","msg":"a \"q\"\n\u0001","svc":"api","n":1.50,"list":[1,"x"],"n":2,"deep":{"k":null}}"#
+    let out = std.bytes.Bytes.new()
+    push_record_json(mut out, record(line)?)
+    let text = out.to_str()?
+    assert text == "{\"timestamp\":\"2026-01-02T03:04:05Z\",\"severity\":\"ERROR\",\"service\":\"api\",\"message\":\"a \\\"q\\\"\\n\\u0001\",\"source\":\"memory\",\"line\":1,\"fields\":{\"n\":1.50,\"list\":[1,\"x\"],\"deep.k\":null}}\n"
+    let back = record(text)?
+    assert back.problem is .None && back.message_text() == "a \"q\"\n\u{1}"
+    assert back.severity is .Error
+}
+
+test "a number from text with leading zeros stays text" {
+    let out = std.bytes.Bytes.new()
+    push_record_json(mut out, record("10.0.0.1 - - [02/Jan/2026:03:04:05 +0000] \"GET / HTTP/1.1\" 200 007")?)
+    let text = out.to_str()?
+    assert text.contains("\"status\":200") && text.contains("\"bytes\":\"007\"")
+    assert std.json.Cursor.new(text).kind()? is .Object
+}
+
+test "a record exports as CSV and reads back the same" {
+    let out = std.bytes.Bytes.new()
+    push_csv_header(mut out)
+    push_record_csv(mut out, record("2026-01-02T03:04:05Z ERROR [api] a, \"b\"\n  at c")?)
+    let back = record(out.to_str()?)?
+    assert back.format is .Csv && back.problem is .None
+    assert back.message_text() == "a, \"b\"\n  at c"
+    assert back.opt_text(back.service) == .Some("api")
+}
+
+test "a report exports as JSON that decodes to the same report" {
+    let a = logforge.engine.analyze.Analyzer.new(logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([0; 16]) })?
+    a.add(record("2026-01-02T03:04:05Z ERROR [api] a, \"b\" 7")?)
+    let r = a.report()
+    assert std.json.decode<logforge.engine.analyze.Report>(report_json(r))? == r
+    let rows = error_groups_csv(r)
+    assert rows.lines().len() == 2 && rows.contains("\"a, <text> <n>\"")
+}
+
+test "any text gives valid JSON" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8] = b"\"\\\n\t{}:=,a1 \xc3\xa9\xff\x00"
+    let d: Vec<u8> = []
+    for _ in 0..t.pick(80) { d.push(alphabet[t.pick(alphabet.len())]) }
+    for r in logforge.engine.parse.parse_all(d, logforge.engine.parse.ParseOptions {}) {
+        let out = std.bytes.Bytes.new()
+        push_record_json(mut out, r)
+        let c = std.json.Cursor.new(out)
+        c.skip_value()?
+        assert c.at_end()
+    }
+}

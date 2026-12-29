@@ -1,0 +1,221 @@
+/// `generate` writes an invented log, `report` prints an analysis, and `measure` times each stage.
+namespace logforge.bench
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Write an invented log to standard output")
+    Generate {
+        @cli.Command(help: "text, json or csv", default: "text")
+        format: str
+        @cli.Command(help: "Number of entries", default: "1000")
+        entries: u64
+    }
+    @cli.Command(help: "Analyse files and print the result as JSON")
+    Report {
+        @cli.Command(help: "Lowest severity to include", default: "")
+        level: str
+        @cli.Command(positional: true, help: "Log files")
+        files: Vec<str>
+    }
+    @cli.Command(help: "Time each stage on one file and print the peak memory of this process")
+    Measure {
+        @cli.Command(help: "parse, search, regex or analyze", default: "analyze")
+        stage: str
+        @cli.Command(positional: true, help: "Log file")
+        file: str
+    }
+}
+
+priv const SERVICES: [str; 6] = ["api", "billing", "auth", "search", "mailer", "gateway"]
+priv const LEVELS: [str; 16] = ["INFO", "INFO", "INFO", "INFO", "INFO", "INFO", "INFO", "DEBUG", "DEBUG", "DEBUG", "NOTICE", "WARN", "WARN", "ERROR", "ERROR", "FATAL"]
+
+/// A small deterministic generator, so that every run writes the same bytes.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.state = d.state * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (d.state >> 33) % n
+}
+
+priv fn message(level: str, mut d: Dice) -> str {
+    let id = d.below(100_000)
+    let ms = d.below(5_000)
+    if level == "ERROR" || level == "FATAL" {
+        return match d.below(6) {
+            0 => "Database connection failed for user $id"
+            1 => "Request to 10.0.${id % 256}.${ms % 256}:8080 timed out after ${ms}ms"
+            2 => "Permission denied for order $id"
+            3 => "HTTP ${500 + id % 4} returned by upstream"
+            4 => "Invalid token for session ${id}"
+            _ => "No space left on device /dev/sda${id % 4}"
+        }
+    }
+    match d.below(5) {
+        0 => "Request $id completed in ${ms}ms"
+        1 => "Cache refreshed, $ms entries"
+        2 => "User $id signed in"
+        3 => "Job $id queued"
+        _ => "Health check passed"
+    }
+}
+
+/// Appends entry number `i`.
+pub fn push_entry(mut out: std.bytes.Bytes, format: str, i: u64, mut d: Dice) {
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns: (1_767_225_600_000 + i.to_i64() * 137) * 1_000_000 })
+    let level = LEVELS[d.below(16)]
+    let service = SERVICES[d.below(6)]
+    let text = message(level, mut d)
+    let request = d.below(1_000_000)
+    if format == "json" {
+        out.push_str("{\"timestamp\":\"$time\",\"level\":\"$level\",\"service\":\"$service\",\"request_id\":\"req-$request\",\"message\":\"$text\",\"host\":\"web-${i % 8}\"}\n")
+    } else if format == "csv" {
+        out.push_str("$time,$level,$service,req-$request,\"$text\"\n")
+    } else {
+        out.push_str("$time $level [$service] [req-$request] $text\n")
+        if level == "FATAL" { out.push_str("  at app.Worker.run(Worker.java:88)\n  at app.Main.main(Main.java:12)\n") }
+    }
+}
+
+priv fn generate(format: str, entries: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let d = Dice { state: 42 }
+    let out = std.bytes.Bytes.new()
+    if format == "csv" { out.push_str("timestamp,level,service,request_id,message\n") }
+    for i in 0..entries {
+        push_entry(mut out, format, i, mut d)
+        if out.len() > 1_000_000 {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// An argument that is not one of the accepted words.
+pub struct Unknown { word: str }
+
+priv fn check_word(word: str, accepted: Vec<str>) fails { Unknown } {
+    if !accepted.contains(word) { fail Unknown { word: word.clone() } }
+}
+
+/// The most memory this process has used, from Linux.
+priv fn peak_memory() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.lines() { if line.starts_with("VmHWM:") { return line[6..].trim() } }
+    "unknown"
+}
+
+priv fn searching(text: str, kind: logforge.engine.search.Match, case_sensitive: bool) -> logforge.engine.filter.Condition fails { logforge.engine.search.BadTerm } {
+    let term = logforge.engine.search.Term { text: text.clone(), kind, case_sensitive }
+    logforge.engine.filter.FilterSpec { text: logforge.engine.search.SearchSpec { all: [move term] } }.compile()?
+}
+
+priv fn measure(stage: str, file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { logforge.ingest.FileError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule, std.os.Errno } {
+    let parser = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+    let time = logforge.engine.timestamp.Context {}
+    let options = logforge.engine.analyze.AnalyzeOptions { key: logforge.ingest.random_key()? }
+    let analyzer = logforge.engine.analyze.Analyzer.new(move options)?
+    let condition = if stage == "regex" { searching(r"timed out after \d{4}ms", .Regex, false)? } else { searching("permission denied", .Contains, false)? }
+    let matched: u64 = 0
+    let start = std.sys.Clock.now()
+    let info = logforge.ingest.read_file(file, mut parser, time, { rec =>
+        if stage == "analyze" { analyzer.add(rec) } else if stage != "parse" && condition.matches(rec) { matched += 1 }
+    })?
+    let ns = std.sys.Clock.now() - start
+    let entries = parser.stats().entries
+    let mb = info.bytes.to_f64() / 1_000_000.0
+    let s = ns.to_f64() / 1_000_000_000.0
+    "$stage: $entries entries, ${mb.to_u64()} MB, ${ns / 1_000_000} ms, ${(mb / s).to_u64()} MB/s, ${(entries.to_f64() / s).to_u64()} entries/s, $matched matched, peak memory ${peak_memory()}\n"
+}
+
+priv fn report(level: str, files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { logforge.engine.search.BadTerm, logforge.engine.group.BadRule, std.os.Errno } {
+    let filter = logforge.engine.filter.FilterSpec { min_severity: logforge.engine.Severity.parse(level) }.compile()?
+    let options = logforge.engine.analyze.AnalyzeOptions { key: logforge.ingest.random_key()? }
+    let result = logforge.ingest.analyze_files(files, logforge.engine.parse.ParseOptions {}, filter, move options)?
+    let out = std.json.encode_pretty(result)
+    out.push("\n")
+    out
+}
+
+/// Returns 0 for success, 1 for a failure and 2 for a usage error.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try {
+        match cli.parse_versioned<Command>("logforge-bench", logforge.engine.VERSION, args)? {
+            .Generate { format, entries } => {
+                check_word(format, ["text", "json", "csv"])?
+                generate(format, entries)?
+            }
+            .Report { level, files } => {
+                if !level.is_empty() && logforge.engine.Severity.parse(level) is .None { fail Unknown { word: level.clone() } }
+                std.sys.Stdio.write_out(report(level, files)?)?
+            }
+            .Measure { stage, file } => {
+                check_word(stage, ["parse", "search", "regex", "analyze"])?
+                std.sys.Stdio.write_out(measure(stage, file)?)?
+            }
+        }
+        0
+    } catch {
+        Unknown { word } => {
+            let _ = complain("$word: unknown value; see --help")
+            2
+        }
+        logforge.engine.search.BadTerm { text, reason } => complain("$text: $reason")
+        logforge.engine.group.BadRule { pattern, reason } => complain("$pattern: $reason")
+        std.sys.IoError { kind, .. } => complain(std.sys.IoKind.message(kind))
+        std.os.Errno { .. } => complain("no random key is available")
+        logforge.ingest.FileError.Io { path, reason } => complain("$path: $reason")
+        logforge.ingest.FileError.NotAFile(path) => complain("$path: not a regular file")
+        logforge.ingest.FileError.Encoding(path) => complain("$path: unsupported encoding")
+        usage => cli.report(usage)
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("logforge-bench: $text")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    run(std.os.args())
+}
+
+test "the generator is deterministic and its output parses cleanly" {
+    for format in ["text", "json", "csv"] {
+        provide { std.sys.Stdio.Capture } {
+            generate(format, 200)?
+            let first = std.sys.Stdio.Capture.stdout_text()?
+            let r = logforge.engine.parse.parse_all(first, logforge.engine.parse.ParseOptions {})
+            assert r.len() == 200
+            for x in r { assert x.problem is .None && x.timestamp is .Some(_) && x.service is .Some(_) && x.request_id is .Some(_) }
+        }
+    }
+}
+
+/// Counted by hand from the files in `samples/`. Run the tests from the repository root.
+test "the sample logs give their known totals" {
+    provide { std.sys.Host } {
+        let options = logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([0; 16]) }
+        let a = logforge.ingest.analyze_files(["samples/app.log", "samples/service.ndjson", "samples/events.csv", "samples/access.log"], logforge.engine.parse.ParseOptions {}, .All([]), move options)?
+        assert a.failed_files == 0
+        assert a.files[0].entries == 13 && a.files[1].entries == 7 && a.files[2].entries == 6 && a.files[3].entries == 4
+        assert a.input.malformed == 2 && a.input.blank_lines == 1 && a.input.lines == 37
+        let r = move a.report
+        assert r.entries == 30 && r.errors == 14 && r.warnings == 4
+        assert r.undated == 2 && r.duplicates == 1 && r.service_count == 6
+        assert r.first_event == .Some("2026-01-02T07:00:04.25Z") && r.last_event == .Some("2026-01-02T08:02:09Z")
+        assert r.error_groups[0].template == "Database connection failed for user <n>" && r.error_groups[0].errors == 3
+    }
+}
+
+test "commands report failures and usage errors" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert run(["measure", "gone.log"]) == 1
+        assert run(["explode"]) == 2
+        assert run(["measure", "--stage", "guess", "gone.log"]) == 2
+        assert run(["report", "--level", "loud", "gone.log"]) == 2
+        assert run(["report", "gone.log"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"failed_files\": 1")
+    }
+}

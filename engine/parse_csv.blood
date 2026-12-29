@@ -36,7 +36,7 @@ pub fn read_names(line: [u8], delimiter: u8) -> Vec<str> {
         if csv.parse_record(line, 0, csv_options(delimiter), 1, mut rec)? is .Some(_) {
             for i in 0..rec.len() { names.push(std.text.from_utf8_lossy(rec.field(i))) }
         }
-    } catch { _ => return [] }
+    } catch { csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => return [] }
     names
 }
 
@@ -101,7 +101,7 @@ pub fn read_csv(entry: [u8], layout: CsvLayout, opts: ParseOptions, mut tmp: Scr
     let csv_opts = csv_options(layout.delimiter)
     try {
         if csv.parse_row(entry, 0, csv_opts, 1, mut tmp.spans)? is .None { return false }
-    } catch { _ => return false }
+    } catch { csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => return false }
     let slots = logforge.engine.fields.Slots.new()
     let count = tmp.spans.len()
     for i in 0..count {

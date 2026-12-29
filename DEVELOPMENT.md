@@ -44,14 +44,23 @@ Run these in the repository root.
 | Fetch locked packages | `blood pkg fetch` | `13 verified dependencies` |
 | Check types and ownership | `blood check` | `ok: check` |
 | Run all tests | `blood test` | `failed=0 skipped=0 refused=0`, exit code 0 |
+| Test LogForge only | `blood test cli engine ingest bench` | The same, in less time |
+| Run property tests with more inputs | `blood test engine --seeds 0:300 -k arbitrary` | `failed=0` |
 | Run tests with optimisation | `blood test cli engine --release` | The same |
 | Lint | `blood lint` | `ok: 0 lint findings` |
 | Build | `mkdir -p build && blood build logforge.main -o build/logforge` | `ok: built logforge.main` |
 | Run | `./build/logforge version` | `LogForge 0.1.0` |
-| Benchmark | `blood bench` | A table; the current benchmark only shows the format |
+| Build the developer tool | `blood build logforge.bench.main -o build/logforge-bench` | `ok: built logforge.bench.main` |
+| Analyse the samples | `./build/logforge-bench report samples/app.log` | JSON with `"entries": 13` |
+| Measure the engine | See [benchmarks](docs/BENCHMARKS.md) | One line with time and peak memory |
+| Microbenchmark | `blood bench` | A table; the current benchmark only shows the format |
 | Profile allocations | `blood profile logforge.main --alloc -- version` | A report |
 
 The first full test run compiles the SQLite and HTTP packages and takes about half a minute. Later runs reuse results.
+
+Run tests from the repository root, because one of them reads `samples/`.
+
+`blood profile` needs Linux `perf` to show where time goes. In a container without a matching kernel package, `perf record -e cpu-clock` worked on a program built with `--symbols`.
 
 ## When something fails
 

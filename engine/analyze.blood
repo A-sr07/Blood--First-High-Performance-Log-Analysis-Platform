@@ -1,0 +1,518 @@
+/// Statistics over a stream of records. Memory depends on how varied the input is, not on its size,
+/// and every collection that grows with outside data has a limit.
+namespace logforge.engine.analyze
+
+pub struct AnalyzeOptions {
+    /// Secret key for the hash tables, whose keys come from untrusted logs. The caller makes a
+    /// random one with `std.crypto.SipKey.random`, because the engine has no access to randomness.
+    /// It never affects results.
+    pub key: std.crypto.SipKey
+    /// Entries in each ranking.
+    pub top: u64 = 10
+    /// Length of a timeline step in seconds. 0 chooses the shortest one that fits `max_steps`.
+    pub interval_seconds: u64 = 0
+    /// Most timeline steps kept. Steps are merged into longer ones when there would be more.
+    pub max_steps: u64 = 1_000
+    /// Most distinct message templates, services and entries (for duplicates) that are tracked.
+    pub max_groups: u64 = 50_000
+    pub max_services: u64 = 10_000
+    pub max_distinct: u64 = 1_048_576
+    pub grouping: logforge.engine.group.GroupingRules = logforge.engine.group.GroupingRules {}
+}
+
+/// Messages with one template.
+priv struct Group {
+    template: str
+    category: logforge.engine.group.Category
+    example: str
+    source: str
+    line: u64
+    severity: logforge.engine.Severity
+    entries: u64
+    errors: u64
+    warnings: u64
+    first: Option<std.time.Timestamp>
+    last: Option<std.time.Timestamp>
+}
+
+@derive(Copy)
+priv struct Counts { entries: u64 = 0, errors: u64 = 0, warnings: u64 = 0 }
+
+priv fn Counts.add(mut c: Counts, s: logforge.engine.Severity) {
+    c.entries += 1
+    if s.is_error() { c.errors += 1 }
+    if s is .Warn { c.warnings += 1 }
+}
+
+/// A set of 64-bit hashes with open addressing. Zero marks an empty place.
+priv struct HashSet { places: Vec<u64>, count: u64 }
+
+priv fn HashSet.new() -> HashSet { HashSet { places: Vec.filled<u64>(1024, 0), count: 0 } }
+
+/// The place that holds `h`, or the empty one where it belongs.
+priv fn place(places: Vec<u64>, h: u64) -> u64 {
+    let mask = places.len() - 1
+    let i = h & mask
+    while places[i] != 0 && places[i] != h { i = (i + 1) & mask }
+    i
+}
+
+priv fn HashSet.contains(s: HashSet, h: u64) -> bool { s.places[place(s.places, h)] == h }
+
+priv fn HashSet.insert(mut s: HashSet, h: u64) {
+    if s.count * 2 >= s.places.len() {
+        let bigger = Vec.filled<u64>(s.places.len() * 2, 0)
+        for old in s.places {
+            if old != 0 {
+                let i = place(bigger, old)
+                bigger[i] = old
+            }
+        }
+        s.places = move bigger
+    }
+    let i = place(s.places, h)
+    if s.places[i] == 0 {
+        s.places[i] = h
+        s.count += 1
+    }
+}
+
+/// Collects statistics one record at a time.
+pub struct Analyzer {
+    priv opts: AnalyzeOptions
+    priv normalizer: logforge.engine.group.Normalizer
+    priv levels: Vec<u64>
+    priv total: Counts
+    priv undated: u64
+    priv unknown_labels: u64
+    priv first: Option<std.time.Timestamp>
+    priv last: Option<std.time.Timestamp>
+    priv group_index: std.SecureMap<Vec<u8>, ()>
+    priv groups: Vec<Group>
+    priv ungrouped: u64
+    priv service_index: std.SecureMap<Vec<u8>, Counts>
+    priv services_full: bool
+    priv interval: i64
+    priv steps: std.SecureMap<i64, Counts>
+    priv last_step: (i64, u64)
+    priv seen: HashSet
+    priv duplicates: u64
+    priv seen_full: bool
+    priv template: std.bytes.Bytes
+}
+
+pub fn Analyzer.new(move opts: AnalyzeOptions) -> Analyzer fails { logforge.engine.group.BadRule } {
+    let normalizer = logforge.engine.group.Normalizer.compile(copy_rules(opts.grouping))?
+    let interval = if opts.interval_seconds == 0 { 1 } else { opts.interval_seconds.to_i64() }
+    let key = opts.key
+    Analyzer {
+        opts: move opts
+        normalizer: move normalizer
+        levels: Vec.filled<u64>(logforge.engine.SEVERITY_COUNT, 0)
+        total: Counts {}
+        undated: 0
+        unknown_labels: 0
+        first: .None
+        last: .None
+        group_index: std.SecureMap.with_key<Vec<u8>, ()>(key)
+        groups: []
+        ungrouped: 0
+        service_index: std.SecureMap.with_key<Vec<u8>, Counts>(key)
+        services_full: false
+        interval
+        steps: std.SecureMap.with_key<i64, Counts>(key)
+        last_step: (0, std.u64.MAX)
+        seen: HashSet.new()
+        duplicates: 0
+        seen_full: false
+        template: std.bytes.Bytes.new()
+    }
+}
+
+priv fn copy_rules(r: logforge.engine.group.GroupingRules) -> logforge.engine.group.GroupingRules {
+    let custom: Vec<logforge.engine.group.CustomRule> = []
+    for c in r.custom { custom.push(logforge.engine.group.CustomRule { pattern: c.pattern.clone(), placeholder: c.placeholder.clone() }) }
+    logforge.engine.group.GroupingRules { keep_numbers_after: r.keep_numbers_after.clone(), custom: move custom, quoted: r.quoted, addresses: r.addresses, identifiers: r.identifiers, numbers: r.numbers, max_bytes: r.max_bytes }
+}
+
+priv fn earlier(a: Option<std.time.Timestamp>, t: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    if a is .Some(x) && x.ns <= t.ns { a } else { .Some(t) }
+}
+
+priv fn later(a: Option<std.time.Timestamp>, t: std.time.Timestamp) -> Option<std.time.Timestamp> {
+    if a is .Some(x) && x.ns >= t.ns { a } else { .Some(t) }
+}
+
+pub fn Analyzer.add(mut a: Analyzer, rec: logforge.engine.LogRecord) {
+    a.total.add(rec.severity)
+    a.levels[rec.severity.rank()] += 1
+    if rec.severity is .Unknown && rec.label is .Some(_) { a.unknown_labels += 1 }
+    if rec.timestamp is .Some(t) {
+        a.first = earlier(a.first, t)
+        a.last = later(a.last, t)
+        a.add_step(t, rec.severity)
+    } else {
+        a.undated += 1
+    }
+    if rec.service is .Some(s) { a.add_service(rec.bytes(s), rec.severity) }
+    a.add_duplicate(rec.raw())
+    a.add_group(rec)
+}
+
+priv fn Analyzer.add_service(mut a: Analyzer, name: [u8], severity: logforge.engine.Severity) {
+    let found = a.service_index.index_of_slice_opt(name)
+    let i = if found is .Some(i) { i } else {
+        if a.service_index.len() >= a.opts.max_services {
+            a.services_full = true
+            return
+        }
+        a.service_index.put(name.to_vec(), Counts {})
+    }
+    let counts = a.service_index.values_view_mut()
+    counts[i].add(severity)
+}
+
+/// Two entries are duplicates when their original text is the same.
+priv fn Analyzer.add_duplicate(mut a: Analyzer, raw: [u8]) {
+    let hash = a.opts.key.hash13(raw)
+    let h = if hash == 0 { 1 } else { hash }
+    if a.seen.contains(h) {
+        a.duplicates += 1
+    } else if a.seen.count < a.opts.max_distinct {
+        a.seen.insert(h)
+    } else {
+        a.seen_full = true
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn Analyzer.add_step(mut a: Analyzer, t: std.time.Timestamp, severity: logforge.engine.Severity) {
+    let step = floor_div(floor_div(t.ns, logforge.engine.timestamp.NS), a.interval) * a.interval
+    // Neighbouring entries usually share a step.
+    let i = if a.last_step.1 != std.u64.MAX && a.last_step.0 == step { a.last_step.1 } else { step_index(mut a.steps, step) }
+    let counts = a.steps.values_view_mut()
+    counts[i].add(severity)
+    a.last_step = (step, i)
+    let limit = if a.opts.max_steps == 0 { 1 } else { a.opts.max_steps }
+    while a.steps.len() > limit { a.coarsen() }
+}
+
+/// The index of a step, which is added when it is new.
+priv fn step_index(mut steps: std.SecureMap<i64, Counts>, step: i64) -> u64 {
+    let old = steps.get_cloned(step) ?? Counts {}
+    steps.put(step, old)
+}
+
+/// Lengths a person would choose: 1 s, 5 s, 10 s, 30 s, 1 min, 5 min, 10 min, 30 min, 1 h, 6 h, 1 d, 7 d, 28 d, 364 d.
+/// Each one is a multiple of those before it, so merging never splits a step.
+priv const LENGTHS: [i64; 14] = [1, 5, 10, 30, 60, 300, 600, 1_800, 3_600, 21_600, 86_400, 604_800, 2_419_200, 31_449_600]
+
+/// Merges steps into the next longer length.
+priv fn Analyzer.coarsen(mut a: Analyzer) {
+    let next = a.interval * 2
+    for l in LENGTHS {
+        if l > a.interval && l % a.interval == 0 {
+            next = l
+            break
+        }
+    }
+    let merged = std.SecureMap.with_key<i64, Counts>(a.opts.key)
+    let counts = a.steps.values_view()
+    let i: u64 = 0
+    for start in a.steps.keys_view() {
+        let c = counts[i]
+        let j = step_index(mut merged, floor_div(start, next) * next)
+        let into = merged.values_view_mut()
+        into[j].entries += c.entries
+        into[j].errors += c.errors
+        into[j].warnings += c.warnings
+        i += 1
+    }
+    a.steps = move merged
+    a.interval = next
+    a.last_step = (0, std.u64.MAX)
+}
+
+priv const EXAMPLE_BYTES: u64 = 400
+
+priv fn Analyzer.add_group(mut a: Analyzer, rec: logforge.engine.LogRecord) {
+    let message = rec.message_bytes()
+    a.normalizer.template(message, mut a.template)
+    let found = a.group_index.index_of_slice_opt(a.template)
+    let i = if found is .Some(i) { i } else {
+        if a.groups.len() >= a.opts.max_groups {
+            a.ungrouped += 1
+            return
+        }
+        let head = logforge.engine.group.headline(message)
+        a.groups.push(Group {
+            template: std.text.from_utf8_lossy(a.template)
+            category: logforge.engine.group.categorize(message)
+            example: std.text.from_utf8_lossy(if head.len() > EXAMPLE_BYTES { head[..EXAMPLE_BYTES] } else { head })
+            source: rec.source.clone()
+            line: rec.line
+            severity: rec.severity
+            entries: 0
+            errors: 0
+            warnings: 0
+            first: .None
+            last: .None
+        })
+        a.group_index.insert(a.template.view_of().to_vec(), ())
+        a.groups.len() - 1
+    }
+    let error = rec.is_error()
+    let warning = rec.severity is .Warn
+    if rec.severity.rank() > a.groups[i].severity.rank() { a.groups[i].severity = rec.severity }
+    a.groups[i].entries += 1
+    if error { a.groups[i].errors += 1 }
+    if warning { a.groups[i].warnings += 1 }
+    if rec.timestamp is .Some(t) {
+        a.groups[i].first = earlier(a.groups[i].first, t)
+        a.groups[i].last = later(a.groups[i].last, t)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SeverityCount { pub severity: str, pub entries: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct ServiceCount { pub service: str, pub entries: u64, pub errors: u64, pub warnings: u64 }
+
+/// Entries from `start` until `start` plus the interval.
+@derive(Eq, Show, std.Json)
+pub struct TimelineStep { pub start: str, pub entries: u64, pub errors: u64, pub warnings: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct MessageGroup {
+    /// The message with its variable parts replaced.
+    pub template: str
+    pub category: str
+    /// The highest severity in the group.
+    pub severity: str
+    pub entries: u64
+    pub errors: u64
+    pub warnings: u64
+    pub first: Option<str>
+    pub last: Option<str>
+    /// The first message, and where it is.
+    pub example: str
+    pub source: str
+    pub line: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KeywordCount { pub keyword: str, pub entries: u64 }
+
+/// The result of an analysis, ready to export.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub entries: u64
+    pub errors: u64
+    pub warnings: u64
+    /// Errors divided by entries, from 0 to 1.
+    pub error_rate: f64
+    /// One count for every severity, from most to least severe.
+    pub severities: Vec<SeverityCount>
+    /// Entries whose severity has a name LogForge does not know.
+    pub unrecognized_severities: u64
+    pub first_event: Option<str>
+    pub last_event: Option<str>
+    pub undated: u64
+    pub service_count: u64
+    pub services: Vec<ServiceCount>
+    pub error_group_count: u64
+    pub error_groups: Vec<MessageGroup>
+    pub message_group_count: u64
+    pub message_groups: Vec<MessageGroup>
+    pub keywords: Vec<KeywordCount>
+    pub interval_seconds: u64
+    pub timeline: Vec<TimelineStep>
+    /// Entries whose original text had been seen before.
+    pub duplicates: u64
+    /// False when there were too many distinct entries to remember them all, so that `duplicates`
+    /// may be too low.
+    pub duplicates_complete: bool
+    /// False when there were too many message templates or services to count them all.
+    pub complete: bool
+    /// Entries not grouped because of that limit.
+    pub ungrouped: u64
+}
+
+priv fn time_text(t: Option<std.time.Timestamp>) -> Option<str> {
+    match t { .Some(x) => .Some(std.time.format_rfc3339(x)), .None => .None }
+}
+
+/// Orders by count, highest first, then by name, so that results never depend on input order.
+priv fn ranked(a: u64, b: u64, x: str, y: str) -> Ordering {
+    match b.cmp(a) { .Equal => std.text.cmp(x, y), o => o }
+}
+
+priv fn Group.export(g: Group) -> MessageGroup {
+    MessageGroup {
+        template: g.template.clone()
+        category: g.category.name()
+        severity: g.severity.name()
+        entries: g.entries
+        errors: g.errors
+        warnings: g.warnings
+        first: time_text(g.first)
+        last: time_text(g.last)
+        example: g.example.clone()
+        source: g.source.clone()
+        line: g.line
+    }
+}
+
+/// Summarises everything added so far. More records may be added afterwards.
+pub fn Analyzer.report(a: Analyzer) -> Report {
+    let top = a.opts.top
+    let severities: Vec<SeverityCount> = []
+    for i in 0..logforge.engine.SEVERITY_COUNT {
+        let rank = logforge.engine.SEVERITY_COUNT - 1 - i
+        severities.push(SeverityCount { severity: logforge.engine.Severity.from_rank(rank).name(), entries: a.levels[rank] })
+    }
+    let services: Vec<ServiceCount> = []
+    a.service_index.for_each { name, c =>
+        services.push(ServiceCount { service: std.text.from_utf8_lossy(name), entries: c.entries, errors: c.errors, warnings: c.warnings })
+    }
+    let service_count = services.len()
+    services.sort_by { x, y => ranked(x.entries, y.entries, x.service, y.service) }
+    services.truncate(top)
+
+    let by_errors: Vec<u64> = []
+    let by_entries: Vec<u64> = []
+    for i in 0..a.groups.len() {
+        by_entries.push(i)
+        if a.groups[i].errors > 0 { by_errors.push(i) }
+    }
+    let error_group_count = by_errors.len()
+    by_errors.sort_by { x, y => ranked(a.groups[x].errors, a.groups[y].errors, a.groups[x].template, a.groups[y].template) }
+    by_entries.sort_by { x, y => ranked(a.groups[x].entries, a.groups[y].entries, a.groups[x].template, a.groups[y].template) }
+    by_errors.truncate(top)
+    by_entries.truncate(top)
+    let error_groups: Vec<MessageGroup> = []
+    for i in by_errors { error_groups.push(a.groups[i].export()) }
+    let message_groups: Vec<MessageGroup> = []
+    for i in by_entries { message_groups.push(a.groups[i].export()) }
+
+    Report {
+        entries: a.total.entries
+        errors: a.total.errors
+        warnings: a.total.warnings
+        error_rate: if a.total.entries == 0 { 0.0 } else { a.total.errors.to_f64() / a.total.entries.to_f64() }
+        severities: move severities
+        unrecognized_severities: a.unknown_labels
+        first_event: time_text(a.first)
+        last_event: time_text(a.last)
+        undated: a.undated
+        service_count
+        services: move services
+        error_group_count
+        error_groups: move error_groups
+        message_group_count: a.groups.len()
+        message_groups: move message_groups
+        keywords: a.keywords()
+        interval_seconds: a.interval.to_u64()
+        timeline: a.timeline()
+        duplicates: a.duplicates
+        duplicates_complete: !a.seen_full
+        complete: a.ungrouped == 0 && !a.services_full
+        ungrouped: a.ungrouped
+    }
+}
+
+/// Steps that have entries, in time order.
+priv fn Analyzer.timeline(a: Analyzer) -> Vec<TimelineStep> {
+    let steps: Vec<(i64, Counts)> = []
+    a.steps.for_each { start, c => steps.push((start, c)) }
+    steps.sort_by { x, y => x.0.cmp(y.0) }
+    let out: Vec<TimelineStep> = []
+    for s in steps {
+        // The first step can begin before the earliest time a timestamp can hold.
+        let ns = s.0.checked_mul(logforge.engine.timestamp.NS) ?? std.i64.MIN
+        out.push(TimelineStep { start: std.time.format_rfc3339(std.time.Timestamp { ns }), entries: s.1.entries, errors: s.1.errors, warnings: s.1.warnings })
+    }
+    out
+}
+
+/// Words too common to be useful.
+priv const STOP_WORDS: [str; 40] = ["the", "and", "for", "from", "with", "was", "not", "are", "has", "had", "have", "that", "this", "but", "into", "onto", "than", "then", "its", "his", "her", "our", "you", "your", "all", "any", "can", "did", "does", "will", "been", "were", "when", "while", "after", "before", "over", "per", "via", "out"]
+
+/// Counts words of three letters or more, once per message template and weighted by its entries.
+/// Values such as numbers are not in templates, so they are not keywords.
+priv fn Analyzer.keywords(a: Analyzer) -> Vec<KeywordCount> {
+    let index: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(a.opts.key)
+    for g in a.groups {
+        let words: Vec<str> = []
+        for w in template_words(g.template) { if !words.contains(w) { words.push(w.clone()) } }
+        for w in words {
+            let i = index.ensure_str(w, 0)
+            let counts = index.values_view_mut()
+            counts[i] += g.entries
+        }
+    }
+    let out: Vec<KeywordCount> = []
+    index.for_each { keyword, n => out.push(KeywordCount { keyword: keyword.clone(), entries: n }) }
+    out.sort_by { x, y => ranked(x.entries, y.entries, x.keyword, y.keyword) }
+    out.truncate(a.opts.top)
+    out
+}
+
+/// Lower-case words of a template, without placeholders and stop words.
+priv fn template_words(template: str) -> Vec<str> {
+    let d: [u8] = template
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '<' {
+            let close = std.bytes.find_byte(d, i, d.len(), '>')
+            i = if close < d.len() { close + 1 } else { i + 1 }
+        } else if word_byte(c) {
+            let end = i
+            while end < d.len() && word_byte(d[end]) { end += 1 }
+            let part = std.text.from_utf8_lossy(d[i..end])
+            let word = std.text.ascii_lower_str(part)
+            if end - i >= 3 && !stop_word(word) { out.push(move word) }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+/// Letters, including every character outside ASCII.
+priv fn word_byte(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' || c >= 128 }
+
+priv fn stop_word(w: str) -> bool {
+    for s in STOP_WORDS { if s == w { return true } }
+    false
+}
+
+// These two reach private methods, so they stay in this file.
+
+test "duplicate detection agrees with a simple count" (seed: u64, mut t: std.Tape) {
+    let a = Analyzer.new(AnalyzeOptions { key: std.crypto.SipKey.from_bytes([0; 16]) })?
+    let known: Vec<u64> = []
+    let want: u64 = 0
+    for _ in 0..t.pick(60) {
+        let n = t.pick(30)
+        if known.contains(n) { want += 1 } else { known.push(n) }
+        a.add_duplicate("$n")
+    }
+    assert a.duplicates == want
+}
+
+test "the hash set grows without losing entries" {
+    let s = HashSet.new()
+    for i in 1u64..5_000 { s.insert(i * 7) }
+    assert s.count == 4_999
+    for i in 1u64..5_000 { assert s.contains(i * 7) }
+    assert !s.contains(3)
+}

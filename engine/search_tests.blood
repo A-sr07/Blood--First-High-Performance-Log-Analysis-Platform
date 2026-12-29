@@ -1,0 +1,79 @@
+namespace logforge.engine.search
+
+priv fn hits(text: str, move spec: SearchSpec) -> bool fails { BadTerm } {
+    let r = logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {})
+    Search.compile(spec)?.matches(r[0])
+}
+
+priv fn one(text: str, term: str, kind: Match, case_sensitive: bool) -> bool fails { BadTerm } {
+    hits(text, SearchSpec { all: [Term { text: term.clone(), kind, case_sensitive }] })?
+}
+
+test "substring search, with and without case" {
+    assert one("ERROR Disk Full", "disk", .Contains, false)?
+    assert !one("ERROR Disk Full", "disk", .Contains, true)?
+    assert one("ERROR Disk Full", "Disk", .Contains, true)?
+    assert one("ERROR ÉCOLE", "école", .Contains, false)?
+}
+
+test "whole words" {
+    assert one("ERROR disk full", "disk", .Word, false)?
+    assert !one("ERROR diskette full", "disk", .Word, false)?
+    assert one("ERROR a disk", "DISK", .Word, false)?
+}
+
+test "exact means the complete message" {
+    assert one("ERROR disk full", "disk full", .Exact, true)?
+    assert one("ERROR disk full", "DISK FULL", .Exact, false)?
+    assert !one("ERROR disk full now", "disk full", .Exact, false)?
+}
+
+test "special characters in plain terms are not patterns" {
+    assert one("ERROR a.b*c (x) [y] \\ $5", "a.b*c (X) [y] \\ $5", .Contains, false)?
+    assert !one("ERROR axbbc", "a.b*c", .Contains, false)?
+}
+
+test "regular expressions" {
+    assert one("ERROR took 1503ms", r"\b\d{4,}ms\b", .Regex, false)?
+    assert !one("ERROR took 15ms", r"\b\d{4,}ms\b", .Regex, false)?
+    assert one("ERROR Boom", "^boom$", .Regex, false)? == false // the entry starts with ERROR
+}
+
+test "a term that cannot be used is a typed failure" {
+    for t in ["(", ""] {
+        assert (try one("x", t, .Regex, false)).is_err()
+    }
+}
+
+priv fn term(text: str) -> Term { Term { text: text.clone() } }
+
+test "all, any and none combine" {
+    let line = "ERROR payment failed for card"
+    assert hits(line, SearchSpec { all: [term("payment"), term("card")] })?
+    assert !hits(line, SearchSpec { all: [term("payment"), term("cash")] })?
+    assert hits(line, SearchSpec { any: [term("cash"), term("card")] })?
+    assert !hits(line, SearchSpec { any: [term("cash"), term("coin")] })?
+    assert !hits(line, SearchSpec { all: [term("payment")], none: [term("card")] })?
+    assert hits(line, SearchSpec {})?
+}
+
+test "scope: the entry includes metadata, the message does not" {
+    let line = r#"{"msg":"said \"hi\"","user":"ana"}"#
+    let ana: Vec<Term> = [Term { text: "ana" }]
+    assert hits(line, SearchSpec { all: ana.clone() })?
+    assert !hits(line, SearchSpec { all: ana.clone(), scope: .Message })?
+    // Escaped text is searched in its decoded form.
+    assert hits(line, SearchSpec { all: [Term { text: "said \"hi\"" }] })?
+}
+
+test "case-insensitive search agrees with lower-casing both sides" (seed: u64, mut t: std.Tape) {
+    let letters: [u8] = "abAB. "
+    let hay: Vec<u8> = []
+    let needle: Vec<u8> = []
+    for _ in 0..t.pick(30) + 1 { hay.push(letters[t.pick(6)]) }
+    for _ in 0..t.pick(3) + 1 { needle.push(letters[t.pick(5)]) }
+    let h = std.text.from_utf8_slice(hay)?
+    let n = std.text.from_utf8_slice(needle)?
+    let f = compile_term(Term { text: n.clone() })?
+    assert found(f, h) == std.text.ascii_lower_str(h).contains(std.text.ascii_lower_str(n))
+}

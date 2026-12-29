@@ -1,0 +1,7 @@
+{"timestamp":"2026-01-02T08:00:01Z","level":"info","service":"search","message":"Index opened","documents":48211}
+{"time":1767340802500,"level":50,"name":"search","msg":"Query timed out after 3000ms","trace_id":"t-77"}
+{"@timestamp":"2026-01-02T08:00:04.250+01:00","log":{"level":"warn"},"service":{"name":"mailer"},"message":"Retrying \"welcome\" mail\nattempt 2"}
+{"timestamp":"2026-01-02T08:00:05Z","level":"error","service":"mailer","message":"Connection refused by smtp-3","retry":true}
+{"timestamp":"2026-01-02T08:00:06Z","level":"error","service":"mailer","message":"Connection refused by smtp-4","retry":false}
+{"timestamp":"2026-01-02T08:00:07Z","level":"error","service":"mailer","message":"cut off in the mid
+2026-01-02T08:00:08Z INFO plain line written by the process manager

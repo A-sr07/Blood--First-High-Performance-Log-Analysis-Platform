@@ -1,0 +1,83 @@
+namespace logforge.engine.filter
+
+priv const LOG: str = """
+    2026-01-01T23:30:00Z ERROR [api] Connection timed out
+    2026-01-02T08:00:00Z WARN [api] slow query
+    2026-01-02T12:00:00Z ERROR [billing] permission denied for user 7
+    2026-01-02T18:00:00Z INFO [billing] done [req-1]
+    ERROR undated failure
+    2026-01-03T00:10:00Z FATAL [api] out of memory
+    """
+
+/// The line numbers a filter selects.
+priv fn select(f: FilterSpec) -> Vec<u64> fails { logforge.engine.search.BadTerm } {
+    let c = f.compile()?
+    let out: Vec<u64> = []
+    for r in logforge.engine.parse.parse_all(LOG, logforge.engine.parse.ParseOptions {}) { if c.matches(r) { out.push(r.line) } }
+    out
+}
+
+priv fn day(text: str) -> Option<std.time.Timestamp> { logforge.engine.timestamp.parse(text, logforge.engine.timestamp.Context {}) }
+
+test "an empty filter selects everything" { assert select(FilterSpec {})? == [1, 2, 3, 4, 5, 6] }
+
+test "severity" {
+    assert select(FilterSpec { min_severity: .Some(.Warn) })? == [1, 2, 3, 5, 6]
+    assert select(FilterSpec { severities: [.Error] })? == [1, 3, 5]
+}
+
+test "date range is inclusive and leaves out undated entries" {
+    assert select(FilterSpec { from: day("2026-01-02T08:00:00Z"), to: day("2026-01-02T12:00:00Z") })? == [2, 3]
+    assert select(FilterSpec { from: day("2026-01-02T00:00:00Z") })? == [2, 3, 4, 6]
+}
+
+test "time of day, across midnight and in another zone" {
+    let h: i64 = 3_600 * logforge.engine.timestamp.NS
+    assert select(FilterSpec { time_of_day: .Some((8 * h, 12 * h)) })? == [2, 3]
+    assert select(FilterSpec { time_of_day: .Some((22 * h, 1 * h)) })? == [1, 6]
+    // 18:00 UTC is 23:30 in India.
+    assert select(FilterSpec { time_of_day: .Some((23 * h, 23 * h + h / 2)), offset_seconds: 19_800 })? == [4]
+}
+
+test "service and category" {
+    assert select(FilterSpec { services: ["API"] })? == [1, 2, 6]
+    assert select(FilterSpec { categories: [.Timeout, .Memory] })? == [1, 6]
+    // Line 2 mentions a query but is not an error.
+    assert select(FilterSpec { categories: [.Database] })?.is_empty()
+}
+
+test "filters combine" {
+    let f = FilterSpec {
+        min_severity: .Some(.Error)
+        services: ["api", "billing"]
+        from: day("2026-01-02T00:00:00Z")
+        text: logforge.engine.search.SearchSpec { none: [logforge.engine.search.Term { text: "memory" }] }
+    }
+    assert select(f)? == [3]
+}
+
+test "a bad search term is reported" {
+    let text = logforge.engine.search.SearchSpec { all: [logforge.engine.search.Term { text: "[", kind: .Regex }] }
+    assert (try select(FilterSpec { text: move text })).is_err()
+}
+
+test "conditions nest" {
+    let r = logforge.engine.parse.parse_all("ERROR x", logforge.engine.parse.ParseOptions {})
+    let level: Condition = .MinSeverity(.Error)
+    assert level.matches(r[0])
+    let none: Condition = .NoneOf([.MinSeverity(.Error)])
+    assert !none.matches(r[0])
+    let any: Condition = .Any([.MinSeverity(.Fatal), .All([])])
+    assert any.matches(r[0])
+    let empty: Condition = .Any([])
+    assert !empty.matches(r[0])
+}
+
+test "source patterns match the path or the file name" {
+    for p in ["app.log", "*.log", "/var/log/*", "/var/*/app.*", "a?p.log", "*"] {
+        std.test.assert_eq(p, source_matches(p, "/var/log/app.log"), true)
+    }
+    for p in ["", "app", "*.txt", "var", "b*"] {
+        std.test.assert_eq(p, source_matches(p, "/var/log/app.log"), false)
+    }
+}

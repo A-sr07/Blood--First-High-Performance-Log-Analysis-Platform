@@ -1,0 +1,98 @@
+namespace logforge.engine.group
+
+priv fn template(message: str) -> str fails { BadRule } {
+    let z = Normalizer.compile(GroupingRules {})?
+    let out = std.bytes.Bytes.new()
+    z.template(message, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "messages that differ in values share a template" {
+    let want = "Database connection failed for user <n>"
+    for n in ["102", "203", "309"] { assert template("Database connection failed for user $n")? == want }
+}
+
+test "values become placeholders" {
+    let cases: Vec<(str, str)> = [
+        ("took 12.5ms for 3 items", "took <n>ms for <n> items")
+        ("peer 10.0.0.1:443 closed", "peer <ip> closed")
+        ("id 550e8400-e29b-41d4-a716-446655440000 gone", "id <id> gone")
+        ("at 0x7ffee4 in deadbeef01", "at <id> in <id>")
+        ("key a1b2c3d4e5f6x7", "key <id>")
+        ("open \"a b.txt\" failed", "open <text> failed")
+        ("can't open 'x'", "can't open <text>")
+        ("mail ana.b@example.com, bounced", "mail <email>, bounced")
+        ("GET https://x.io/a?b=1 failed", "GET <url> failed")
+        ("node-7 user42 down", "node-<n> user<n> down")
+        ("a  \t b", "a b")
+        ("", "")
+    ]
+    for c in cases { std.test.assert_eq(c.0, template(c.0)?, c.1) }
+}
+
+test "different errors stay apart" {
+    assert template("HTTP 500 from api")? != template("HTTP 404 from api")?
+    assert template("exit code 1")? != template("exit code 137")?
+    assert template("Database connection failed")? != template("Database connection closed")?
+    assert template("read failed: disk 3")? != template("write failed: disk 3")?
+}
+
+test "only the headline counts" {
+    assert template("boom 1\n  at a:3")? == template("boom 2\n  at b:9\n  at c")?
+    let a = "Traceback (most recent call last):\n  File \"a.py\", line 1\nValueError: bad"
+    let b = "Traceback (most recent call last):\n  File \"a.py\", line 1\nKeyError: bad"
+    assert template(a)? == "ValueError: bad"
+    assert template(a)? != template(b)?
+}
+
+test "rules are configurable" {
+    let custom: Vec<CustomRule> = [CustomRule { pattern: r"order [A-Z]+", placeholder: "order <order>" }]
+    let z = Normalizer.compile(GroupingRules { numbers: false, custom: move custom })?
+    let out = std.bytes.Bytes.new()
+    z.template("order ABC item 7", mut out)
+    assert out.to_str()? == "order <order> item 7"
+    z.template("order XY item 7", mut out)
+    assert out.to_str()? == "order <order> item 7"
+}
+
+test "bad custom rules are refused" {
+    for p in ["(", "x*"] {
+        assert (try Normalizer.compile(GroupingRules { custom: [CustomRule { pattern: p.clone(), placeholder: "" }] })).is_err()
+    }
+}
+
+test "long messages are cut between characters" {
+    let t = template("é".repeat(2_000))?
+    assert t.len() <= 512 && t.len() > 500
+    assert !t.contains("\u{FFFD}")
+}
+
+test "categories" {
+    let cases: Vec<(str, Category)> = [
+        ("java.net.SocketTimeoutException: Read", .Timeout)
+        ("Connection refused", .Network)
+        ("ERROR: deadlock detected", .Database)
+        ("Out Of Memory", .Memory)
+        ("the room is empty", .Other)
+        ("Invalid token supplied", .Authentication)
+        ("No such file", .NotFound)
+        ("", .Other)
+    ]
+    for c in cases { std.test.assert_eq(c.0, categorize(c.0), c.1) }
+    assert Category.parse("TimeOut") == .Some(.Timeout)
+    assert Category.parse("nope") == .None
+}
+
+test "numbers never change the group" (seed: u64, mut t: std.Tape) {
+    let a = t.pick(1_000_000)
+    let b = t.pick(1_000_000)
+    assert template("worker $a lost job $b after ${b}ms")? == template("worker $b lost job $a after ${a}ms")?
+}
+
+test "arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
+    let alphabet: [u8] = "a1Z.:/@-\"' \\0xf<>é"
+    let d = std.bytes.Bytes.new()
+    for _ in 0..t.pick(80) { d.push_byte(alphabet[t.pick(alphabet.len())]) }
+    let _ = template(std.text.from_utf8_lossy(d))?
+    let _ = categorize(d)
+}

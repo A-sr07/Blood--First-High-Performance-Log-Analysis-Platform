@@ -1,0 +1,8 @@
+timestamp,level,service,request_id,message,region
+2026-01-02T08:00:00Z,INFO,gateway,r-1,Listening,eu
+2026-01-02T08:00:02Z,ERROR,gateway,r-2,"Upstream ""orders"" returned 502, giving up",eu
+2026-01-02T08:00:03Z,ERROR,gateway,r-3,"Upstream ""carts"" returned 502, giving up",us
+2026-01-02T08:00:04Z,WARN,gateway,r-4,"Large request:
+body has two lines",us
+2026-01-02T08:00:05Z,INFO,gateway,r-5
+2026-01-02T08:00:06Z,INFO,gateway,r-6,Done,eu
