@@ -148,6 +148,35 @@ Measuring found these, and each was fixed:
 - Pruning ten million entries failed at its last step, because a list of all entries was collected in memory.
 - Deleting one million entries took 50 seconds, because each step searched for its entries anew. Going through ranges takes 8.
 
+## The server
+
+`logforge serve` in Phase 5, on the same kind of machine, with one million stored entries. `curl` measured the time from request to complete answer on the same computer. Values are the median of three requests, except where noted.
+
+| Request | Time | Answer |
+|---|---|---|
+| `/api/health` | 0.9 ms | |
+| `/api/logs`, newest 100 | 1.4 ms | 22 KB |
+| `/api/logs?limit=1000` | 6.3 ms | 213 KB |
+| `/api/errors`, newest 100 | 29 ms | 24 KB |
+| `/api/logs?service=billing&level=ERROR` | 26 ms | 25 KB |
+| `/api/logs/search`, a frequent text | 7.6 ms | 26 KB |
+| `/api/logs/search`, a text that never occurs | 1,827 ms | Empty, after looking at every entry |
+| `/api/errors/groups` | 160 ms | |
+| `/api/services` | 334 ms | |
+| `/api/logs/export?format=csv`, 50,000 entries | 90 ms | 5.3 MB |
+| `/api/stats`, whole report | 1,471 ms | 40 KB |
+| `/api/stats` again, nothing new | 0.9 ms | 40 KB |
+| `/api/datasets/compare`, a dataset of one million entries with itself | 3,117 ms | |
+| `/api/logs/upload`, 83 MB, one million entries (one run) | 8,343 ms | |
+
+- 120 requests for 50 entries, sent at once, were all answered in 44 ms (one run). Of 300 sent at once, 128 were answered and the others refused, as intended.
+- Health answers took less than 1 ms while two analyses of all entries ran.
+- 180 requests one after another on one connection took 55 ms (one run).
+- Memory was 15 MB after the start. It peaked at 160 MB during the requests above, and at 420 MB with the upload.
+- At rest the server used 20 ms of processor time in 10 seconds.
+
+A search that finds little in a much larger database does not finish in its two seconds. The answer then says so, and the next request goes on. A text index makes rare words fast.
+
 ## The engine on one thread
 
 Measured in Phase 2. The Phase 3 changes left analysis on one thread at the same speed: old and new builds took 738 and 744 ms side by side.

@@ -29,14 +29,16 @@ fn Desk.work(desk: Desk) needs { http.App } {
 /// Tasks for each queue, and requests that may wait in it.
 const QUICK_TASKS: u64 = 4
 const SLOW_TASKS: u64 = 2
-priv const QUICK_WAITING: u64 = 24
 priv const SLOW_WAITING: u64 = 8
 priv const WRITES_WAITING: u64 = 4
 
-/// HTTP workers. Each one stays with its request until there is an answer. So there is one for
-/// every request that is being worked on or waits, and a few that are free to say that a queue is
-/// full. With fewer, waiting imports could keep the quick requests out.
-const RELAYS: u64 = QUICK_TASKS + QUICK_WAITING + SLOW_TASKS + SLOW_WAITING + 1 + WRITES_WAITING + 5
+/// HTTP workers. Each one stays with its request until there is an answer. Analyses and changes can
+/// hold at most 15 of them, because their queues are short and refuse what does not fit. The others
+/// are always there for quick requests.
+const RELAYS: u64 = 48
+/// All requests in the server at one moment. Those without a worker wait for one, which takes
+/// milliseconds as long as the quick ones are quick. `http` refuses any more.
+const MOST_REQUESTS: u64 = 128
 
 pub struct Desks {
     /// Reads that take milliseconds, or at most the time for a search.
@@ -47,7 +49,7 @@ pub struct Desks {
     pub writes: Desk
 }
 
-fn Desks.new() -> Desks { Desks { quick: Desk.new(QUICK_WAITING), slow: Desk.new(SLOW_WAITING), writes: Desk.new(WRITES_WAITING) } }
+fn Desks.new() -> Desks { Desks { quick: Desk.new(RELAYS), slow: Desk.new(SLOW_WAITING), writes: Desk.new(WRITES_WAITING) } }
 
 fn Desks.close(d: Desks) {
     d.quick.errands.close()

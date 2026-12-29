@@ -15,6 +15,8 @@ pub struct ImportOptions {
     pub choices: str
     /// Import files again although they were imported before.
     pub again: bool = false
+    /// Left out of the paths that are stored and shown, when they begin with it.
+    pub folder: str = ""
 }
 
 /// What became of one file.
@@ -314,7 +316,8 @@ pub fn import_files(paths: [str], filter: logforge.engine.filter.Condition, opti
     for p in paths { progress.total += logforge.ingest.file_size(p) }
     for path in paths {
         if result.interrupted { break }
-        let f = FileImport { path: path.clone(), outcome: .Imported, entries: 0, stored: 0, earlier_session: .None, error: .None }
+        let name: str = if !options.folder.is_empty() && path.starts_with(options.folder) { path[options.folder.len()..].clone() } else { path.clone() }
+        let f = FileImport { path: move name, outcome: .Imported, entries: 0, stored: 0, earlier_session: .None, error: .None }
         import_file(path, filter, options, mut parser, mut recorder, mut result, mut f, mut progress, tick)?
         if f.error is .Some(_) { f.outcome = .Failed }
         result.stored += f.stored
@@ -354,7 +357,7 @@ priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options
     defer logforge.ingest.Source.close(move source)
     let session = if result.session is .Some(id) { id } else { begin_session("import", options.name, options.choices, options.parse.redact is .Some(_))? }
     result.session = .Some(session)
-    l.file = add_file(session, path)?
+    l.file = add_file(session, f.path)?
     if l.pending is .Some(e) {
         let _ = lift(try sql"UPDATE files SET continues = ${e.id}, start_at = ${from.to_i64()} WHERE id = ${l.file}".exec())?
         // Its head may have been shorter than usual, so it is hashed again.

@@ -35,7 +35,7 @@ test "a followed file is stored with the place where it was read up to" {
 }
 
 /// Writes over a second connection, while the first one is in the middle of writing.
-priv fn write_meanwhile(path: str, session: i64, mut k: Keeper) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { StoreError, sql.Error } {
+priv fn write_meanwhile(path: str, session: i64, mut k: Keeper) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { StoreError, sql.Error } {
     sql.tx_write { mut _tx =>
         provide { sql.sqlite.Open(path, trusted: true, busy_ms: 20) } { k.write(session, at(10), false)? }
     }?

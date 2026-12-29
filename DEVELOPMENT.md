@@ -41,17 +41,19 @@ Run these in the repository root.
 
 | Purpose | Command | Expected |
 |---|---|---|
-| Fetch locked packages | `blood pkg fetch` | `13 verified dependencies` |
+| Fetch locked packages | `blood pkg fetch` | `14 verified dependencies` |
 | Check types and ownership | `blood check` | `ok: check` |
 | Run all tests | `blood test` | `failed=0 skipped=0 refused=0`, exit code 0 |
-| Test LogForge only | `blood test cli store engine ingest bench` | The same, in less time |
+| Test LogForge only | `blood test cli server store engine ingest bench` | The same, in less time |
+| Test the server only | `blood test server` | The same. Eight of these tests use a real connection on `127.0.0.1` |
 | Run property tests with more inputs | `blood test engine --seeds 0:300 -k arbitrary` | `failed=0` |
 | Run tests with optimisation | `blood test cli engine --release` | The same |
 | Lint | `blood lint` | `ok: 0 lint findings` |
 | Compare the history with the files on more random logs | `blood test store --seeds 0:300 -k "a search in the history"` | `failed=0` |
 | Build | `mkdir -p build && blood build logforge.main -o build/logforge` | `ok: built logforge.main` |
 | Run | `./build/logforge analyze samples/app.log` | A report that begins `13 entries` |
-| Check the built program | `tests/end_to_end.sh` | `0 failed` |
+| Try the server | `./build/logforge serve --db /tmp/dev.db -v`, then `curl http://127.0.0.1:8471/api/health` | `"status":"ok"` |
+| Check the built program | `tests/end_to_end.sh` | `0 failed`. The part for the server needs `curl` |
 | Build the developer tool | `blood build logforge.bench.main -o build/logforge-bench` | `ok: built logforge.bench.main` |
 | Analyse the samples | `./build/logforge-bench report samples/app.log` | JSON with `"entries": 13` |
 | Measure the engine | See [benchmarks](docs/BENCHMARKS.md) | One line with time and peak memory |
@@ -76,6 +78,7 @@ SQLite needs no installation. It is a Blood package that `blood pkg fetch` downl
 | `blood trap: <code>` | The program broke a runtime rule, such as an index out of range |
 | Exit code 2 from `blood test` | No test matched the name |
 | `the disk is full, or the database is damaged` | Blood's SQLite package reports both the same way. Make room, then run `logforge db check` |
+| `Address already in use` | Another program, perhaps a second `logforge serve`, has the port. Choose another with `--port` |
 | `the database is in use by another program` | Another LogForge has been writing for more than five seconds. Try again |
 
 ## Upgrading Blood

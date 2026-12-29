@@ -13,6 +13,7 @@
 | `compare OLD NEW` | Show errors that are new, changed or gone |
 | `import FILES` | Store entries in the database |
 | `sessions`, `groups`, `reports` | List what is stored: imports and watches, errors, saved reports |
+| `serve` | Answer HTTP requests from programs and browsers on this computer |
 | `db COMMAND` | Look after the database: size, checks, text index, retention, backup and restore |
 | `version`, `help` | Print the version, or help |
 
@@ -109,6 +110,14 @@ logforge watch app.log --level WARN
 
 When a file is renamed or deleted, the rest of it is still read. When a file is emptied in place, lines written since the last look, normally a quarter of a second, are lost.
 
+## Serving
+
+```sh
+logforge serve --watch app.log
+```
+
+Offers the database at `http://127.0.0.1:8471/api/` until Ctrl+C. `--watch` also follows a file, as `watch --store` does. [The HTTP API](API.md) lists all options and addresses. The server cannot be reached from other computers.
+
 ## Large files
 
 Files are read in pieces, so memory does not grow with their size. `analyze`, `stats`, `export` and `compare` use one thread for each processor when there is enough to read, at least 4 MiB each; `--jobs` sets the number. The result does not depend on it. A CSV file or standard input is read by one thread, because a quoted cell may contain line breaks. [Benchmarks](BENCHMARKS.md) has measurements.
@@ -119,7 +128,7 @@ Ctrl+C stops reading and prints the result so far. When only LogForge gets the s
 
 | Code | Meaning |
 |---|---|
-| 0 | Success, also when nothing matched, and when Ctrl+C ended `watch` |
+| 0 | Success, also when nothing matched, and when Ctrl+C ended `watch` or `serve` |
 | 1 | Something could not be read or written. Results of the readable files are still printed |
 | 2 | Wrong usage, or something the database cannot do, such as deleting a session that does not exist |
 | 130 | Interrupted. The result covers what was read |

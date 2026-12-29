@@ -25,7 +25,7 @@ priv fn paged(sel: Selection, request: PageRequest, patience: u64) -> Vec<i64> n
     out
 }
 
-@derive(sql.Row)
+@derive(sql.Row, Copy)
 priv struct Key { id: i64, time_ns: Option<i64> }
 
 test "pages show every wanted entry once and in order, from both ends" (seed: u64, mut t: std.Tape) {

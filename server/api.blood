@@ -73,7 +73,7 @@ pub enum GroupSort { Errors, Latest }
 pub enum Detail { Full, Totals }
 
 /// How deep the statistics go.
-@derive(http.Query, Eq, Show)
+@derive(http.Query, Copy, Eq, Show)
 pub struct StatsOptions {
     pub detail: Detail = .Full
     pub top: u64 = 10

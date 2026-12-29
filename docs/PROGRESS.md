@@ -2,8 +2,8 @@
 
 Update this file at the end of every work session. Git holds the authoritative version of every file.
 
-**Current phase:** 4 of 7, the database. Its tasks are complete and it awaits the owner's review, as do Phases 1 to 3.
-**Next:** Phase 5, the HTTP server. The owner has already sent the prompts for Phases 2 to 7.
+**Current phase:** 5 of 7, the HTTP server. Its tasks are complete and it awaits the owner's review, as do Phases 1 to 4.
+**Next:** Phase 6, the dashboard. The owner has already sent the prompts for Phases 2 to 7.
 
 The pull requests build on each other: each phase starts from the branch of the one before.
 
@@ -12,6 +12,35 @@ The pull requests build on each other: each phase starts from the branch of the 
 The owner's directive of 29 December 2026 moved development into Claude Projects. VS Code and the owner's own computer are not part of the workflow. Work runs in a cloud Linux container with a real terminal, Blood compiler and Git. If a later session has no compiler, it must label its code unverified and give the exact commands to check it.
 
 Label every result as **verified** (it ran), **statically reviewed** (it was read) or **unverified**.
+
+## Phase 5 deliverables
+
+| Deliverable | Location | State |
+|---|---|---|
+| 23 endpoints for entries, search, errors, statistics, services, reports, datasets, monitoring and events | `server/api.blood`, `types.blood`, `service.blood` | Verified |
+| Parameter checks, one form for all errors | `server/validate.blood`, `problem.blood` | Verified |
+| Uploads and imports from a folder | `server/service.blood` | Verified |
+| Live events with reconnection; watched files; retention while serving | `server/live.blood`, `board.blood` | Verified |
+| Access rules, rate limit, security headers | `server/access.blood` | Verified |
+| Queues between the HTTP workers and the database | `server/desk.blood`, `serve.blood` | Verified |
+| OpenAPI document | `server/openapi.blood`, `/api/openapi.json` | Verified against the routes. Not checked with an outside validator |
+| Command `serve` | `cli/serve.blood` | Verified |
+| Paging, storing of followed files, burst alarm, shared by the commands and the server | `store/page.blood`, `store/follow.blood`, `engine/anomaly.blood` | Verified |
+| API guide | `docs/API.md` | Done. Its examples were run |
+
+New: every file in `server/`, `cli/serve.blood`, `store/page.blood`, `store/follow.blood`, their tests, `docs/API.md`. Modified: `store/history.blood`, `query.blood`, `import.blood`, `error.blood` and tests; `engine/anomaly.blood`, `analyze.blood`, `compare.blood`, `parser.blood`; `ingest/ingest.blood`; `cli/watch.blood`, `main.blood` and tests; `tests/end_to_end.sh`, the package files and the documents. Dependencies `http` and `ratelimit`, both Blood's own, now belong to the application.
+
+The names of the endpoints are those of the plan. Added to it: `/api/logs/export`, `/api/reports/{id}/export`, `DELETE /api/reports/{id}`, `/api/datasets/{id}`, `/api/datasets/compare`, `/api/monitor` and `/api/openapi.json`, because the dashboard needs them.
+
+### For Phase 6
+
+- `docs/API.md` has everything the dashboard needs, with a short `EventSource` example. The planned pages map to `/api/stats` (overview, timeline, anomalies), `/api/logs` and `/api/logs/search` (explorer), `/api/errors/groups`, `/api/services`, `/api/stream` with `/api/monitor` (live view), `/api/logs/upload` and `/api/datasets` (uploads), `/api/reports` and `/api/datasets/compare`.
+- The files of the dashboard can be served from `Guarded` in `server/access.blood`, or as routes of `Api`. They need their own `Content-Security-Policy`: today every answer says `default-src 'none'`. Keep `'self'` and avoid inline scripts.
+- Pages from this server pass the `Origin` check without any change. A development server on another port does not.
+- `/api/stats` takes about 1.5 seconds for a million entries. Ask for `detail=totals` for quick numbers, and use the totals in the events.
+- A page may be short with `"complete": false`. The explorer must then offer to go on with `next`.
+- Text from logs is untrusted. Put it into the page as text and never as HTML.
+- To change a parameter or field, change `server/api.blood` or `types.blood`. A test fails when the OpenAPI document or the list of known parameters does not follow.
 
 ## Phase 4 deliverables
 
@@ -28,13 +57,6 @@ Label every result as **verified** (it ran), **statically reviewed** (it was rea
 | Database guide | `docs/DATABASE.md` | Done |
 
 New: every file in `store/`, `engine/redact.blood`, `cli/import.blood`, `cli/history.blood`, `cli/database.blood`, `cli/history_tests.blood`, `bench/store.blood`, `docs/DATABASE.md`. Modified: the rest of `cli/`, `engine/parser.blood`, `model.blood`, `search.blood`, `render.blood`, `ingest/ingest.blood`, `tail.blood`, `bench/main.blood`, their tests, `tests/end_to_end.sh`, the package files and the documents. Dependencies `sql` and `sql.sqlite`, which the capability tests already used, now belong to the application.
-
-### For Phase 5
-
-- The server can use `logforge.store` as the CLI does. Every function asks for `sql.Db`; the server provides one `sql.sqlite.Open` with `readers`.
-- `store.scan`, `analyze_stored`, `error_groups`, `sessions`, `saved_reports` and `delete_session` match the planned endpoints for logs, statistics, error groups, reports and datasets. Paging through `scan` by entry number does not exist yet.
-- `store.import_stream` accepts chunks from any source, such as an upload.
-- A function that takes `tick` calls it often and stops when it returns false. Long ones must not run on the thread that serves requests.
 
 ## Phase 3 deliverables
 
@@ -80,6 +102,20 @@ All files above are new. Modified: `workspace.blood`, `engine/package.blood`, `.
 All of these files were new in Phase 1, except `README.md`, which replaced a one-line title.
 
 ## Verified results
+
+Phase 5, 29 December 2026, Blood 0.0.26, Ubuntu 24.04:
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint` | `ok: check`, no findings |
+| `blood test` | 313 passed, 0 failed, 0 refused: CLI 39, server 35, store 34, engine, ingest and bench 134, fundamentals and capabilities 71 |
+| Requests over real connections on `127.0.0.1`: 15 malformed ones, 100 at once during an upload, answers of over 4 MB, clients that leave early | Answered or refused as intended, and the server went on |
+| Event stream: new entries, eight lost connections, reconnection with `Last-Event-ID`, too many listeners | As described in `docs/API.md` |
+| Database locked by another program; database that fails | 503 and 500 with a reason, and writing works again afterwards |
+| 300 random cursors | Refused or answered, and never a trap |
+| `tests/end_to_end.sh` on the built program: also listening address, a port in use, `import` beside the server, killed during an upload, Ctrl+C with a listener, SIGTERM | 56 passed, 0 failed |
+| Heavy regular expressions on a million entries through the API | Ended after 2 seconds, with 72 MB of memory |
+| Speed and memory with a million entries | `docs/BENCHMARKS.md` |
 
 Phase 4, 29 December 2026, Blood 0.0.26, Ubuntu 24.04:
 
@@ -129,6 +165,17 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 | Decision | Reason |
 |---|---|
+| Listening on `127.0.0.1` cannot be changed by an option | The server has no accounts. SSH forwarding reaches it safely from elsewhere |
+| Server-sent events | News flows in one direction, browsers reconnect on their own, and `http` supports them. The owner preferred them |
+| Events never quote entries | The owner's rule. The page asks for entries with its own filters |
+| An upload is the raw body, not a form | `http` has no multipart parser, and `fetch` can send a file as it is |
+| Uploads are imported from a file system in memory by the usual import | One way to recognise, continue and redact. No temporary files with secrets |
+| Uploads are always redacted | Whoever reaches the server can read what is stored |
+| Importing from the server's disk only from a folder named at the start | Protection against reading any file |
+| Unknown parameters are errors | A misspelled filter would otherwise return everything |
+| Datasets are the sessions of the store | The same thing with the word of the plan |
+| Separate queues for quick reads, analyses and changes | A long import must not stop the others |
+| The server looks at the database twice a second | It then also notices what other programs store |
 | The database is SQLite through Blood's `sql` and `sql.sqlite` | The owner asked for Blood's own packages. They were tested first, and measured with up to 10 million entries |
 | SQL narrows down, the engine decides | Searches in files and in the history must agree, and SQLite here has no `REGEXP` |
 | Redaction is on by default for everything stored, and off for output | A stored secret stays for a long time and is copied by backups. Output is seen by the person who already has the log |
@@ -160,6 +207,10 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Not verified
 
+- The server with a real browser. Phase 6 will do that. Requests were made with `curl` and by the tests.
+- That a listener which reads too slowly is disconnected. The limits are set, and were only reviewed.
+- The server over days, and on systems with few threads allowed. It uses about 60.
+- The OpenAPI document with other tools.
 - A real power failure. Killed processes and full disks were tested.
 - The database on network drives, and with more than 10 million entries.
 - Whether the redaction rules find the secrets of real logs. They were tested with invented ones.
@@ -171,6 +222,10 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Known issues
 
+- Every user of the same computer can use the server while it runs.
+- An upload is held in memory up to three times: 83 MB took 420 MB.
+- Refusals that `http` sends before LogForge sees a request are plain text, not JSON.
+- After a restart, `serve --watch` goes on where it stopped only if the file is still the same one. A file that was replaced meanwhile is read from its start.
 - `blood-lang.org` is blocked from the cloud environment. The repository supplied the same installer and guides.
 - `sql` cannot run `REGEXP`, `FdLineReader` cannot follow a growing file, and `std.time` reads only RFC 3339 timestamps. The compatibility report gives the alternatives.
 
@@ -185,6 +240,6 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 - Entries exported as `--format json` are one array, which LogForge does not read back. Use `jsonl`.
 - When a file is emptied in place, lines written since the last look are lost to `watch`.
 
-## Remaining in Phase 4
+## Remaining in Phase 5
 
 Owner review.

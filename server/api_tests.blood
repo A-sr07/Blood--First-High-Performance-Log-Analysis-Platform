@@ -42,7 +42,7 @@ priv fn refused(r: http.TestRes) -> str fails { std.Malformed } {
 }
 
 /// `id`s of a page in their order.
-priv fn ids(p: EntryPage) -> Vec<i64> fails { std.json.Bad, std.NotFound } {
+priv fn ids(p: EntryPage) -> Vec<i64> {
     let out: Vec<i64> = []
     for e in p.entries { out.push(std.num.parse_i64(e.json[6..std.bytes.find_byte(e.json, 0, e.json.len(), ',')]) ?? -1) }
     out
@@ -123,16 +123,16 @@ test "entries come in pages, in either order" {
         let board = Board.new()
         defer board.release()
         two_uploads(board)?
-        assert ids(read<EntryPage>(board, "/api/logs")?)? == [8, 7, 6, 4, 3, 2, 1, 5]
-        assert ids(read<EntryPage>(board, "/api/logs?order=asc")?)? == [1, 2, 3, 4, 6, 7, 8, 5]
-        assert ids(read<EntryPage>(board, "/api/logs?sort=entry")?)? == [8, 7, 6, 5, 4, 3, 2, 1]
+        assert ids(read<EntryPage>(board, "/api/logs")?) == [8, 7, 6, 4, 3, 2, 1, 5]
+        assert ids(read<EntryPage>(board, "/api/logs?order=asc")?) == [1, 2, 3, 4, 6, 7, 8, 5]
+        assert ids(read<EntryPage>(board, "/api/logs?sort=entry")?) == [8, 7, 6, 5, 4, 3, 2, 1]
         for how in ["sort=time&order=desc", "sort=time&order=asc", "sort=entry&order=desc", "sort=entry&order=asc"] {
-            let whole = ids(read<EntryPage>(board, "/api/logs?$how")?)?
+            let whole = ids(read<EntryPage>(board, "/api/logs?$how")?)
             let parts: Vec<i64> = []
             let cursor = ""
             for _ in 0..9 {
                 let p = read<EntryPage>(board, "/api/logs?limit=3&$how$cursor")?
-                for i in ids(p)? { parts.push(i) }
+                for i in ids(p) { parts.push(i) }
                 assert p.complete && p.entries.len() <= 3
                 let .Some(next) = p.next else { break }
                 cursor = "&cursor=$next"
@@ -166,11 +166,11 @@ test "filters and searches choose entries" {
         cases.push(("/api/errors", [8, 7, 3, 2]))
         cases.push(("/api/errors?level=fatal", [8]))
         cases.push(("/api/errors?level=info&q=out", [8, 7, 3]))
-        for (target, wanted) in cases { assert ids(read<EntryPage>(board, target)?)? == wanted }
+        for (target, wanted) in cases { assert ids(read<EntryPage>(board, target)?) == wanted }
         // The group of an error leads to its entries.
         let groups = read<ErrorGroups>(board, "/api/errors/groups")?
         assert groups.groups[0].errors == 2 && groups.groups[0].datasets == 2 && groups.groups[0].template.contains("timed out")
-        assert ids(read<EntryPage>(board, "/api/errors?group=${groups.groups[0].id}")?)? == [7, 3]
+        assert ids(read<EntryPage>(board, "/api/errors?group=${groups.groups[0].id}")?) == [7, 3]
     }
 }
 
@@ -261,7 +261,7 @@ test "datasets are listed, compared and deleted" {
         let r = call(board, Settings {}, http.TestReq.delete("/api/datasets/1"))
         assert r.status == 200 && r.json<Deleted>()? == Deleted { entries: 5 }
         assert refused(call(board, Settings {}, http.TestReq.delete("/api/datasets/1")))? == "404 no_dataset" && refused(get(board, "/api/datasets/1"))? == "404 no_dataset"
-        assert ids(read<EntryPage>(board, "/api/logs")?)? == [8, 7, 6]
+        assert ids(read<EntryPage>(board, "/api/logs")?) == [8, 7, 6]
         // The one that receives watched entries has to stay while they come.
         assert board.set_monitor(Monitor { watching: true, dataset: .Some(2), ..board.monitor() })
         assert refused(call(board, Settings {}, http.TestReq.delete("/api/datasets/2")))? == "409 in_use"
@@ -291,8 +291,10 @@ test "files are imported from the import folder and from nowhere else" {
         assert read<DatasetList>(board, "/api/datasets")?.datasets.is_empty()
         let r = call(board, on, ask)
         let a: ImportAnswer = r.json<ImportAnswer>()?
-        assert r.status == 201 && a.stored == 8 && a.files.len() == 2 && a.files[1].path == "/in/sub/b.log"
-        assert read<DatasetDetail>(board, "/api/datasets/1")?.dataset.name == "both"
+        assert r.status == 201 && a.stored == 8 && a.files.len() == 2 && a.files[1].path == "sub/b.log"
+        let d = read<DatasetDetail>(board, "/api/datasets/1")?
+        // Where the folder lies on this computer stays unknown.
+        assert d.dataset.name == "both" && d.files[1].path == "sub/b.log"
         assert call(board, on, ask).status == 200
     }
 }

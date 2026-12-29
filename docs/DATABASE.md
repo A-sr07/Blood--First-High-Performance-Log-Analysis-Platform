@@ -130,7 +130,7 @@ Changes of the schema are numbered migrations in `store/schema.blood`. LogForge 
 
 ## For developers
 
-`logforge.store` asks for the `sql.Db` service and never opens a file on its own, except to create, back up and restore one. The CLI provides a file, tests provide `sql.sqlite.Memory`, and the Phase 5 server will provide its own connection.
+`logforge.store` asks for the `sql.Db` service and never opens a file on its own, except to create, back up and restore one. The CLI and the server provide a file, and tests provide `sql.sqlite.Memory`.
 
 ```blood
 logforge.store.make_ready(path, verify: true)?
@@ -146,8 +146,12 @@ provide { sql.sqlite.Open(path, trusted: true) } {
 | `recorder.blood`, `codec.blood` | Bulk insertion; how a record becomes a row |
 | `import.blood` | Files and streams, recognising files, going on |
 | `query.blood`, `index.blood` | Building queries and searching; the text index |
+| `page.blood` | One page of a long result, sorted by time or by arrival |
+| `follow.blood` | Storing files that are being followed, for `watch --store` and `serve --watch` |
 | `history.blood` | Sessions, error groups, reports, monitors, analysis of stored entries |
 | `maintenance.blood` | Size, checks, deletion, retention, compaction, backup, restore |
+
+`page` returns entries sorted by time or by number, from either end, and the place where the next page begins. It continues from a place and does not count skipped entries, because `OFFSET` keeps them all in memory. Entries without a time come last.
 
 One connection writes at a time, and readers are not blocked by it. A writer waits up to five seconds for another one.
 

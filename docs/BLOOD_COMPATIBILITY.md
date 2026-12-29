@@ -35,8 +35,10 @@ How to read the evidence:
 |---|---|---|
 | SQLite through `sql` and `sql.sqlite` | `sql.insert_many`, `sql"... $value"`, `sql.sqlite.Open`, `sql.sqlite.Memory`, FTS5 `MATCH`. All tested | `REGEXP` (tested: refused). Documented gaps: `EXPLAIN`, `ANALYZE`, recursive `WITH`, `RIGHT` and `FULL` joins, FTS5 `prefix=` |
 | SQLite at scale | Files of 1.7 GB with 10 million entries, write-ahead log, crash recovery, `VACUUM`, foreign keys, migrations. Tested, `store/`. SQLite 3.55 reads the files and finds them sound | See [SQLite in practice](#sqlite-in-practice) |
-| HTTP through `http` | `@derive(http.Api)`, `http.App`, `http.call`, `http.BoundServer`. JSON, 404 and 405 tested in memory | No multipart parser was found in the source. Request bodies are buffered, with a 1 MiB default limit (`Config.max_body`) |
-| Live events | `http.Outcome.Sse`, `http.SseHub.Memory`, `http.Ticker`. Tested over a real local socket | Not in the basic `http.App` interface; needs `http.Exchange` |
+| HTTP through `http` | Routes, typed parameters, JSON, problem answers, workers, limits and graceful shutdown. Tested, `server/` | See [HTTP in practice](#http-in-practice). No multipart parser. Request bodies are buffered, with a 1 MiB default limit (`Config.max_body`) |
+| Live events | `http.Outcome.Sse`, `http.SseHub.Memory`. Tested with lost and returning connections, `server/server_tests.blood` | Not in the basic `http.App` interface; needs `http.Exchange` |
+| OpenAPI | `std.JsonSchema` makes the schemas, and `http.Router` knows the routes. Tested, `server/openapi_tests.blood` | `http` has no finished document. LogForge puts it together |
+| Rate limits | `ratelimit.AtomicLimiter`. Tested | |
 | Timestamps through `std.time` | `parse_rfc3339`, `format_rfc3339`. Tested | No parser for Apache, syslog or comma-fraction formats (tested: refused). LogForge must write these |
 | Following a growing file | `std.sys.Fs.read_some` and `read_at` continue after the end. Tested, and used by `watch` | `FdLineReader` stays at the end of the file. Tested |
 | File change events through `watch` | `watch.Watch.open`, `attach`, `next_batch`. Tested | `next_batch` needs `std.os.Libc`, so the package that uses it must declare `ffi` |
@@ -86,6 +88,21 @@ Found by measuring `sql.sqlite` with 1 to 10 million entries. The first column i
 
 Also: `std.sys.Fs.stat` describes a link and not the file it leads to. `stat_follow_os` follows it.
 
+## HTTP in practice
+
+Found while building the server with `http`.
+
+| Behaviour | What LogForge does |
+|---|---|
+| A handler that runs on a worker may only use services that threads can share. `sql.Db` is not one | Workers pass requests over a channel to tasks that own the database |
+| A handler on the main thread blocks all connections | Every address uses `body_plan: .Worker` |
+| `Channel.send` waits when the channel is full, although it returns a `Full` error in its type | `try_send`, which refuses at once |
+| Signals that arrive before `std.sys.Signals.open` end the process, also when only another thread existed by then | Opens them before the first thread starts |
+| Unknown query parameters are ignored | Compares them with the parameters that the address declares |
+| Errors for wrong parameters, bodies, addresses and methods have different forms | Middleware gives all of them one form. The refusals that `http` sends before any handler stay plain text |
+| A trap in a handler ends the server. Cutting a `str` inside a letter is one | Looks at the bytes first, and tests with random input |
+| `Host` is required but not checked | Accepts only names of this computer |
+
 ## Large files
 
 A throwaway Blood program counted the lines of a generated 434 MB file with `FdLineReader`. It read all 5,000,000 lines in 0.17 seconds and used 13 MB of memory at its peak.
@@ -96,7 +113,7 @@ This was one run on a 4-core cloud machine with the file already in memory, and 
 
 | Package | Capabilities |
 |---|---|
-| `regex`, `csv`, `html` | None |
+| `regex`, `csv`, `html`, `ratelimit` | None |
 | `sql` | `Clock` |
 | `sql.sqlite` | `Clock`, `Fs`, `Stdio` |
 | `http` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |

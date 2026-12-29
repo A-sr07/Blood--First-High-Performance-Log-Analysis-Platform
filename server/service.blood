@@ -118,6 +118,9 @@ priv fn check_upload(data: [u8]) fails { http.Answered } {
     if std.bytes.find_byte(start, 0, start.len(), 0) < start.len() { fail refuse(415, "unsupported_type", "the file is not text") }
 }
 
+/// The folder with the slash that follows it in the paths of its files.
+priv fn inside_of(folder: str) -> str { if folder.ends_with("/") { folder.clone() } else { "$folder/" } }
+
 /// The file that a request names inside the import folder, as a full path without links.
 priv fn file_to_import(folder: str, name: str) -> str needs { std.sys.Fs } fails { http.Answered } {
     // The same answer whether the file is missing or lies outside, so that nothing can be found out.
@@ -126,8 +129,7 @@ priv fn file_to_import(folder: str, name: str) -> str needs { std.sys.Fs } fails
     if name.is_empty() || name.len() > 4_096 || std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() || std.path.is_abs(name) { fail refuse(422, "no_file", missing) }
     for part in name.split("/") { if part == ".." { fail refuse(422, "no_file", missing) } }
     let path = (try std.sys.Fs.resolve(std.path.join(folder, name))).ok() ?? fail refuse(422, "no_file", missing)
-    let inside = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
-    if !path.starts_with(inside) { fail refuse(422, "no_file", missing) }
+    if !path.starts_with(inside_of(folder)) { fail refuse(422, "no_file", missing) }
     let info = (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() ?? fail refuse(422, "no_file", missing)
     if !(info.kind is .File) { fail refuse(422, "no_file", missing) }
     path
@@ -179,7 +181,7 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
                 out.len() < PAGE_BYTES
             }, { _ => std.sys.Clock.now() < until && !board.ending() })?
         } catch {
-            logforge.engine.search.BadTerm { text, reason } => fail bad_term(logforge.engine.search.BadTerm { text, reason })
+            logforge.engine.search.BadTerm { text: term, reason } => fail bad_term(logforge.engine.search.BadTerm { text: term, reason })
             e => fail refusal(e)
         }
         let (content_type, name) = match kind { .Jsonl => ("application/x-ndjson", "logforge.jsonl"), .Csv => ("text/csv; charset=utf-8", "logforge.csv"), .Text => ("text/plain; charset=utf-8", "logforge.log") }
@@ -259,9 +261,9 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
     fn create_report(wanted: ReportRequest) -> ReportInfo fails { http.Answered } {
         let name = title_of(wanted.name)?
         let filter = EntryFilter { dataset: wanted.datasets.clone(), level: wanted.level.clone(), severity: wanted.severity.clone(), from: wanted.from.clone(), to: wanted.to.clone(), zone: wanted.zone.clone(), service: wanted.service.clone(), source: wanted.source.clone(), category: wanted.category.clone(), request_id: wanted.request_id.clone(), group: .None }
-        let text = TextFilter { q: wanted.q.clone(), any: [], exclude: [], mode: .Text, case_sensitive: false }
+        let contains = TextFilter { q: wanted.q.clone(), any: [], exclude: [], mode: .Text, case_sensitive: false }
         // Examples of messages become a part of the report, so secrets are hidden in any case.
-        let sel = filter.selection(.Some(text))?
+        let sel = filter.selection(.Some(contains))?
         sel.redact = .Some(hiding()?)
         let (a, _) = analysis(board, settings, sel, analyze_options(wanted.top, wanted.interval)?)?
         if a.interrupted { fail refuse(503, "too_much", "the analysis took too long and was not saved; choose fewer entries, or use logforge analyze --stored --save") }
@@ -304,7 +306,7 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
         for f in wanted.files { paths.push(file_to_import(folder, f)?) }
         let (parse, choices) = parse_options(wanted.format, wanted.zone, wanted.multiline)?
         let name = title_of(wanted.name ?? logforge.engine.render.shorten(std.text.join(wanted.files, ", "), 100))?
-        imported(answered(try logforge.store.import_files(paths, .All([]), logforge.store.ImportOptions { name, parse, choices, again: wanted.again }, { _ => !board.ending() }))?)?
+        imported(answered(try logforge.store.import_files(paths, .All([]), logforge.store.ImportOptions { name, parse, choices, again: wanted.again, folder: inside_of(folder) }, { _ => !board.ending() }))?)?
     }
 
     fn compare(old: u64, new: u64, top: Option<u64>) -> logforge.engine.analyze.Comparison fails { http.Answered } {

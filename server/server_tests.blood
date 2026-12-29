@@ -225,17 +225,15 @@ test "many requests at once are all answered, also while a log is being stored" 
             let requests: Vec<str> = []
             for i in 0..8 { requests.push(get_request(targets[i])) }
             requests.push(post_request("/api/logs/upload?name=b.log", lines_of(30_000).replace("answered", "stored")))
-            for i in 0..56 { requests.push(get_request(targets[i % targets.len()])) }
+            for i in 0..91 { requests.push(get_request(targets[i % targets.len()])) }
             let answers = all_at_once(port, requests)
-            assert answers.len() == 65
-            let ok: u64 = 0
-            let later: u64 = 0
-            for a in answers {
-                if status(a) == "200" { ok += 1 }
-                // The queue for analyses is short, and says so.
-                if status(a) == "503" && a.contains("overloaded") { later += 1 }
+            assert answers.len() == 100 && status(answers[8]) == "201"
+            for i in 0..100 {
+                let target = if i == 8 { continue } else if i < 8 { targets[i] } else { targets[(i - 9) % targets.len()] }
+                // The queue for analyses is short, and says so. All others are answered.
+                let is_slow = target == "/api/stats" || target == "/api/services"
+                assert status(answers[i]) == "200" || (is_slow && status(answers[i]) == "503" && answers[i].contains("overloaded"))
             }
-            assert status(answers[8]) == "201" && ok + later == 64 && ok >= 50
             assert content(fetch(port, "/api/stats?detail=totals")).contains("\"entries\":32000,")
         })?
     }

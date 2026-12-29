@@ -34,15 +34,13 @@ priv fn serve(path: str, settings: Settings, board: view Board, signals: Option<
     provide { http.PipeLane.None, http.Ticker.None, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }), sql.sqlite.Open(path, trusted: true, readers: QUICK_TASKS + SLOW_TASKS, busy_ms: settings.busy_ms) } {
         board.set_totals(logforge.store.totals()?)
         provide { Api.Live(board, settings), Api.Http.App, http.Exchange.FromApp, Guarded(board, settings), AtDesk(desks) } {
-            // Two routes that exclude each other are noticed here and not later.
-            let routes: Option<http.Router> = try http.compile_exchange()
-            if routes is .None { fail logforge.store.StoreError.Fault { what: "two routes exclude each other" } }
-            let .Some(pool) = (try http.WorkerPool.new(http.WorkerConfig { workers: RELAYS })).ok() else { fail logforge.store.StoreError.Fault { what: "too few threads" } }
+            let .Some(pool) = (try http.WorkerPool.new(http.WorkerConfig { workers: RELAYS, offload: http.OffloadOptions { max_in_flight: MOST_REQUESTS } })).ok() else { fail logforge.store.StoreError.Fault { what: "too few threads" } }
             defer pool.release()
             let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: HERE, port: settings.port, config: http.Config { max_body: settings.max_upload }, drain_ms: DRAIN_MS })?
             defer handle.release()
             ready(handle)
             let ended: Option<std.sys.IoKind> = .None
+            let conflict: Option<str> = .None
             scope {
                 let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
                 for _ in 0..QUICK_TASKS { tasks.push_linear(fork { desks.quick.work() }) }
@@ -55,7 +53,7 @@ priv fn serve(path: str, settings: Settings, board: view Board, signals: Option<
                     provide { http.WorkerLane.FromPool(pool) } { listen(move server, signals)? }
                 } catch {
                     std.sys.IoError { kind, .. } => ended = .Some(kind)
-                    _ => ()
+                    e => conflict = .Some(std.text.show(e))
                 }
                 // Searches and imports that are still running notice this and end early.
                 board.end()
@@ -64,6 +62,7 @@ priv fn serve(path: str, settings: Settings, board: view Board, signals: Option<
                 std.tasks.Task.join_ok(move relay)
                 join_all(move tasks)
             }
+            if conflict is .Some(c) { fail logforge.store.StoreError.Fault { what: "two routes exclude each other: $c" } }
             if ended is .Some(kind) { fail std.sys.IoError { kind, path: "the connection" } }
         }
     }

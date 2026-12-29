@@ -4,6 +4,10 @@
 
 ### Added
 
+- `logforge serve`, an HTTP server in Blood that listens on this computer only: 23 endpoints for entries, search, errors, statistics, services, reports and datasets, with filters, sorting, pages, exports and an OpenAPI document.
+- Uploads over HTTP that are recognised when they are sent again, and imports from a folder that the user names.
+- Live events for new entries, datasets, watched files and bursts of errors, which continue after a lost connection.
+- Pages of stored entries in order of time or arrival, from either end.
 - An SQLite database for log entries: `import`, `sessions`, `groups`, `reports` and `db`, `--stored` in every command that reads logs, `watch --store` and `analyze --save`.
 - Imports that go on after an interruption or a crash, store only the new part of a grown file, and recognise files they have seen.
 - An optional text index for searches in the history.

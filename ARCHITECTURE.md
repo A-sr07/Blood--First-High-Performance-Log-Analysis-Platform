@@ -8,7 +8,8 @@ Each package is a Blood workspace member with its own list of allowed capabiliti
 
 ```text
         cli  (logforge)            server  (logforge.server)  <--- browser dashboard
-             |                          |                             Phases 5 and 6
+             |                          |                                Phase 6
+             +----- starts ------------>|
              +------------+-------------+
              |            |
              |            v
@@ -26,9 +27,9 @@ An arrow means "uses". The engine knows nothing of the others.
 | `logforge.engine` in `engine/` | Data model, parsing, classification, search, filters, grouping, statistics, anomalies, comparison, redaction, report and export formats | none | **exists** |
 | `logforge.ingest` in `ingest/` | Opens files, streams them through the engine on one or more threads, follows growing files | `Clock`, `Fs`, `Random` | **exists** |
 | `logforge.bench` in `bench/` | Developer tool for invented logs and measurements. Not shipped | `Clock`, `Env`, `Fs`, `Random`, `Scheduler`, `Stdio` | **exists** |
-| `logforge` in `cli/` | Arguments, output, progress, signals, exit codes; later starts the server | `Clock`, `Env`, `Fs`, `Process` (signals), `Random`, `Scheduler`, `Stdio`, `Tty` | **exists** |
+| `logforge` in `cli/` | Arguments, output, progress, signals, exit codes; starts the server | `Clock`, `Env`, `Fs`, `Net`, `Process` (signals), `Random`, `Scheduler`, `Stdio`, `Tty` | **exists** |
 | `logforge.store` in `store/` | SQLite schema, import, history, text index, retention, backup | `Clock`, `Fs`, `Random`, `Stdio` | **exists** |
-| `logforge.server` in `server/` | REST API, uploads, live events, static dashboard files | those of `http` | Phase 5 |
+| `logforge.server` in `server/` | REST API, uploads, live events; in Phase 6 also the files of the dashboard | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` | **exists** |
 | `web/` | HTML, CSS and minimal JavaScript | not Blood | Phase 6 |
 
 Inside the engine, each concern has its own namespace:
@@ -50,6 +51,22 @@ Inside the engine, each concern has its own namespace:
 [Using the engine](docs/ENGINE.md) describes the interfaces.
 
 The store has one file for each concern: `open` and `schema` for connections and tables, `recorder` and `codec` for insertion, `import` for files and going on, `query` and `index` for searching, `history` for sessions, groups and reports, and `maintenance`. [The database](docs/DATABASE.md) describes them and the tables.
+
+The server has one file for each concern:
+
+| File | Concern |
+|---|---|
+| `api.blood`, `types.blood` | Every address with its parameters and answers. The OpenAPI document is made from these |
+| `service.blood` | What each address does, by calling the store and the engine |
+| `validate.blood` | Checks parameters, and makes the store's selection from them |
+| `problem.blood` | The one form of all errors |
+| `access.blood` | Who may ask, how often, and the security headers |
+| `desk.blood` | Queues between the HTTP workers and the database |
+| `live.blood` | Events, watched files, retention |
+| `board.blood` | Settings, and what the tasks know in common |
+| `serve.blood` | Puts these together and runs them |
+
+[The HTTP API](docs/API.md) describes what it offers.
 
 ## Decisions
 
@@ -105,11 +122,25 @@ The store has one file for each concern: `open` and `schema` for connections and
 
 **Nothing is deleted by default.** Retention is a rule the user sets, kept in the database itself.
 
-**Local only by default.** `http.serve` and `http.ServerConfig` listen on `127.0.0.1`. LogForge will not use Blood's unaudited TLS.
+**Local only.** The server listens on `127.0.0.1`, and there is no option to change that, because it has no accounts. It also checks the `Host`, `Origin` and `Sec-Fetch-Site` headers, since a browser on this computer runs pages from elsewhere too. LogForge does not use Blood's unaudited TLS.
+
+**Handlers do no work of their own.** They check parameters, call the store or the engine, and shape the answer. An upload is imported by the function that imports files: it is given a file system in memory with one file in it. So the server recognises, continues and redacts uploads as the command does.
+
+**Requests reach the database through queues.** Blood's `http` lets a handler use only services that threads can share, and the database is none. Its workers therefore hand each request to a few tasks that own a database connection, and wait. Quick reads, analyses and changes have separate queues. The last two are short, and a request that does not fit is refused at once, so they can never hold all workers.
+
+**Every request has a time limit.** A search stops after two seconds and an analysis after thirty, and the answer says that it is incomplete. A search gives the place where the next one goes on.
+
+**Pages begin at a place and not at a number.** The cursor holds the time and number of the last entry. New entries do not shift the pages, and later pages are not slower.
+
+**Live events come from the database.** The server looks at the totals twice a second, so it also notices what other LogForge programs store. Events have numbers only. A page that wants the entries asks for them with the filters it has, and gets them redacted like all others.
+
+**Server-sent events, not WebSocket.** News flows in one direction. Browsers reconnect on their own and say what they saw last, and `http` supports it directly.
+
+**Signals are opened before any thread starts.** Otherwise a thread that does not expect them ends the process.
 
 ## Data flow
 
-Everything here exists except gzip.
+Everything here exists except gzip and the dashboard.
 
 ```text
 file or stdin -> chunks -> optional gzip decoding -> lines or CSV records -> parser -> record
@@ -117,10 +148,14 @@ file or stdin -> chunks -> optional gzip decoding -> lines or CSV records -> par
                            +-> store, in batches -> SQLite file
                                                         |
 SQLite file -> SQL conditions -> record -> redaction -> the same filters -> aggregation or output
+
+HTTP request -> access rules -> HTTP worker -> queue -> task with the database -> JSON answer
+upload -> memory -> the import above              totals, twice a second -> events for listeners
 ```
 
 ## Open questions
 
 | Question | Decide in |
 |---|---|
-| How to accept large uploads. `http` buffers request bodies and has no multipart parser | Phase 5 |
+| The dashboard needs a `Content-Security-Policy` that allows its own scripts and styles. The API forbids all | Phase 6 |
+| Uploads are held in memory, because `http` buffers bodies. Larger logs go through `logforge import` or the import folder | Only if someone needs it |

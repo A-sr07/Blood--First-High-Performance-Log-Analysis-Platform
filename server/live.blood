@@ -34,11 +34,11 @@ pub struct EntriesEvent {
 }
 
 /// Datasets were added, finished or deleted.
-@derive(std.Json, std.JsonSchema, Eq, Show)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct DatasetsEvent { pub datasets: i64, pub running: i64, pub newest: i64 }
 
 /// Watched files began to have many errors.
-@derive(std.Json, std.JsonSchema, Eq, Show)
+@derive(std.Json, std.JsonSchema, Copy, Eq, Show)
 pub struct BurstEvent { pub errors: u64, pub seconds: u64, pub usual: f64 }
 
 priv fn entry_cursor(id: i64) -> str { cursor_text(.Stored, logforge.store.Place { id, time_ns: .None }) }
@@ -128,7 +128,7 @@ priv fn tell_monitor(board: Board, m: Monitor) needs { http.SseHub } {
     if board.set_monitor(m) { let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: "monitor", data: std.json.encode(board.monitor()) }) }
 }
 
-priv fn follow_files(board: Board, files: Vec<Watched>) needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { logforge.store.StoreError, logforge.engine.redact.BadPattern } {
+priv fn follow_files(board: Board, files: Vec<Watched>) needs { sql.Db, http.SseHub, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { logforge.store.StoreError, logforge.engine.redact.BadPattern } {
     let parse = logforge.engine.parse.ParseOptions { redact: .Some(logforge.engine.redact.Redactor.compile([])?) }
     let names: Vec<str> = []
     for f in files { names.push(f.name.clone()) }
