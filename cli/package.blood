@@ -1,0 +1,7 @@
+Package {
+    name: "logforge"
+    version: "0.1.0"
+    entry: "logforge.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "logforge.engine", caps: [] }]
+}

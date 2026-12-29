@@ -1,0 +1,44 @@
+/// Structured concurrency: a scope waits for all of its tasks.
+namespace fundamentals.concurrency
+
+pub fn count_errors(chunks: Vec<str>) -> u64 needs { std.tasks.Tasks } {
+    let counts = std.tasks.par_map(chunks) { chunk =>
+        let n: u64 = 0
+        for line in chunk.lines() {
+            if line.starts_with("ERROR") { n += 1 }
+        }
+        n
+    }
+    let total: u64 = 0
+    for c in counts { total += c }
+    total
+}
+
+priv fn sample() -> Vec<str> { ["ERROR a\nINFO b", "INFO c", "ERROR d\nERROR e"] }
+
+test "par_map keeps input order and works on OS threads" {
+    provide { std.tasks.PoolTasks } { assert count_errors(sample()) == 3 }
+}
+
+test "the same code runs under the deterministic scheduler" {
+    provide { std.tasks.Tasks.Deterministic } { assert count_errors(sample()) == 3 }
+}
+
+test "all runs tasks together and returns every result" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = all { count_errors(["ERROR x"]), count_errors(["INFO y"]) }
+        assert a == 1 && b == 0
+    }
+}
+
+test "a channel carries values between tasks" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<u64>(4)
+        for i in 1..=3 { assert (ch.try_send(i)) is .Ok(_) }
+        std.sync.Channel.close(ch)
+        let sum: u64 = 0
+        while (try ch.recv()).ok() is .Some(v) { sum += v }
+        std.sync.Channel.release(move ch)
+        assert sum == 6
+    }
+}

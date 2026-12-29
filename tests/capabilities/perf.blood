@@ -1,0 +1,9 @@
+/// Shows the shape `blood bench` expects. The input is synthetic, so this is not a LogForge benchmark.
+namespace capabilities.perf
+
+pub fn bench_split_lines(mut b: std.perf.Bencher) -> u64 {
+    let text = "2026-01-02T03:04:05Z ERROR disk full\n".repeat(100)
+    let total: u64 = 0
+    while b.step() { total = total.wrapping_add(text.lines().len()) }
+    total
+}

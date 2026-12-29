@@ -1,0 +1,57 @@
+/// Reading files, whole and one line at a time.
+namespace fundamentals.files
+
+/// Loads the whole file, so use it only for small files.
+pub fn line_count(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?.lines().len()
+}
+
+/// Reads one line at a time and refuses any line longer than 1 MiB.
+pub fn longest_line(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let reader = std.io.FdLineReader.new(move fd, path, std.io.Options.bounded(1024 * 1024))
+    defer std.io.FdLineReader.close_quiet(move reader)
+    let longest: u64 = 0
+    while reader.next_line_bytes()? is .Some(line) {
+        if line.len() > longest { longest = line.len() }
+    }
+    longest
+}
+
+test "read from an in-memory file system" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("app.log", "one\ntwo\n")?
+        assert line_count("app.log")? == 2
+    }
+}
+
+test "a missing file is a typed failure" {
+    provide { std.sys.MemFs } {
+        let kind = try { let _ = line_count("absent.log")?; "none" } catch {
+            std.sys.IoError { kind, .. } if kind is .NotFound => "not found"
+            std.sys.IoError { .. } => "other"
+            std.Malformed { .. } => "not text"
+        }
+        assert kind == "not found"
+    }
+}
+
+test "stream a real file, including invalid UTF-8" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.Fs.write(path, b"short\nlonger line\n\xff\xfe\nlast")?
+        assert longest_line(path)? == 11
+    }
+}
+
+test "an empty file has no lines" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("empty.log")?
+        std.sys.Fs.write(path, [])?
+        assert longest_line(path)? == 0
+    }
+}

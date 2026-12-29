@@ -1,0 +1,39 @@
+/// Functions, generics and closures.
+namespace fundamentals.functions
+
+/// The last expression is the result.
+pub fn add(a: u64, b: u64) -> u64 { a + b }
+
+/// `mut` borrows the caller's variable for writing.
+pub fn bump(mut n: u64) { n += 1 }
+
+/// A type parameter with a trait bound.
+pub fn larger<T: Ord + Copy>(a: T, b: T) -> T {
+    match a.cmp(b) {
+        .Less => b
+        _ => a
+    }
+}
+
+/// `f` is a closure parameter that borrows its argument.
+pub fn count_where(xs: [u64], f: u64 -> bool) -> u64 {
+    let n: u64 = 0
+    for x in xs {
+        if f(x) { n += 1 }
+    }
+    n
+}
+
+test "functions" {
+    let n: u64 = 1
+    bump(mut n)
+    assert add(n, 3) == 5
+    assert larger<u64>(4, 9) == 9
+}
+
+test "a trailing closure can read local variables" {
+    let floor: u64 = 10
+    let xs: Vec<u64> = [5, 15, 25]
+    let n = count_where(xs) { x => x > floor }
+    assert n == 2
+}

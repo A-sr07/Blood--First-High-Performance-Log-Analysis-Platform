@@ -1,0 +1,49 @@
+/// Conditions and pattern matching.
+namespace fundamentals.conditions
+
+pub fn describe(status: u64) -> str {
+    if status < 400 {
+        "ok"
+    } else if status < 500 {
+        "client error"
+    } else {
+        "server error"
+    }
+}
+
+/// `match` works on text, and `|` joins alternatives.
+pub fn is_severe(word: str) -> bool {
+    match word {
+        "error" | "fatal" => true
+        _ => false
+    }
+}
+
+/// `let ... else` leaves the function when the pattern does not match.
+pub fn first_or_zero(xs: Vec<u64>) -> u64 {
+    let .Some(x) = xs.get_cloned(0) else { return 0 }
+    x
+}
+
+/// A guard adds a condition to one arm.
+pub fn bucket(ms: Option<u64>) -> str {
+    match ms {
+        .Some(n) if n >= 1_000 => "slow"
+        .Some(_) => "fast"
+        .None => "unknown"
+    }
+}
+
+test "if is an expression" {
+    assert describe(200) == "ok"
+    assert describe(404) == "client error"
+    assert describe(503) == "server error"
+}
+
+test "match and let else" {
+    assert is_severe("fatal") && !is_severe("info")
+    assert first_or_zero([8, 9]) == 8 && first_or_zero([]) == 0
+    assert bucket(.Some(1_500)) == "slow"
+    assert bucket(.Some(3)) == "fast"
+    assert bucket(.None) == "unknown"
+}

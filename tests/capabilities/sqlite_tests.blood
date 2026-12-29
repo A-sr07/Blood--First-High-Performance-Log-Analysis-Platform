@@ -1,0 +1,64 @@
+/// Later phases: persistence through `sql` and `sql.sqlite`.
+namespace capabilities.sqlite
+
+@derive(sql.Row, Eq, Show)
+struct Log { id: i64, level: str, message: str }
+
+priv fn schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE logs(id INTEGER PRIMARY KEY, level TEXT NOT NULL, message TEXT NOT NULL); CREATE INDEX logs_level ON logs(level)")?
+}
+
+priv fn rows(n: u64) -> Vec<Log> {
+    [Log { id: (i + 1).to_i64(), level: (if i % 10 == 0 { "error" } else { "info" }), message: "message $i" } for i in 0..n]
+}
+
+priv fn insert(logs: Vec<Log>) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.insert_many("logs", ["id", "level", "message"], logs) { log, mut out =>
+        out.push(sql.int(log.id))
+        out.push(sql.text(log.level))
+        out.push(sql.text(log.message))
+    }?
+}
+
+test "bulk insert, bound parameters, aggregation and retention" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        schema()?
+        assert insert(rows(1_000))? == 1_000
+        let level = "error"
+        assert sql"SELECT count(*) FROM logs WHERE level = $level".scalar<i64>()? == 100
+        let hostile = "' OR 1=1 --"
+        assert sql"SELECT count(*) FROM logs WHERE level = $hostile".scalar<i64>()? == 0
+        assert sql"DELETE FROM logs WHERE id <= ${900i64}".exec()? == 900
+        assert sql"SELECT count(*) FROM logs".scalar<i64>()? == 100
+    }
+}
+
+test "a file database keeps rows after it is closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-db")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("logs.db")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            schema()?
+            let _ = insert(rows(3))?
+        }
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql"SELECT id, level, message FROM logs WHERE id = ${2i64}".query_one<Log>()?.message == "message 1"
+        }
+    }
+}
+
+test "FTS5 full-text search works" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE VIRTUAL TABLE docs USING fts5(message); INSERT INTO docs VALUES('database timeout'), ('login ok')")?
+        let q = "timeout"
+        assert sql"SELECT message FROM docs WHERE docs MATCH $q".scalar<str>()? == "database timeout"
+    }
+}
+
+test "SQL REGEXP is not available, so regex filtering stays in the engine" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        schema()?
+        assert (try sql"SELECT count(*) FROM logs WHERE message REGEXP ${"m.*"}".scalar<i64>()).is_err()
+    }
+}

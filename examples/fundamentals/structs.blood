@@ -1,0 +1,39 @@
+/// Structs, enums, methods and derives.
+namespace fundamentals.structs
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Level { Info, Warn, Error }
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub level: Level
+    pub message: str
+    pub repeat: u64 = 1
+}
+
+/// `Entry.label` takes an `Entry` first, so it can be called as `entry.label()`.
+pub fn Entry.label(e: Entry) -> str { "${e.level}: ${e.message}" }
+
+@derive(Eq, Show)
+pub enum Source {
+    Stdin
+    File { path: str }
+}
+
+test "defaults, update syntax and methods" {
+    let a = Entry { level: .Error, message: "disk full" }
+    let b = Entry { level: .Warn, ..a.clone() }
+    assert a.repeat == 1
+    assert a != b
+    assert b.label().ends_with("disk full")
+}
+
+test "derived ordering follows declaration order" {
+    assert Level.Info.cmp(Level.Error) is .Less
+}
+
+test "enum variants can carry data" {
+    let s: Source = .File("app.log")
+    assert s is .File(path) && path == "app.log"
+    assert s != .Stdin
+}

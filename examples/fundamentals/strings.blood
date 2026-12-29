@@ -1,0 +1,42 @@
+/// Text and bytes.
+namespace fundamentals.strings
+
+/// Splits `key=value`; returns `None` when there is no `=`.
+pub fn key_value(s: str) -> Option<(str, str)> {
+    let .Some(at) = (try s.find("=")).ok() else { return .None }
+    .Some((s[..at].clone(), s[at + 1..].clone()))
+}
+
+test "common operations" {
+    let line = "  ERROR db timeout  "
+    let text = line.trim()
+    assert text.starts_with("ERROR") && text.contains("db")
+    assert text.split(" ").len() == 3
+    assert std.text.ascii_lower_str(text) == "error db timeout"
+    assert text.replace("db", "cache") == "ERROR cache timeout"
+}
+
+test "find and slice" {
+    assert key_value("host=web-1") == .Some(("host", "web-1"))
+    assert key_value("nothing") == .None
+}
+
+test "len counts bytes, not characters" {
+    let s = "é"
+    assert s.len() == 2
+    assert !s.is_char_boundary(1) // slicing here would trap
+}
+
+test "unknown bytes are checked before they become text" {
+    let good: Vec<u8> = b"ok"
+    let bad: Vec<u8> = b"\xff"
+    assert std.text.from_utf8(good)? == "ok"
+    assert (try std.text.from_utf8(bad)).is_err()
+}
+
+test "Bytes builds output" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("n=")
+    out.push_u64(42)
+    assert out.to_str()? == "n=42"
+}

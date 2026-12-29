@@ -1,0 +1,33 @@
+/// The `logforge` command line. It parses arguments and prints; shared logic belongs in the engine.
+namespace logforge
+
+/// High-performance log analysis, processing and monitoring.
+@derive(cli.Command, Copy)
+pub enum Command {
+    @cli.Command(help: "Print the application name and version")
+    Version
+    @cli.Command(help: "Print this help")
+    Help
+}
+
+/// Runs one command line (without the program name) and returns its exit code:
+/// 0 for success, 1 for a failed write, 2 for a usage error.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    try {
+        match cli.parse_versioned<Command>("logforge", logforge.engine.VERSION, args)? {
+            .Version => std.sys.Stdio.write_out("${logforge.engine.banner()}\n")?
+            .Help => {
+                let spec = cli.describe<Command>("logforge")
+                std.sys.Stdio.write_out(cli.help(spec, cli.ROOT_CMD, .Short))?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+        usage => cli.report(usage)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    run(std.os.args())
+}

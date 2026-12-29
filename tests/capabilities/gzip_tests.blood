@@ -1,0 +1,34 @@
+/// Later phases: gzip logs.
+namespace capabilities.gzip
+
+test "round trip" {
+    let packed = std.compress.gzip.compress("ERROR disk full\n")
+    let plain = std.compress.gzip.decompress(packed, 1_024)?
+    assert std.text.from_utf8(plain)? == "ERROR disk full\n"
+}
+
+test "an output limit stops a decompression bomb" {
+    let bomb = std.compress.gzip.compress(Vec.filled<u8>(1_000_000, 'a'))
+    assert bomb.len() < 10_000
+    let limited = try { let _ = std.compress.gzip.decompress(bomb, 65_536)?; false } catch {
+        std.compress.gzip.Error.OutputTooLarge => true
+        _ => ?
+    }
+    assert limited
+}
+
+test "truncated input fails" {
+    let packed = std.compress.gzip.compress("ERROR disk full\n")
+    assert (try std.compress.gzip.decompress(packed[0..packed.len() - 4], 1_024)).is_err()
+}
+
+test "the decoder accepts small chunks without a file descriptor" {
+    let packed = std.compress.gzip.compress("one\ntwo\nthree\n")
+    let d = std.compress.gzip.Decoder.new()
+    let out: Vec<u8> = []
+    for i in 0..packed.len() {
+        let _ = d.push_bounded(packed[i..i + 1], 4_096, mut out)?
+    }
+    let _ = d.finish(mut out)?
+    assert std.text.from_utf8(out)? == "one\ntwo\nthree\n"
+}

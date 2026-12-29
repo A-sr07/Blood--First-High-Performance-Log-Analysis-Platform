@@ -1,0 +1,14 @@
+/// Unit tests and a property test.
+namespace fundamentals.testing
+
+test "exact, partial and empty pages" {
+    assert page_count(50, 25) == 2
+    assert page_count(51, 25) == 3
+    assert page_count(0, 25) == 0
+}
+
+/// Blood runs this with several seeds and shrinks a failing input.
+test "every row fits on a page" (seed: u64, mut t: std.Tape) {
+    let rows = t.pick(1_000)
+    assert page_count(rows, 25) * 25 >= rows
+}

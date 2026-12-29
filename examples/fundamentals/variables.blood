@@ -1,0 +1,32 @@
+/// Variables and data types.
+namespace fundamentals.variables
+
+const LIMIT: u64 = 1_000
+
+test "a let binding can be changed" {
+    let count: u64 = 1
+    count += 1
+    assert count == 2
+}
+
+test "integers convert with methods and overflow is checked" {
+    let small: u8 = 200
+    assert small.to_u64() + LIMIT == 1_200
+    let wide: u64 = 300
+    assert wide.to_u8() == 44 // conversions wrap; arithmetic traps instead
+}
+
+test "bool, float, text and character literals" {
+    let ok = true
+    let ratio: f64 = 0.5
+    let name = "log"
+    let newline: u8 = '\n'
+    assert ok && ratio * 2.0 == 1.0
+    assert "$name has ${name.len()} bytes" == "log has 3 bytes"
+    assert newline == 10
+}
+
+test "tuples group values" {
+    let pair: (u64, str) = (7, "seven")
+    assert pair.0 == 7 && pair.1 == "seven"
+}

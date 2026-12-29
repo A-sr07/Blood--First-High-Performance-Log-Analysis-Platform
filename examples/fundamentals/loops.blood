@@ -1,0 +1,43 @@
+/// Loops.
+namespace fundamentals.loops
+
+/// A `loop` with state: `continue(..)` passes the next values and `break` returns one.
+pub fn digits(n: u64) -> u64 {
+    loop (rest: u64 = n, count: u64 = 1) {
+        if rest < 10 { break count }
+        continue(rest / 10, count + 1)
+    }
+}
+
+test "for over a range and a list" {
+    let sum: u64 = 0
+    for i in 1..=4 { sum += i }
+    assert sum == 10
+    let longest: u64 = 0
+    let words: Vec<str> = ["a", "abc", "ab"]
+    for w in words {
+        if w.len() > longest { longest = w.len() }
+    }
+    assert longest == 3
+}
+
+test "for with mut edits each item in place" {
+    let xs: Vec<u64> = [1, 2, 3]
+    for x in mut xs { x *= 10 }
+    assert xs == [10, 20, 30]
+}
+
+test "while, while is, break and continue" {
+    let stack: Vec<u64> = [1, 2, 3, 4]
+    let odd: u64 = 0
+    while (try stack.pop()).ok() is .Some(x) {
+        if x % 2 == 0 { continue }
+        odd += 1
+    }
+    assert odd == 2 && stack.is_empty()
+}
+
+test "loop with state" {
+    assert digits(7) == 1
+    assert digits(12_345) == 5
+}

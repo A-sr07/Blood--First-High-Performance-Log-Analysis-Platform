@@ -1,0 +1,36 @@
+/// Failures are part of a function's type.
+namespace fundamentals.errors
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    Missing { key: str }
+    OutOfRange { value: u64 }
+}
+
+/// `fails` lists what can go wrong. `?` passes a failure to the caller.
+pub fn parse_port(text: str) -> u64 fails { ConfigError, std.Malformed, std.Overflow } {
+    if text.is_empty() { fail ConfigError.Missing { key: "port" } }
+    let n = std.num.parse_u64(text)?
+    if n == 0 || n > 65_535 { fail ConfigError.OutOfRange { value: n } }
+    n
+}
+
+pub fn explain(text: str) -> str {
+    try { "port ${parse_port(text)?}" } catch {
+        ConfigError.Missing { key } => "missing $key"
+        ConfigError.OutOfRange { value } => "$value is out of range"
+        std.Malformed { .. } | std.Overflow { .. } => "not a number"
+    }
+}
+
+test "every failure is handled" {
+    assert explain("8080") == "port 8080"
+    assert explain("") == "missing port"
+    assert explain("70000") == "70000 is out of range"
+    assert explain("http") == "not a number"
+    assert explain("99999999999999999999999") == "not a number"
+}
+
+test "?? supplies a default" {
+    assert (parse_port("oops") ?? 80) == 80
+}

@@ -1,0 +1,36 @@
+namespace logforge
+
+test "version prints the name and version" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "LogForge 0.1.0\n"
+    }
+}
+
+test "help lists the available commands" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["help"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("version")
+        assert out.contains("help")
+    }
+}
+
+test "an unknown command exits 2 and leaves stdout empty" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["explode"]) == 2
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "a missing command is a usage error" {
+    provide { std.sys.Stdio.Capture } {
+        assert run([]) == 2
+    }
+}
+
+test "a closed stdout exits 1" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        assert run(["version"]) == 1
+    }
+}

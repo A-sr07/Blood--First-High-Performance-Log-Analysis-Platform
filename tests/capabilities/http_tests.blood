@@ -1,0 +1,75 @@
+/// Later phases: the REST API and live events. The server listens on 127.0.0.1 only.
+namespace capabilities.http_server
+
+@derive(std.Json, Eq, Show)
+struct Health { status: str }
+
+@derive(http.Api)
+service Api {
+    @http.get(path: "/api/health")
+    fn health() -> Health
+}
+
+layer Api.Live: Api { fn health() -> Health { Health { status: "ok" } } }
+
+test "a derived JSON API answers and unknown routes get 404" {
+    provide { Api.Live, Api.Http.App } {
+        let ok = http.call(.Get, "/api/health")
+        assert ok.status == 200
+        assert http.call(.Get, "/missing").status == 404
+        assert http.call(.Post, "/api/health").status == 405
+    }
+    provide { Api.Live, Api.Http.App, http.Call.Loopback } {
+        assert Api.Http.Client { base: "http://local" }.health()?.status == "ok"
+    }
+}
+
+/// Subscribes each client to one topic.
+priv layer LiveEvents: http.Exchange needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/events", 1)? }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let _ = http.SseHub.subscribe(meta.conn_id, "logs")
+        .Sse { head: http.ResponseHead.sse() }
+    }
+}
+
+/// Publishes on each tick and stops the server after a few seconds if the test does not.
+priv layer Publish: http.Ticker needs { http.SseHub } {
+    let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let _ = http.SseHub.publish("logs", http.SseFrame { event: "log", data: "ERROR disk full" })
+        if ticks.fetch_add(1, .AcqRel) > 200 { .Stop } else { .Continue }
+    }
+}
+
+/// Reads until the first event has arrived, then asks the server to stop.
+priv fn first_event(port: u16, stop: http.ServerHandle) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    defer stop.shutdown()
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let rx = std.bytes.Bytes.new()
+    while !(rx.to_str() ?? "").contains("ERROR disk full") {
+        if std.sys.Net.recv_upto(fd, mut rx, 4_096)? == 0 { break }
+    }
+    (rx.to_str() ?? "")
+}
+
+test "Server-Sent Events reach a client over a real socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.WorkerLane.None, http.PipeLane.None } {
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(20), drain_ms: 200 })?
+            defer handle.release()
+            let port = handle.port()
+            let text = scope {
+                let client = fork { first_event(port, handle)? }
+                let served: Option<()> = try { provide { LiveEvents, Publish } { server.run()? } }
+                let text = std.tasks.Task.join(move client)?
+                assert served.is_some()
+                text
+            }
+            assert text.contains("text/event-stream")
+            assert text.contains("event: log") && text.contains("data: ERROR disk full")
+        }
+    }
+}

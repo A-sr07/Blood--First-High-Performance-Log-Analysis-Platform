@@ -1,0 +1,44 @@
+/// Later phases: timestamps, redaction and hostile patterns.
+namespace capabilities.parsing
+
+test "RFC 3339 timestamps parse with fractions and offsets" {
+    let a = std.time.parse_rfc3339("2026-01-02T03:04:05.250Z")?
+    let b = std.time.parse_rfc3339("2026-01-02T05:04:05.250+02:00")?
+    assert a == b
+    assert std.time.format_rfc3339(a) == "2026-01-02T03:04:05.25Z" // trailing zeros are dropped
+}
+
+test "other timestamp layouts are refused, so LogForge must parse them itself" {
+    for text in ["02/Jan/2026:03:04:05 +0000", "Jan  2 03:04:05", "2026-01-02 03:04:05,250"] {
+        assert (try std.time.parse_rfc3339(text)).is_err()
+    }
+}
+
+test "a regex redacts through spans" {
+    let m = regex.Matcher.compile(r"[\w.+-]+@[\w-]+\.[\w.]+", regex.CompileOptions {})?
+    let line = "login ana@example.com ok"
+    let out = ""
+    let at: u64 = 0
+    for s in regex.find_all(m, line).view_of() {
+        out.push(line[at..s.lo])
+        out.push("[email]")
+        at = s.hi
+    }
+    out.push(line[at..])
+    assert out == "login [email] ok"
+}
+
+test "a pattern that ruins backtracking engines stays fast" {
+    let m = regex.Matcher.compile(r"(a+)+$", regex.CompileOptions { budget: .Runtime })?
+    let hay = "a".repeat(20_000)
+    hay.push("!")
+    let start = std.perf.now_ns()
+    assert !regex.is_match(m, hay)
+    assert std.perf.now_ns() - start < 2_000_000_000
+}
+
+test "backreferences and lookbehind are refused" {
+    for p in [r"(a)\1", r"(?<=a)b"] {
+        assert (try regex.Matcher.compile(p, regex.CompileOptions {})).is_err()
+    }
+}

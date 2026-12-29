@@ -1,0 +1,56 @@
+/// Later phases: `logforge watch`.
+namespace capabilities.tail
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "a line reader stays at end of file, so it cannot follow a growing log" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "one\n")?
+        let r = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options.default())
+        defer std.io.FdLineReader.close_quiet(move r)
+        assert r.next_line()? == .Some("one")
+        assert r.next_line()? == .None
+        append(path, "two\n")?
+        assert r.next_line()? == .None
+    }
+}
+
+test "Fs.read_some continues after end of file, which is enough to follow a log" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "one\n")?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let seen = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut seen)? > 0 {}
+        append(path, "two\n")?
+        while std.sys.Fs.read_some(fd, mut seen)? > 0 {}
+        assert seen.to_str()? == "one\ntwo\n"
+    }
+}
+
+test "the watch package reports an append" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-watch")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "one\n")?
+        let w = watch.Watch.open(watch.Config.new())?
+        defer watch.Watch.close(move w)
+        assert w.attach(dir.path()).is_some()
+        append(path, "two\n")?
+        let events: Vec<watch.Event> = []
+        let _ = w.next_batch(mut events, 5_000)?
+        assert events.len() == 1
+        assert events[0].path.ends_with("app.log") && events[0].kind is .Update
+    }
+}

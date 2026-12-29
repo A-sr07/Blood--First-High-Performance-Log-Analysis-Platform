@@ -1,0 +1,12 @@
+/// Shared LogForge code that performs no I/O. The CLI and the later HTTP server both call it.
+namespace logforge.engine
+
+pub const NAME: str = "LogForge"
+pub const VERSION: str = "0.1.0"
+
+/// The line printed by `logforge version`.
+pub fn banner() -> str { "$NAME $VERSION" }
+
+test "the banner names the application and version" {
+    assert banner() == "LogForge 0.1.0"
+}

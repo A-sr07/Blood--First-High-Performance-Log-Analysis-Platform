@@ -1,0 +1,39 @@
+/// Vec, Map and Set.
+namespace fundamentals.collections
+
+test "Vec: push, sort, filter and safe access" {
+    let xs: Vec<u64> = [30, 10]
+    xs.push(20)
+    xs.sort()
+    assert xs == [10, 20, 30]
+    assert xs[0] == 10 // `[i]` traps when out of range
+    assert xs.get_view(9).is_none() // `get_view` returns an Option
+    let big = xs.filter { x => x > 15 }
+    assert big.len() == 2
+}
+
+test "Map counts occurrences" {
+    let counts: Map<str, u64> = Map.new()
+    for level in "info error info".split(" ") {
+        let n = counts.lookup(level) ?? 0
+        counts.insert(level.clone(), n + 1)
+    }
+    assert counts.lookup("info") == .Some(2)
+    assert counts.lookup("debug") == .None
+    assert counts.len() == 2
+}
+
+test "SecureMap is for keys that come from untrusted input" {
+    provide { std.sys.Random.Fixed } {
+        let m = std.SecureMap.new<str, u64>()?
+        m.insert("host-a", 1)
+        assert m.contains("host-a")
+    }
+}
+
+test "Set drops duplicates" {
+    let seen: Set<str> = Set.new()
+    assert seen.insert("a")
+    assert !seen.insert("a")
+    assert seen.len() == 1
+}

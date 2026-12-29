@@ -1,0 +1,7 @@
+/// Code under test. The tests live beside it in `testing_tests.blood`, which builds skip.
+namespace fundamentals.testing
+
+/// Rounds up, so a partly filled page still counts.
+pub fn page_count(rows: u64, per_page: u64) -> u64 requires per_page > 0 {
+    rows / per_page + (if rows % per_page > 0 { 1 } else { 0 })
+}

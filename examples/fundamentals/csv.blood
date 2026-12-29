@@ -1,0 +1,38 @@
+/// CSV through the `csv` package.
+namespace fundamentals.csv_files
+
+/// Returns column `col` of every record.
+pub fn column(data: [u8], col: u64) -> Vec<str> fails { csv.Error, std.Malformed } {
+    let opts = csv.Options.rfc4180()
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let out: Vec<str> = []
+    while cur.next_record(data, opts, mut rec)? is .Some(_) {
+        if col < rec.len() { out.push(std.text.from_utf8_slice(rec.field(col))?) }
+    }
+    out
+}
+
+test "quoted commas, quotes and newlines" {
+    let data = "level,message\nerror,\"a, \"\"b\"\"\nc\"\n"
+    assert column(data, 1)? == ["message", "a, \"b\"\nc"]
+}
+
+test "short rows and empty input" {
+    assert column("a,b\nc\n", 1)? == ["b"]
+    assert column("", 0)?.is_empty()
+}
+
+test "an unclosed quote fails" {
+    let unclosed = try { let _ = column("a,\"b", 0)?; false } catch {
+        csv.Error.UnclosedQuote { .. } => true
+        _ => ?
+    }
+    assert unclosed
+}
+
+test "write a field that needs quotes" {
+    let out = std.bytes.Bytes.new()
+    csv.write_field(mut out, "a,b", csv.Options.rfc4180())
+    assert out.to_str()? == "\"a,b\""
+}

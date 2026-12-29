@@ -1,0 +1,30 @@
+/// Typed effects: `needs` names the services a function uses, and `provide` supplies them.
+namespace fundamentals.effects
+
+/// A service of our own.
+pub service Alerts {
+    fn send(text: str) -> bool
+}
+
+pub layer Alerts.Accept: Alerts { fn send(text: str) -> bool { !text.is_empty() } }
+pub layer Alerts.Down: Alerts { fn send(_text: str) -> bool { false } }
+
+pub fn notify(errors: u64) -> str needs { Alerts } {
+    if errors == 0 { return "quiet" }
+    if Alerts.send("$errors errors") { "sent" } else { "failed" }
+}
+
+/// Uses the clock service, so a test can fix the time.
+pub fn age_ns(since: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - since }
+
+test "the same function runs against two layers" {
+    provide { Alerts.Accept } {
+        assert notify(0) == "quiet"
+        assert notify(3) == "sent"
+    }
+    provide { Alerts.Down } { assert notify(3) == "failed" }
+}
+
+test "a fixed clock makes time predictable" {
+    provide { std.sys.Clock.Fixed } { assert age_ns(0) == 0 }
+}

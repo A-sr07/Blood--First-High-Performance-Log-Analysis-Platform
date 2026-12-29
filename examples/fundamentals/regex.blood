@@ -1,0 +1,27 @@
+/// Regular expressions through the `regex` package.
+namespace fundamentals.regexes
+
+test "test, find and find all" {
+    let m = regex.Matcher.compile(r"\d+ms", regex.CompileOptions {})?
+    let line = "db 12ms, cache 3ms"
+    assert regex.is_match(m, line)
+    let .Some(first) = regex.find(m, line) else { fail std.NotFound {} }
+    assert line[first.lo..first.hi] == "12ms"
+    assert regex.find_all(m, line).len() == 2
+}
+
+test "named captures" {
+    let m = regex.Matcher.compile(r"(?P<level>[A-Z]+) \[(?P<svc>\w+)\]", regex.CompileOptions {})?
+    let .Some(at) = m.capture_index("svc") else { fail std.NotFound {} }
+    let line = "WARN [billing] retry"
+    let .Some(c) = m.captures(line) else { fail std.NotFound {} }
+    let .Some(s) = c.get(at) else { fail std.NotFound {} }
+    assert line[s.lo..s.hi] == "billing"
+}
+
+test "a bad pattern is a typed failure" {
+    let ok = try { let _ = regex.Matcher.compile("(", regex.CompileOptions {})?; true } catch {
+        regex.Refused { .. } => false
+    }
+    assert !ok
+}
