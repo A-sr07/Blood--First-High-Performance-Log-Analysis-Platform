@@ -1,0 +1,72 @@
+# Development
+
+## Verified environment
+
+These results come from a cloud container, not from anyone's own computer:
+
+| Part | Version |
+|---|---|
+| System | Ubuntu 24.04.5 LTS, x86-64, glibc 2.39 |
+| Blood | `0.0.26 (#9278c48e, store vintage #33f2e756)` |
+| Clang | 18.1.3 |
+
+**Not verified:** Windows, WSL2 and macOS.
+
+## Requirements
+
+- Linux x86-64 with glibc 2.27 or newer. The default build needs a CPU with AVX2; set `BLOOD_CPU=generic` for an older one.
+- Clang 16 or newer, `git` and `curl`.
+- On Windows, use WSL2 with Ubuntu. Blood calls its native Windows support experimental, and automatic compiler downloads don't work there. Keep the repository in the Linux file system, such as `~/logforge`.
+
+## Install Blood
+
+On Ubuntu 24.04:
+
+```sh
+sudo apt-get update && sudo apt-get install -y clang git curl
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh -o install-blood.sh
+less install-blood.sh          # read it before running it
+sh install-blood.sh --version 0.0.26
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
+
+Expected: the last line starts with `blood 0.0.26`. The installer checks the download against the release's SHA-256 list and installs into `~/.blood`. Add the `export` line to `~/.bashrc` to keep it.
+
+`workspace.blood` pins the compiler with `toolchain: "0.0.26"`, and `package.lock` pins every package by commit and content hash.
+
+## Daily commands
+
+Run these in the repository root.
+
+| Purpose | Command | Expected |
+|---|---|---|
+| Fetch locked packages | `blood pkg fetch` | `13 verified dependencies` |
+| Check types and ownership | `blood check` | `ok: check` |
+| Run all tests | `blood test` | `failed=0 skipped=0 refused=0`, exit code 0 |
+| Run tests with optimisation | `blood test cli engine --release` | The same |
+| Lint | `blood lint` | No output |
+| Build | `mkdir -p build && blood build logforge.main -o build/logforge` | `ok: built logforge.main` |
+| Run | `./build/logforge version` | `LogForge 0.1.0` |
+| Benchmark | `blood bench` | A table; the current benchmark only shows the format |
+| Profile allocations | `blood profile logforge.main --alloc -- version` | A report |
+
+The first full test run compiles the SQLite and HTTP packages and takes about half a minute. Later runs reuse results.
+
+## When something fails
+
+| Message | Meaning |
+|---|---|
+| `rejected <code>: ... at file:line:col` | A compile error. `blood guide effects`, `ownership` and `traps` explain the codes |
+| `refused=1` in a test summary | That test did not compile, so it did not run. Treat it as a failure |
+| `authority approval required` | A new dependency needs capabilities. Review the printed `Dep` and `Grant` lines before adding them |
+| `blood trap: <code>` | The program broke a runtime rule, such as an index out of range |
+| Exit code 2 from `blood test` | No test matched the name |
+
+## Upgrading Blood
+
+Every release can break code. Upgrade in a separate change: read `blood guide upgrading`, change the pin with `blood toolchain use X.Y.Z`, run `blood pkg update`, preview `blood rewrite --to X.Y.Z`, then run every command above. The capability tests show whether a package LogForge relies on has changed.
+
+## Editors
+
+No editor is required. Blood ships a syntax-highlighting extension for VS Code in its repository under `editors/textmate`, and a language server, `blood lsp`. The VS Code extension does not start the language server.
