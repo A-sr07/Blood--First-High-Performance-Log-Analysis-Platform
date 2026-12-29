@@ -44,6 +44,8 @@ pub struct ParseOptions {
     /// Longest entry kept. The rest of a longer one is dropped and the entry is marked.
     pub max_entry_bytes: u64 = 1_048_576
     pub max_entry_lines: u64 = 1_000
+    /// Hides secrets in every record before anything else sees it, including filters.
+    pub redact: Option<logforge.engine.redact.Redactor> = .None
 }
 
 /// What the parser has seen since [[Parser.new]].
@@ -59,6 +61,8 @@ pub struct ParseStats {
     pub truncated: u64 = 0
     /// Continuation lines dropped after an entry reached its size limit.
     pub dropped_lines: u64 = 0
+    /// Entries in which secrets were hidden.
+    pub redacted: u64 = 0
 }
 
 /// Adds the counts of another parser.
@@ -71,6 +75,7 @@ pub fn ParseStats.add(mut a: ParseStats, b: ParseStats) {
     a.invalid_utf8 += b.invalid_utf8
     a.truncated += b.truncated
     a.dropped_lines += b.dropped_lines
+    a.redacted += b.redacted
 }
 
 /// Reusable storage for decoding.
@@ -99,10 +104,14 @@ pub struct Parser {
     /// An entry of this input started with a timestamp. Only `Multiline.UntilTimestamp` sets it.
     priv timed: bool
     priv scratch: Scratch
+    /// A copy of `opts.redact`, or nothing.
+    priv redactor: Vec<logforge.engine.redact.Redactor>
     priv stats: ParseStats
 }
 
 pub fn Parser.new(move opts: ParseOptions) -> Parser {
+    let redactor: Vec<logforge.engine.redact.Redactor> = []
+    if opts.redact is .Some(z) { redactor.push(z.clone()) }
     Parser {
         opts: move opts
         source: ""
@@ -116,6 +125,7 @@ pub fn Parser.new(move opts: ParseOptions) -> Parser {
         csv: .None
         timed: false
         scratch: Scratch { bytes: std.bytes.Bytes.new(), spans: [] }
+        redactor: move redactor
         stats: ParseStats {}
     }
 }
@@ -449,6 +459,7 @@ priv fn Parser.emit(mut p: Parser, from: u64, to: u64, lines: u64, over: bool, p
     } else {
         read_entry(entry, p.csv, p.opts, problem, mut p.scratch, mut rec)
     }
+    if !p.redactor.is_empty() && p.redactor[0].apply(mut rec) { p.stats.redacted += 1 }
     p.stats.entries += 1
     if rec.problem is .Some(_) { p.stats.malformed += 1 }
     if rec.lossy { p.stats.invalid_utf8 += 1 }

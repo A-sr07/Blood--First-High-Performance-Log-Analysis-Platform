@@ -1,0 +1,91 @@
+namespace logforge.engine.redact
+
+priv fn hidden(text: str) -> str {
+    let z = Redactor { custom: [], hits: [], out: std.bytes.Bytes.new() }
+    z.text(text)
+}
+
+test "secrets after a name are hidden" {
+    let cases: Vec<(str, str)> = [
+        ("login password=hunter2 ok", "login password=[redacted] ok")
+        ("password = \"a b\\\"c\", user=x", "password = \"[redacted]\", user=x")
+        ("DB_PASSWORD: s3cret", "DB_PASSWORD: [redacted]")
+        ("{:api_key=>'abc'}", "{:api_key=>'[redacted]'}")
+        ("GET /cb?access_token=abc&x=1", "GET /cb?access_token=[redacted]&x=1")
+        ("Authorization: Bearer abc.def", "Authorization: [redacted]")
+        ("authorization: Basic dTpw next", "authorization: [redacted] next")
+        ("Set-Cookie: a=b; c=d", "Set-Cookie: [redacted]")
+        ("run --password hunter2 -v", "run --password [redacted] -v")
+        ("{\"pin\": 1234, \"n\": 1}", "{\"pin\": \"[redacted]\", \"n\": 1}")
+        ("{\"msg\":\"password=\\\"x y\\\" z\"}", "{\"msg\":\"password=\\\"[redacted]\\\" z\"}")
+        ("{\"a\":{\"client_secret\":\"x\"}}", "{\"a\":{\"client_secret\":\"[redacted]\"}}")
+        ("password=é1 à", "password=[redacted] à")
+        ("password=x\nnext line", "password=[redacted]\nnext line")
+        ("password=\"never closed", "password=\"[redacted]")
+    ]
+    for c in cases { assert hidden(c.0) == c.1 }
+}
+
+test "secrets with a known shape are hidden" {
+    // Put together here, so that scanners do not take this file for a leak.
+    let aws = "${"AKIA"}IOSFODNN7EXAMPLE"
+    let github = "${"ghp_"}abcdefghijklmnopqrstuvwxyz0123456789"
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.${"c2lnbmF0dXJl"}"
+    for secret in [aws, github, jwt, "4111 1111 1111 1111", "4111111111111111", "3782-822463-10005"] {
+        assert hidden("x $secret y") == "x [redacted] y"
+        assert hidden(secret) == "[redacted]"
+    }
+    assert hidden("postgres://app:pw@db:5432/x") == "postgres://app:[redacted]@db:5432/x"
+    assert hidden("got bearer abcdef1234567890") == "got bearer [redacted]"
+    assert hidden("-----BEGIN RSA PRIVATE KEY-----\nMII\n-----END RSA PRIVATE KEY-----\nafter") == "[redacted]\nafter"
+}
+
+test "ordinary text stays as it is" {
+    for text in [
+        "", "=", ":", "a=b", "2026-01-02T10:00:00Z INFO [api] started", "Invalid token for session 123", "Unexpected token: }"
+        "tests pass: 10, fail: 2", "password: ", "password=null", "password=****", "password=[redacted]", "{\"password\":null}"
+        "https://example.com:8080/a@b", "order 4111111111111112", "id 41111111111111110", "max_tokens=100", "task-1234", "--verbose x"
+        "-----BEGIN CERTIFICATE-----", "bearer of bad news", "ünï=cødé"
+    ] { assert hidden(text) == text }
+}
+
+test "own patterns are hidden too, and bad ones are refused" {
+    let z = Redactor.compile(["cust-\\d+"])?
+    assert z.text("from cust-12 to cust-3") == "from [redacted] to [redacted]"
+    assert (try Redactor.compile(["("])).is_err()
+    assert (try Redactor.compile(["x*"])).is_err()
+}
+
+priv fn read(text: str) -> Vec<logforge.engine.LogRecord> fails { BadPattern } {
+    logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions { redact: .Some(Redactor.compile([])?) })
+}
+
+test "a parsed record holds the secret nowhere" {
+    let json = read("{\"time\":\"2026-01-02T10:00:00Z\",\"level\":\"error\",\"service\":\"api\",\"msg\":\"caf\\u00e9 token=hunter2 end\",\"password\":\"hun\\\"ter2\",\"pin\":12345,\"n\":7}")?
+    let r = json[0].clone()
+    assert !r.data.to_str()?.contains("ter2") && !r.data.to_str()?.contains("12345")
+    assert r.message_text() == "café token=[redacted] end"
+    assert r.opt_text(r.service) == .Some("api") && r.field("password") == .Some("[redacted]") && r.field("pin") == .Some("[redacted]") && r.field("n") == .Some("7")
+    // The original is still JSON.
+    let again = logforge.engine.parse.parse_all(r.raw_text(), logforge.engine.parse.ParseOptions {})
+    assert again[0].problem is .None && again[0].message_text() == r.message_text()
+
+    let csv = read("timestamp,level,message,password\n2026-01-02T10:00:00Z,ERROR,\"a \"\"b\"\"\",\"x\"\"hunter\"\n2026-01-02T10:00:00Z,INFO,ok,plain\n")?
+    assert csv.len() == 2 && !csv[0].data.to_str()?.contains("hunter") && csv[0].message_text() == "a \"b\"" && csv[0].field("password") == .Some("[redacted]")
+    assert !csv[1].data.to_str()?.contains("plain") && csv[1].message_text() == "ok"
+}
+
+test "arbitrary text keeps valid spans, and hiding twice changes nothing" (seed: u64, mut t: std.Tape) {
+    let parts = ["password", "token", "=", ":", " ", "\"", "\\", "'", "{", "}", ",", "\n", "é", "x1", "hunter2abc", "://", "@", "cookie", "--", "4111111111111111", "Bearer ", "[", "]", "timestamp", "\"msg\"", "\"password\""]
+    let text = ""
+    for _ in 0..t.pick(26) { text.push(parts[t.pick(parts.len())]) }
+    for r in read(text)? {
+        let _ = r.data.to_str()?
+        assert r.raw_len <= r.data.len()
+        for s in [Option.Some(r.message), r.label, r.service, r.thread, r.request_id] {
+            if s is .Some(x) { assert x.from <= x.to && x.to <= r.data.len() && std.bytes.is_valid_utf8(r.bytes(x)) }
+        }
+        for f in r.fields { assert f.value.to <= r.data.len() && f.key.to <= r.data.len() && std.bytes.is_valid_utf8(r.bytes(f.value)) }
+        assert hidden(r.raw_text()) == r.raw_text()
+    }
+}
