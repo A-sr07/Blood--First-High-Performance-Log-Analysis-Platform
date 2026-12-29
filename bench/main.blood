@@ -21,8 +21,10 @@ pub enum Command {
     Measure {
         @cli.Command(help: "parse, search, regex or analyze", default: "analyze")
         stage: str
-        @cli.Command(positional: true, help: "Log file")
-        file: str
+        @cli.Command(help: "Threads, for the analyze stage", default: "1")
+        jobs: u64
+        @cli.Command(positional: true, help: "Log files")
+        files: Vec<str>
     }
 }
 
@@ -111,16 +113,14 @@ priv fn searching(text: str, kind: logforge.engine.search.Match, case_sensitive:
     logforge.engine.filter.FilterSpec { text: logforge.engine.search.SearchSpec { all: [move term] } }.compile()?
 }
 
-priv fn measure(stage: str, file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { logforge.ingest.FileError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule, std.os.Errno } {
+priv fn measure(stage: str, file: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { logforge.ingest.FileError, logforge.engine.search.BadTerm } {
     let parser = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
     let time = logforge.engine.timestamp.Context {}
-    let options = logforge.engine.analyze.AnalyzeOptions { key: logforge.ingest.random_key()? }
-    let analyzer = logforge.engine.analyze.Analyzer.new(move options)?
     let condition = if stage == "regex" { searching(r"timed out after \d{4}ms", .Regex, false)? } else { searching("permission denied", .Contains, false)? }
     let matched: u64 = 0
     let start = std.sys.Clock.now()
     let info = logforge.ingest.read_file(file, mut parser, time, { rec =>
-        if stage == "analyze" { analyzer.add(rec) } else if stage != "parse" && condition.matches(rec) { matched += 1 }
+        if stage != "parse" && condition.matches(rec) { matched += 1 }
     })?
     let ns = std.sys.Clock.now() - start
     let entries = parser.stats().entries
@@ -138,8 +138,19 @@ priv fn report(level: str, files: Vec<str>) -> str needs { std.sys.Fs, std.sys.C
     out
 }
 
+/// Times the analysis as `logforge analyze` runs it.
+priv fn measure_analysis(files: Vec<str>, jobs: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { logforge.engine.group.BadRule, std.os.Errno } {
+    let options = logforge.engine.analyze.AnalyzeOptions { key: logforge.ingest.random_key()? }
+    let start = std.sys.Clock.now()
+    let (a, _) = logforge.ingest.analyze(files, logforge.engine.parse.ParseOptions {}, .All([]), options, logforge.ingest.RunOptions { jobs }, { _ => true })?
+    let ns = std.sys.Clock.now() - start
+    let mb = a.input.bytes.to_f64() / 1_000_000.0
+    let s = ns.to_f64() / 1_000_000_000.0
+    "analyze: ${a.workers} workers, ${a.input.entries} entries, ${mb.to_u64()} MB, ${ns / 1_000_000} ms, ${(mb / s).to_u64()} MB/s, ${(a.input.entries.to_f64() / s).to_u64()} entries/s, peak memory ${peak_memory()}\n"
+}
+
 /// Returns 0 for success, 1 for a failure and 2 for a usage error.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     try {
         match cli.parse_versioned<Command>("logforge-bench", logforge.engine.VERSION, args)? {
             .Generate { format, entries } => {
@@ -150,9 +161,13 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                 if !level.is_empty() && logforge.engine.Severity.parse(level) is .None { fail Unknown { word: level.clone() } }
                 std.sys.Stdio.write_out(report(level, files)?)?
             }
-            .Measure { stage, file } => {
+            .Measure { stage, jobs, files } => {
                 check_word(stage, ["parse", "search", "regex", "analyze"])?
-                std.sys.Stdio.write_out(measure(stage, file)?)?
+                if stage == "analyze" {
+                    std.sys.Stdio.write_out(measure_analysis(files, jobs)?)?
+                } else {
+                    for file in files { std.sys.Stdio.write_out(measure(stage, file)?)? }
+                }
             }
         }
         0
@@ -178,7 +193,7 @@ priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    run(std.os.args())
+    provide { std.tasks.PoolTasks } { run(std.os.args()) }
 }
 
 test "the generator is deterministic and its output parses cleanly" {
@@ -210,8 +225,8 @@ test "the sample logs give their known totals" {
 }
 
 test "commands report failures and usage errors" {
-    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        assert run(["measure", "gone.log"]) == 1
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.Tasks.Deterministic } {
+        assert run(["measure", "--stage", "parse", "gone.log"]) == 1
         assert run(["explode"]) == 2
         assert run(["measure", "--stage", "guess", "gone.log"]) == 2
         assert run(["report", "--level", "loud", "gone.log"]) == 2

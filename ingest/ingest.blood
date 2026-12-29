@@ -41,33 +41,71 @@ priv fn io_error(path: str, e: std.sys.IoError) -> FileError {
 ///
 /// Timestamps without a year are resolved against the time the file was last modified.
 pub fn read_file(path: str, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context, each: logforge.engine.LogRecord -> ()) -> FileInfo needs { std.sys.Fs } fails { FileError } {
-    // Opening without blocking means a named pipe is refused below instead of waiting for a writer.
-    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => fail io_error(path, e) }
-    let result = try read_open(path, fd, mut parser, time, each)
-    try { std.sys.Fs.close(move fd)? } catch { e => fail io_error(path, e) }
-    result?
+    read_while(path, mut parser, time, { rec =>
+        each(rec)
+        true
+    }, { _ => true })?
 }
 
-priv fn read_open(path: str, fd: std.os.Fd, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context, each: logforge.engine.LogRecord -> ()) -> FileInfo needs { std.sys.Fs } fails { FileError } {
+/// Like [[read_file]], but stops early, without a failure, when `each` returns false for a record
+/// or `on_chunk` returns false. `on_chunk` receives the size of each chunk before it is parsed.
+pub fn read_while(path: str, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context, each: logforge.engine.LogRecord -> bool, on_chunk: u64 -> bool) -> FileInfo needs { std.sys.Fs } fails { FileError } {
+    let whole = Piece { file: 0, from: 0, to: std.u64.MAX, id: .None }
+    read_piece(path, whole, mut parser, time, each, on_chunk)?
+}
+
+/// Identifies a file whatever its name.
+@derive(Copy, Eq)
+priv struct FileId { dev: u64, inode: u64, inode_hi: u64 }
+
+priv fn id_of(s: std.sys.Stat) -> FileId { FileId { dev: s.dev, inode: s.inode, inode_hi: s.inode_hi } }
+
+/// Part of the file at position `file` in a list of paths.
+@derive(Copy)
+priv struct Piece {
+    file: u64
+    from: u64
+    /// Offset after the last byte. `u64.MAX` reads to the end, wherever that is by then.
+    to: u64
+    /// The file that was divided, when there is more than one piece.
+    id: Option<FileId>
+}
+
+/// Opens a file without waiting for the writer of a named pipe, which is then refused.
+priv fn open_file(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { FileError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch { e => fail io_error(path, e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
     let stat = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail io_error(path, e) }
     if !(stat.kind is .File) { fail FileError.NotAFile { path: path.clone() } }
-    parser.begin(path)
+    (move fd, stat)
+}
+
+priv fn read_piece(path: str, piece: Piece, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context, each: logforge.engine.LogRecord -> bool, on_chunk: u64 -> bool) -> FileInfo needs { std.sys.Fs } fails { FileError } {
+    let (fd, stat) = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if piece.id is .Some(id) && id != id_of(stat) {
+        fail FileError.Io { path: path.clone(), reason: "the file was replaced while it was being read" }
+    }
+    let info = FileInfo { path: path.clone(), bytes: stat.len, modified: std.time.format_rfc3339(stat.modified) }
+    if piece.from == 0 { parser.begin(path) } else { parser.begin_at(path, "", 1) }
     parser.set_time_context(logforge.engine.timestamp.Context { offset_seconds: time.offset_seconds, reference: .Some(time.reference ?? stat.modified) })
     let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
     let rec = logforge.engine.LogRecord.new()
-    let first = true
-    loop {
+    let at = piece.from
+    while at < piece.to {
         chunk.clear()
-        let n = try { std.sys.Fs.read_some_max(fd, mut chunk, CHUNK_BYTES)? } catch { e => fail io_error(path, e) }
+        let want = std.num.min(CHUNK_BYTES, piece.to - at)
+        let n = try { std.sys.Fs.read_at(fd, at, want, mut chunk)? } catch { e => fail io_error(path, e) }
         if n == 0 { break }
-        if first && wide_encoding(chunk) { fail FileError.Encoding { path: path.clone() } }
-        first = false
+        if at == 0 && wide_encoding(chunk) { fail FileError.Encoding { path: path.clone() } }
+        at += n
+        if !on_chunk(n) { return info }
         parser.feed(chunk)
-        while parser.next(mut rec) { each(rec) }
+        while parser.next(mut rec) { if !each(rec) { return info } }
     }
     parser.finish()
-    while parser.next(mut rec) { each(rec) }
-    FileInfo { path: path.clone(), bytes: stat.len, modified: std.time.format_rfc3339(stat.modified) }
+    while parser.next(mut rec) { if !each(rec) { return info } }
+    info
 }
 
 /// A UTF-16 or UTF-32 byte order mark.
@@ -75,7 +113,7 @@ priv fn wide_encoding(d: [u8]) -> bool {
     std.bytes.starts_with(d, b"\xff\xfe") || std.bytes.starts_with(d, b"\xfe\xff") || std.bytes.starts_with(d, b"\x00\x00\xfe\xff")
 }
 
-/// The outcome for one of the files given to [[analyze_files]].
+/// The outcome for one of the files given to [[analyze]].
 @derive(Eq, Show, std.Json)
 pub struct FileOutcome {
     pub path: str
@@ -91,6 +129,10 @@ pub struct FileOutcome {
 pub struct Analysis {
     pub files: Vec<FileOutcome>
     pub failed_files: u64
+    /// Threads that parsed and counted.
+    pub workers: u64
+    /// Stopped on request before everything was read, so the report covers only a part.
+    pub interrupted: bool
     /// What was read, before filtering.
     pub input: logforge.engine.parse.ParseStats
     pub elapsed_ms: u64
@@ -98,36 +140,15 @@ pub struct Analysis {
     pub report: logforge.engine.analyze.Report
 }
 
-/// Reads files in order and analyses the records that match `filter`. A file that cannot be read
-/// is recorded in the result and does not stop the others.
+/// Reads files in order on the calling thread and analyses the records that match `filter`. A file
+/// that cannot be read is recorded in the result and does not stop the others.
 pub fn analyze_files(paths: [str], move parse: logforge.engine.parse.ParseOptions, filter: logforge.engine.filter.Condition, move options: logforge.engine.analyze.AnalyzeOptions) -> Analysis needs { std.sys.Fs, std.sys.Clock } fails { logforge.engine.group.BadRule } {
     let start = std.sys.Clock.now()
-    let time = parse.time
-    let parser = logforge.engine.parse.Parser.new(move parse)
-    let analyzer = logforge.engine.analyze.Analyzer.new(move options)?
-    let files: Vec<FileOutcome> = []
-    let failed_files: u64 = 0
-    for path in paths {
-        let before = parser.stats().entries
-        let info: Option<FileInfo> = .None
-        let error: Option<str> = .None
-        try {
-            info = .Some(read_file(path, mut parser, time, { rec => if filter.matches(rec) { analyzer.add(rec) } })?)
-        } catch {
-            e => {
-                failed_files += 1
-                error = .Some(e.message())
-            }
-        }
-        files.push(FileOutcome { path: path.clone(), info: move info, entries: parser.stats().entries - before, error: move error })
-    }
-    Analysis {
-        files: move files
-        failed_files
-        input: parser.stats()
-        elapsed_ms: (std.sys.Clock.now() - start) / 1_000_000
-        report: analyzer.report()
-    }
+    let pieces: Vec<Piece> = []
+    for i in 0..paths.len() { pieces.push(Piece { file: i, from: 0, to: std.u64.MAX, id: .None }) }
+    let part = analyze_pieces(paths, pieces, parse, filter, options, { _ => true })?
+    let (analysis, _) = combine(paths, move part, [], start)
+    analysis
 }
 
 /// A random key for [[logforge.engine.analyze.AnalyzeOptions]].

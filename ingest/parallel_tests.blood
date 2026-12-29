@@ -1,0 +1,97 @@
+namespace logforge.ingest
+
+priv fn small_shares(jobs: u64) -> RunOptions { RunOptions { jobs, min_share: 64, tick_ms: 1 } }
+
+/// Text with stack traces, JSON lines and blank lines, so that parts can begin badly.
+priv fn mixed(lines: u64, seed: u64) -> str {
+    let out: str = ""
+    for i in 0..lines {
+        let k = (i * 7 + seed) % 11
+        let second = (i + seed) % 60
+        let stamp = "2026-01-02T03:${std.text.fmt_hex_u64((i / 60) % 6, 1)}${(i / 60) % 10}:${second / 10}${second % 10}Z"
+        if k < 5 {
+            out.push("$stamp INFO [api] request $i done\n")
+        } else if k < 8 {
+            out.push("$stamp ERROR [db$seed] query $i failed\n  at Db.run(Db.java:$i)\n\tat Main.main\nCaused by: gone\n")
+        } else if k == 8 {
+            out.push("{\"ts\":\"$stamp\",\"level\":\"warn\",\"msg\":\"slow $i\"}\n")
+        } else if k == 9 {
+            out.push("\n")
+        } else {
+            out.push("Traceback (most recent call last):\n  File \"x.py\"\nValueError: $i\n")
+        }
+    }
+    out
+}
+
+priv fn same(a: Analysis, b: Analysis) {
+    assert a.report == b.report
+    assert a.input == b.input && a.failed_files == b.failed_files
+    for i in 0..a.files.len() { assert a.files[i] == b.files[i] }
+}
+
+test "any number of workers gives the result of one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-parallel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths: Vec<str> = []
+        for i in 0u64..4 {
+            let path = dir.join("$i.log")?
+            std.sys.write_text(path, mixed(if i == 1 { 0 } else { 40 + i * 150 }, i))?
+            paths.push(move path)
+        }
+        let table = dir.join("table.csv")?
+        std.sys.write_text(table, "level,message\n${"ERROR,\"two\nlines\"\n".repeat(200)}")?
+        paths.push(move table)
+        paths.push(dir.join("missing.log")?)
+        // The same file twice: its lines must not be mixed up.
+        paths.push(paths[0].clone())
+        let one = analyze_files(paths, logforge.engine.parse.ParseOptions {}, everything(), options())?
+        assert one.failed_files == 1 && one.files[4].entries == 200 && one.workers == 1
+        for jobs in [1u64, 2, 3, 5, 8] {
+            let (many, _) = analyze(paths, logforge.engine.parse.ParseOptions {}, everything(), options(), small_shares(jobs), { _ => true })?
+            assert many.workers <= jobs && (jobs < 5 || many.workers >= 3)
+            same(one, many)
+        }
+    }
+}
+
+test "small inputs use one worker" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.write_text("a.log", mixed(50, 1))?
+        let (r, _) = analyze(["a.log"], logforge.engine.parse.ParseOptions {}, everything(), options(), RunOptions { jobs: 8 }, { _ => true })?
+        assert r.workers == 1 && r.report.entries > 0
+        let (none, _) = analyze([], logforge.engine.parse.ParseOptions {}, everything(), options(), RunOptions { jobs: 8 }, { _ => true })?
+        assert none.report.entries == 0
+    }
+}
+
+test "stopping gives a partial result" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("big.log")?
+        std.sys.write_text(path, "2026-01-02T03:04:05Z ERROR [api] failure for user 12\n".repeat(400_000))?
+        for jobs in [1u64, 4] {
+            let (r, _) = analyze([path.clone()], logforge.engine.parse.ParseOptions {}, everything(), options(), RunOptions { jobs, tick_ms: 1 }, { _ => false })?
+            assert r.interrupted && r.report.entries < 400_000 && r.workers == jobs
+        }
+    }
+}
+
+test "a worker that fails does not stop the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-fail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let good = dir.join("good.log")?
+        std.sys.write_text(good, "ERROR a\n".repeat(100))?
+        let wide = dir.join("wide.log")?
+        let bytes = std.bytes.Bytes.new()
+        for _ in 0..400 { bytes.push_bytes(b"\xff\xfeE\x00") }
+        std.sys.Fs.write(wide, std.bytes.Bytes.into_vec(move bytes))?
+        let paths: Vec<str> = [good.clone(), wide.clone(), dir.path().clone(), good.clone(), wide.clone(), good.clone()]
+        let (r, _) = analyze(paths, logforge.engine.parse.ParseOptions {}, everything(), options(), small_shares(4), { _ => true })?
+        assert r.workers > 1 && r.failed_files == 3 && !r.interrupted && r.report.errors == 300
+        assert (r.files[1].error.clone() ?? "").contains("UTF-16") && r.files[3].entries == 100
+    }
+}

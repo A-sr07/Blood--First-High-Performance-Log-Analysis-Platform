@@ -3,6 +3,6 @@ Package {
     name: "logforge.ingest"
     version: "0.1.0"
     caps: [.Clock, .Fs, .Random]
-    test_caps: [.Env] // temporary folders
+    test_caps: [.Env, .Scheduler] // temporary folders and real threads
     deps: [Dep { name: "logforge.engine", caps: [] }]
 }

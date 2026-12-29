@@ -139,6 +139,74 @@ pub fn Parser.begin(mut p: Parser, source: str) {
     p.timed = false
 }
 
+/// Starts in the middle of an input, at the start of an entry on line `line`.
+///
+/// `head` is how the input begins, up to a few kilobytes. It decides whether the input is CSV and
+/// gives the column names, and is not parsed as entries. Pass an empty one for text or JSON.
+pub fn Parser.begin_at(mut p: Parser, source: str, head: [u8], line: u64) {
+    p.begin(source)
+    let counted = p.stats
+    p.feed(head)
+    p.finished = true
+    let _ = p.start()
+    p.stats = counted
+    p.buffer.clear()
+    p.at = 0
+    p.searched = 0
+    p.finished = false
+    p.started = true
+    p.line = line
+}
+
+/// Reads an entry that is only waiting for the next line to show that it is complete.
+///
+/// Meant for a file that is still being written, after nothing new has arrived for a while. Lines
+/// that arrive later and continue the entry become an entry of their own. A line without its line
+/// break, and a CSV record with an open quote, keep waiting.
+pub fn Parser.flush(mut p: Parser, mut rec: logforge.engine.LogRecord) -> bool {
+    let n = p.buffer.len()
+    if p.csv is .Some(_) || p.at >= n || p.buffer.byte(n - 1) != '\n' { return false }
+    p.finished = true
+    let got = p.next(mut rec)
+    p.finished = false
+    got
+}
+
+/// Whether an input that begins with `head` is read as CSV.
+pub fn detects_csv(head: [u8], opts: ParseOptions) -> bool {
+    let p = Parser.new(opts.clone())
+    p.begin_at("", head, 1)
+    p.csv is .Some(_)
+}
+
+/// Whether [[entry_start]] can divide an input that begins with `head`. It cannot when an entry may
+/// depend on anything before the previous line, as with quoted CSV fields.
+pub fn can_split(head: [u8], opts: ParseOptions) -> bool {
+    !(opts.multiline is .UntilTimestamp) && !detects_csv(head, opts)
+}
+
+/// Finds a line in `d` that certainly starts an entry, so that the input can be divided there.
+///
+/// `d` may begin in the middle of a line. The first complete line is only used to judge the second,
+/// so the result is never 0. `None` means that `d` is too short to tell.
+pub fn entry_start(d: [u8]) -> Option<u64> {
+    let n = d.len()
+    let before = std.bytes.find_byte(d, 0, n, '\n') + 1
+    loop {
+        if before >= n { return .None }
+        let from = std.bytes.find_byte(d, before, n, '\n') + 1
+        // Enough of the line to recognise `Caused by:`.
+        if from + 10 > n { return .None }
+        let c = d[from]
+        let continues = c == ' ' || c == '\t' || c == '\r' || c == '\n' || std.bytes.starts_with(d[from..], "Caused by:")
+        let previous = d[before..from]
+        // The line after an indented one may still end a traceback.
+        let open = previous[0] == ' ' || previous[0] == '\t' || std.bytes.starts_with(previous, "Traceback (most recent call last)")
+        if !continues && !open { return .Some(from) }
+        before = from
+    }
+}
+
 /// Changes how timestamps without a year or zone are read, for example for each file.
 pub fn Parser.set_time_context(mut p: Parser, time: logforge.engine.timestamp.Context) { p.opts.time = time }
 

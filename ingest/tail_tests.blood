@@ -1,0 +1,155 @@
+namespace logforge.ingest
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn append(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Like a shell's `>`: the file stays the same one.
+priv fn overwrite(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// A disk that opens files but cannot read them.
+priv layer BadDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: 5 }, "disk")
+    }
+    ..
+}
+
+/// Polls at `now` and describes what happened, such as `2:two` for an entry on line 2.
+priv fn look(mut t: Tail, now: u64) -> str needs { std.sys.Fs } {
+    let entries: Vec<str> = []
+    let events: Vec<str> = []
+    let _ = t.poll(now, { rec => entries.push("${rec.line}:${rec.message_text()}") }, { e =>
+        events.push(match e { .Unavailable(_) => "unavailable", .Back => "back", .Rotated => "rotated", .Truncated => "truncated" })
+    })
+    append_all(mut entries, events)
+    std.text.join(entries, " ")
+}
+
+priv fn append_all(mut a: Vec<str>, b: Vec<str>) { for x in b { a.push("[$x]") } }
+
+priv fn follow(path: str, start: TailStart) -> Tail { Tail.new(path, start, logforge.engine.parse.ParseOptions {}, 500) }
+
+test "new entries are read once and keep their line numbers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "INFO one\nINFO two\nINFO half")?
+        let t = follow(path, .End)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == ""
+        append(path, " done\nINFO four\n")?
+        assert look(mut t, SECOND) == "3:half done"
+        // The last entry waits for a continuation, and then no longer.
+        assert look(mut t, SECOND + 1) == ""
+        assert look(mut t, SECOND * 2) == "4:four"
+        assert look(mut t, SECOND * 3) == "" && t.stats().entries == 2
+        append(path, "ERROR five\n  at x\n")?
+        assert look(mut t, SECOND * 4) == ""
+        assert look(mut t, SECOND * 5) == "5:five\n  at x"
+    }
+}
+
+test "reading can begin at the beginning" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "INFO one\nINFO two\n")?
+        let t = follow(path, .Beginning)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == "1:one"
+        let last: str = ""
+        t.flush { rec => last = rec.message_text() }
+        assert last == "two"
+    }
+}
+
+test "rotation by renaming loses nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "INFO old\n")?
+        let t = follow(path, .End)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == ""
+        append(path, "INFO before\n")?
+        std.sys.Fs.rename(path, dir.join("app.log.1")?)?
+        // The name is gone for a moment, while the writer still uses the old file.
+        assert look(mut t, SECOND / 4) == ""
+        append(dir.join("app.log.1")?, "INFO late\n")?
+        std.sys.write_text(path, "INFO new\nINFO newer\n")?
+        assert look(mut t, SECOND / 2) == "2:before 3:late 1:new [rotated]"
+        assert look(mut t, SECOND * 2) == "2:newer"
+    }
+}
+
+test "a truncated file is read from its beginning" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "INFO a long first line\n")?
+        let t = follow(path, .End)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == ""
+        overwrite(path, "INFO x\n")?
+        assert look(mut t, SECOND) == "[truncated]"
+        assert look(mut t, SECOND * 2) == "1:x"
+    }
+}
+
+test "a missing file is reported once and read in full when it appears" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        let t = follow(path, .End)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == "[unavailable]" && look(mut t, 1) == "" && !t.is_reading()
+        std.sys.write_text(path, "INFO one\nINFO two\n")?
+        assert look(mut t, SECOND) == "1:one [back]"
+    }
+}
+
+test "after a read error reading goes on at the same place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        std.sys.write_text(path, "INFO one\nINFO two\n")?
+        let t = follow(path, .Beginning)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == "1:one"
+        append(path, "INFO three\nINFO four\n")?
+        provide { BadDisk } {
+            assert look(mut t, 1) == "[unavailable]" && !t.is_reading()
+            assert look(mut t, 2) == ""
+        }
+        assert look(mut t, SECOND) == "2:two 3:three [back]"
+    }
+}
+
+test "following a CSV file uses the header it already has" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.csv")?
+        std.sys.write_text(path, "time,level,message\n2026-01-02T03:00:00Z,INFO,old\n")?
+        let t = follow(path, .End)
+        defer Tail.close(move t)
+        assert look(mut t, 0) == ""
+        append(path, "2026-01-02T03:00:01Z,ERROR,\"new\nentry\"\n")?
+        assert look(mut t, SECOND) == "3:new\nentry"
+    }
+}

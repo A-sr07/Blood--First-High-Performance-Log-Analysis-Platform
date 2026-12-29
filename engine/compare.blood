@@ -1,0 +1,148 @@
+/// Compares two analyses, such as the logs from before and after a release.
+namespace logforge.engine.analyze
+
+/// One number in both logs.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Pair { pub before: u64, pub after: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct NamedPair { pub name: str, pub before: u64, pub after: u64 }
+
+/// An error group in both logs.
+@derive(Eq, Show, std.Json)
+pub struct GroupChange {
+    pub template: str
+    pub category: str
+    pub severity: str
+    /// `new`, `rising`, `steady`, `falling` or `stopped`, after allowing for the sizes of the logs.
+    pub change: str
+    /// Errors in each log, and per 1,000 entries.
+    pub before: u64
+    pub after: u64
+    pub before_per_1000: f64
+    pub after_per_1000: f64
+    /// A message from the newer log, or from the older one when the errors stopped.
+    pub example: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Comparison {
+    pub entries: Pair
+    pub errors: Pair
+    pub warnings: Pair
+    pub error_rate_before: f64
+    pub error_rate_after: f64
+    /// How the share of errors changed: `new`, `rising`, `steady`, `falling` or `stopped`.
+    pub error_change: str
+    pub severities: Vec<NamedPair>
+    /// Entries of the services with the most entries in both logs together.
+    pub services: Vec<NamedPair>
+    /// Error groups that only the newer log has, most frequent first.
+    pub new_group_count: u64
+    pub new_groups: Vec<GroupChange>
+    /// Error groups that only the older log has.
+    pub gone_group_count: u64
+    pub gone_groups: Vec<GroupChange>
+    /// Error groups in both logs whose share changed by more than chance explains.
+    pub changed_group_count: u64
+    pub changed_groups: Vec<GroupChange>
+    pub steady_group_count: u64
+    /// False when either analysis reached a limit, so that groups may be missing.
+    pub complete: bool
+}
+
+priv fn rate(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() } }
+
+/// Compares an older log with a newer one, listing up to `top` items of each kind.
+///
+/// Errors are judged by their share of all entries, so a longer log does not look worse.
+pub fn compare(old: Analyzer, new: Analyzer, top: u64) -> Comparison {
+    let a = old.total
+    let b = new.total
+    // The part of anything that the newer log would have if nothing had changed.
+    let share = if a.entries + b.entries == 0 { 0.5 } else { rate(b.entries, a.entries + b.entries) }
+
+    let severities: Vec<NamedPair> = []
+    for i in 0..logforge.engine.SEVERITY_COUNT {
+        let rank = logforge.engine.SEVERITY_COUNT - 1 - i
+        severities.push(NamedPair { name: logforge.engine.Severity.from_rank(rank).name(), before: old.levels[rank], after: new.levels[rank] })
+    }
+
+    let services: Vec<NamedPair> = []
+    old.service_index.for_each { name, c =>
+        let after = if new.service_index.index_of_slice_opt(name) is .Some(i) { new.service_index.values_view()[i].entries } else { 0 }
+        services.push(NamedPair { name: std.text.from_utf8_lossy(name), before: c.entries, after })
+    }
+    new.service_index.for_each { name, c =>
+        if old.service_index.index_of_slice_opt(name) is .None {
+            services.push(NamedPair { name: std.text.from_utf8_lossy(name), before: 0, after: c.entries })
+        }
+    }
+    services.sort_by { x, y => ranked(x.before + x.after, y.before + y.after, x.name, y.name) }
+    services.truncate(top)
+
+    let fresh: Vec<GroupChange> = []
+    let gone: Vec<GroupChange> = []
+    let changed: Vec<GroupChange> = []
+    let steady: u64 = 0
+    for g in new.groups {
+        if g.errors > 0 {
+            let before = if old.group_index.index_of_slice_opt(g.template) is .Some(i) { old.groups[i].errors } else { 0 }
+            let how = logforge.engine.anomaly.trend(before, g.errors, share)
+            if before == 0 {
+                fresh.push(change(g, .New, 0, g.errors, a.entries, b.entries))
+            } else if how is .Steady {
+                steady += 1
+            } else {
+                changed.push(change(g, how, before, g.errors, a.entries, b.entries))
+            }
+        }
+    }
+    for g in old.groups {
+        let after = if new.group_index.index_of_slice_opt(g.template) is .Some(i) { new.groups[i].errors } else { 0 }
+        if g.errors > 0 && after == 0 { gone.push(change(g, .Stopped, g.errors, 0, a.entries, b.entries)) }
+    }
+    fresh.sort_by { x, y => ranked(x.after, y.after, x.template, y.template) }
+    gone.sort_by { x, y => ranked(x.before, y.before, x.template, y.template) }
+    changed.sort_by { x, y => ranked(gap(x), gap(y), x.template, y.template) }
+    let counts = (fresh.len(), gone.len(), changed.len())
+    fresh.truncate(top)
+    gone.truncate(top)
+    changed.truncate(top)
+
+    Comparison {
+        entries: Pair { before: a.entries, after: b.entries }
+        errors: Pair { before: a.errors, after: b.errors }
+        warnings: Pair { before: a.warnings, after: b.warnings }
+        error_rate_before: rate(a.errors, a.entries)
+        error_rate_after: rate(b.errors, b.entries)
+        error_change: logforge.engine.anomaly.trend(a.errors, b.errors, share).name()
+        severities: move severities
+        services: move services
+        new_group_count: counts.0
+        new_groups: move fresh
+        gone_group_count: counts.1
+        gone_groups: move gone
+        changed_group_count: counts.2
+        changed_groups: move changed
+        steady_group_count: steady
+        complete: old.ungrouped == 0 && new.ungrouped == 0 && !old.services_full && !new.services_full
+    }
+}
+
+/// The distance between two counts.
+priv fn gap(c: GroupChange) -> u64 { if c.after > c.before { c.after - c.before } else { c.before - c.after } }
+
+priv fn change(g: Group, how: logforge.engine.anomaly.Trend, before: u64, after: u64, old_entries: u64, new_entries: u64) -> GroupChange {
+    GroupChange {
+        template: g.template.clone()
+        category: g.category.name()
+        severity: g.severity.name()
+        change: how.name()
+        before
+        after
+        before_per_1000: std.f64.round(rate(before, old_entries) * 100_000.0) / 100.0
+        after_per_1000: std.f64.round(rate(after, new_entries) * 100_000.0) / 100.0
+        example: g.example.clone()
+    }
+}

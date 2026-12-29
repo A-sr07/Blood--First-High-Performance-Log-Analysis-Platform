@@ -18,7 +18,19 @@ pub struct AnalyzeOptions {
     pub max_services: u64 = 10_000
     pub max_distinct: u64 = 1_048_576
     pub grouping: logforge.engine.group.GroupingRules = logforge.engine.group.GroupingRules {}
+    /// Join templates of which at least this percentage of the words agree, such as `login failed for
+    /// ana` and `login failed for bob`. 0 joins only equal templates. See [[join_similar]].
+    pub similar_percent: u64 = 0
+    /// How anomalies are judged.
+    pub anomalies: logforge.engine.anomaly.Rules = logforge.engine.anomaly.Rules {}
 }
+
+/// Errors of one group from `step` until `step` plus the analyzer's `series_interval`.
+@derive(Copy)
+priv struct Cell { step: i64, errors: u64 }
+
+/// Most cells kept for all groups together. More of them merge into longer steps.
+priv const MAX_CELLS: u64 = 200_000
 
 /// Messages with one template.
 priv struct Group {
@@ -27,12 +39,16 @@ priv struct Group {
     example: str
     source: str
     line: u64
+    /// Which input the example came from, counted by [[Analyzer.end_input]].
+    input: u64
     severity: logforge.engine.Severity
     entries: u64
     errors: u64
     warnings: u64
     first: Option<std.time.Timestamp>
     last: Option<std.time.Timestamp>
+    /// Errors over time, in time order. Steps without errors are left out.
+    series: Vec<Cell>
 }
 
 @derive(Copy)
@@ -42,6 +58,12 @@ priv fn Counts.add(mut c: Counts, s: logforge.engine.Severity) {
     c.entries += 1
     if s.is_error() { c.errors += 1 }
     if s is .Warn { c.warnings += 1 }
+}
+
+priv fn Counts.join(mut c: Counts, o: Counts) {
+    c.entries += o.entries
+    c.errors += o.errors
+    c.warnings += o.warnings
 }
 
 /// A set of 64-bit hashes with open addressing. Zero marks an empty place.
@@ -90,6 +112,9 @@ pub struct Analyzer {
     priv group_index: std.SecureMap<Vec<u8>, ()>
     priv groups: Vec<Group>
     priv ungrouped: u64
+    priv series_interval: i64
+    priv cells: u64
+    priv inputs: u64
     priv service_index: std.SecureMap<Vec<u8>, Counts>
     priv services_full: bool
     priv interval: i64
@@ -117,6 +142,9 @@ pub fn Analyzer.new(move opts: AnalyzeOptions) -> Analyzer fails { logforge.engi
         group_index: std.SecureMap.with_key<Vec<u8>, ()>(key)
         groups: []
         ungrouped: 0
+        series_interval: 1
+        cells: 0
+        inputs: 0
         service_index: std.SecureMap.with_key<Vec<u8>, Counts>(key)
         services_full: false
         interval
@@ -198,7 +226,7 @@ priv fn Analyzer.add_step(mut a: Analyzer, t: std.time.Timestamp, severity: logf
     counts[i].add(severity)
     a.last_step = (step, i)
     let limit = if a.opts.max_steps == 0 { 1 } else { a.opts.max_steps }
-    while a.steps.len() > limit { a.coarsen() }
+    while a.steps.len() > limit { a.coarsen(longer(a.interval)) }
 }
 
 /// The index of a step, which is added when it is new.
@@ -211,15 +239,15 @@ priv fn step_index(mut steps: std.SecureMap<i64, Counts>, step: i64) -> u64 {
 /// Each one is a multiple of those before it, so merging never splits a step.
 priv const LENGTHS: [i64; 14] = [1, 5, 10, 30, 60, 300, 600, 1_800, 3_600, 21_600, 86_400, 604_800, 2_419_200, 31_449_600]
 
-/// Merges steps into the next longer length.
-priv fn Analyzer.coarsen(mut a: Analyzer) {
-    let next = a.interval * 2
-    for l in LENGTHS {
-        if l > a.interval && l % a.interval == 0 {
-            next = l
-            break
-        }
-    }
+/// The next longer length that `interval` divides.
+priv fn longer(interval: i64) -> i64 {
+    for l in LENGTHS { if l > interval && l % interval == 0 { return l } }
+    interval * 2
+}
+
+/// Merges steps into longer ones of `next` seconds.
+priv fn Analyzer.coarsen(mut a: Analyzer, next: i64) {
+    if next == a.interval { return }
     let merged = std.SecureMap.with_key<i64, Counts>(a.opts.key)
     let counts = a.steps.values_view()
     let i: u64 = 0
@@ -227,14 +255,58 @@ priv fn Analyzer.coarsen(mut a: Analyzer) {
         let c = counts[i]
         let j = step_index(mut merged, floor_div(start, next) * next)
         let into = merged.values_view_mut()
-        into[j].entries += c.entries
-        into[j].errors += c.errors
-        into[j].warnings += c.warnings
+        into[j].join(c)
         i += 1
     }
     a.steps = move merged
     a.interval = next
     a.last_step = (0, std.u64.MAX)
+}
+
+/// Adds errors to a series and returns whether that took a new cell.
+priv fn add_cell(mut series: Vec<Cell>, step: i64, errors: u64) -> bool {
+    // Logs are mostly in time order, so the place is at or near the end.
+    let i = series.len()
+    while i > 0 && series[i - 1].step > step { i -= 1 }
+    if i > 0 && series[i - 1].step == step {
+        series[i - 1].errors += errors
+        return false
+    }
+    series.push(Cell { step, errors })
+    let j = series.len() - 1
+    while j > i {
+        series[j] = series[j - 1]
+        j -= 1
+    }
+    series[i] = Cell { step, errors }
+    true
+}
+
+/// The same series in longer steps.
+priv fn rebin(series: Vec<Cell>, next: i64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for c in series { let _ = add_cell(mut out, floor_div(c.step, next) * next, c.errors) }
+    out
+}
+
+priv fn Analyzer.coarsen_series(mut a: Analyzer, next: i64) {
+    if next == a.series_interval { return }
+    a.cells = 0
+    for i in 0..a.groups.len() {
+        let merged = rebin(a.groups[i].series, next)
+        a.cells += merged.len()
+        a.groups[i].series = move merged
+    }
+    a.series_interval = next
+}
+
+priv fn Analyzer.limit_series(mut a: Analyzer, longest: u64) {
+    let n = longest
+    while a.series_interval < LENGTHS[13] && (a.cells > MAX_CELLS || n > std.num.max(a.opts.max_steps, 1)) {
+        a.coarsen_series(longer(a.series_interval))
+        n = 0
+        for g in a.groups { n = std.num.max(n, g.series.len()) }
+    }
 }
 
 priv const EXAMPLE_BYTES: u64 = 400
@@ -255,12 +327,14 @@ priv fn Analyzer.add_group(mut a: Analyzer, rec: logforge.engine.LogRecord) {
             example: std.text.from_utf8_lossy(if head.len() > EXAMPLE_BYTES { head[..EXAMPLE_BYTES] } else { head })
             source: rec.source.clone()
             line: rec.line
+            input: a.inputs
             severity: rec.severity
             entries: 0
             errors: 0
             warnings: 0
             first: .None
             last: .None
+            series: []
         })
         a.group_index.insert(a.template.view_of().to_vec(), ())
         a.groups.len() - 1
@@ -274,7 +348,122 @@ priv fn Analyzer.add_group(mut a: Analyzer, rec: logforge.engine.LogRecord) {
     if rec.timestamp is .Some(t) {
         a.groups[i].first = earlier(a.groups[i].first, t)
         a.groups[i].last = later(a.groups[i].last, t)
+        if error {
+            let step = floor_div(floor_div(t.ns, logforge.engine.timestamp.NS), a.series_interval) * a.series_interval
+            if add_cell(mut a.groups[i].series, step, 1) {
+                a.cells += 1
+                a.limit_series(a.groups[i].series.len())
+            }
+        }
     }
+}
+
+/// Counts so far, cheap enough to read after every record.
+@derive(Copy, Eq, Show)
+pub struct Totals { pub entries: u64, pub errors: u64, pub warnings: u64 }
+
+pub fn Analyzer.totals(a: Analyzer) -> Totals {
+    Totals { entries: a.total.entries, errors: a.total.errors, warnings: a.total.warnings }
+}
+
+/// Marks the end of an input. Only needed before [[Analyzer.merge]], which must know which line
+/// numbers belong to the first one.
+pub fn Analyzer.end_input(mut a: Analyzer) { a.inputs += 1 }
+
+/// Adds what another analyzer collected, as if its records had been added to this one.
+///
+/// Both need the same options, including the key. When no limit was reached, the result is exactly
+/// that of one analyzer that saw the records of `a` and then those of `b`.
+///
+/// `lines_before` is added to line numbers from the first input of `b`, for when that was the later
+/// part of a file whose start went to `a`.
+pub fn Analyzer.merge(mut a: Analyzer, move b: Analyzer, lines_before: u64) {
+    a.total.join(b.total)
+    for i in 0..logforge.engine.SEVERITY_COUNT { a.levels[i] += b.levels[i] }
+    a.undated += b.undated
+    a.unknown_labels += b.unknown_labels
+    if b.first is .Some(t) { a.first = earlier(a.first, t) }
+    if b.last is .Some(t) { a.last = later(a.last, t) }
+
+    let services = b.service_index.values_view()
+    let i: u64 = 0
+    for name in b.service_index.keys_view() {
+        let found = a.service_index.index_of_slice_opt(name)
+        if found is .None && a.service_index.len() >= a.opts.max_services {
+            a.services_full = true
+        } else {
+            let at = found ?? a.service_index.put(name.clone(), Counts {})
+            let counts = a.service_index.values_view_mut()
+            counts[at].join(services[i])
+        }
+        i += 1
+    }
+    a.services_full = a.services_full || b.services_full
+
+    let interval = std.num.max(a.interval, b.interval)
+    a.coarsen(interval)
+    b.coarsen(interval)
+    let steps = b.steps.values_view()
+    let k: u64 = 0
+    for start in b.steps.keys_view() {
+        let at = step_index(mut a.steps, start)
+        let counts = a.steps.values_view_mut()
+        counts[at].join(steps[k])
+        k += 1
+    }
+    a.last_step = (0, std.u64.MAX)
+    while a.steps.len() > std.num.max(a.opts.max_steps, 1) { a.coarsen(longer(a.interval)) }
+
+    a.duplicates += b.duplicates
+    a.seen_full = a.seen_full || b.seen_full
+    for h in b.seen.places {
+        if h != 0 {
+            if a.seen.contains(h) {
+                a.duplicates += 1
+            } else if a.seen.count < a.opts.max_distinct {
+                a.seen.insert(h)
+            } else {
+                a.seen_full = true
+            }
+        }
+    }
+
+    let detail = std.num.max(a.series_interval, b.series_interval)
+    a.coarsen_series(detail)
+    b.coarsen_series(detail)
+    a.ungrouped += b.ungrouped
+    let longest: u64 = 0
+    for g in move b.groups {
+        if g.input == 0 { g.line += lines_before }
+        g.input += a.inputs
+        let found = a.group_index.index_of_slice_opt(g.template)
+        if found is .Some(at) {
+            a.cells += a.groups[at].join(g)
+            longest = std.num.max(longest, a.groups[at].series.len())
+        } else if a.groups.len() >= a.opts.max_groups {
+            a.ungrouped += g.entries
+        } else {
+            a.group_index.insert(std.bytes.of_str(g.template), ())
+            a.cells += g.series.len()
+            longest = std.num.max(longest, g.series.len())
+            a.groups.push(move g)
+        }
+    }
+    a.limit_series(longest)
+    a.inputs += b.inputs
+}
+
+/// Adds the counts of `o`, keeping the example of `g`. Returns the number of cells added.
+priv fn Group.join(mut g: Group, o: Group) -> u64 {
+    if o.severity.rank() > g.severity.rank() { g.severity = o.severity }
+    g.entries += o.entries
+    g.errors += o.errors
+    g.warnings += o.warnings
+    if o.first is .Some(t) { g.first = earlier(g.first, t) }
+    if o.last is .Some(t) { g.last = later(g.last, t) }
+    let added: u64 = 0
+    for c in o.series { if add_cell(mut g.series, c.step, c.errors) { added += 1 } }
+    added
 }
 
 @derive(Eq, Show, std.Json)
@@ -299,10 +488,39 @@ pub struct MessageGroup {
     pub warnings: u64
     pub first: Option<str>
     pub last: Option<str>
+    /// Mean time between the errors of a group that has at least [[REPEATED]] of them.
+    pub every_seconds: Option<f64>
+    /// How the errors changed from the first to the second half of the log's time span: `new`,
+    /// `rising`, `steady`, `falling` or `stopped`. `None` without errors that have a timestamp.
+    pub trend: Option<str>
+    pub errors_first_half: u64
+    pub errors_second_half: u64
     /// The first message, and where it is.
     pub example: str
     pub source: str
     pub line: u64
+}
+
+/// Errors that make a group a repeated error.
+pub const REPEATED: u64 = 3
+
+/// A period with unusually many or few entries, compared with the steps before it.
+@derive(Eq, Show, std.Json)
+pub struct Anomaly {
+    /// `error_burst`, `volume_burst` or `volume_drop`.
+    pub kind: str
+    /// The error group that burst, or `None` for the whole log.
+    pub template: Option<str>
+    pub start: str
+    /// When the last unusual step ended.
+    pub end: str
+    /// Errors for an error burst, otherwise entries.
+    pub count: u64
+    /// The most extreme step, the rolling average it was compared with, and how many standard
+    /// deviations apart they are.
+    pub extreme: u64
+    pub usual: f64
+    pub deviations: f64
 }
 
 @derive(Eq, Show, std.Json)
@@ -327,11 +545,17 @@ pub struct Report {
     pub services: Vec<ServiceCount>
     pub error_group_count: u64
     pub error_groups: Vec<MessageGroup>
+    /// Groups with at least [[REPEATED]] errors.
+    pub repeated_error_count: u64
     pub message_group_count: u64
     pub message_groups: Vec<MessageGroup>
     pub keywords: Vec<KeywordCount>
     pub interval_seconds: u64
     pub timeline: Vec<TimelineStep>
+    /// Length of the steps that were compared to find anomalies. 0 when nothing had a timestamp.
+    pub anomaly_interval_seconds: u64
+    /// Anomalies of the whole log in time order, then those of single error groups.
+    pub anomalies: Vec<Anomaly>
     /// Entries whose original text had been seen before.
     pub duplicates: u64
     /// False when there were too many distinct entries to remember them all, so that `duplicates`
@@ -352,7 +576,29 @@ priv fn ranked(a: u64, b: u64, x: str, y: str) -> Ordering {
     match b.cmp(a) { .Equal => std.text.cmp(x, y), o => o }
 }
 
-priv fn Group.export(g: Group) -> MessageGroup {
+/// The middle of the log's time span in seconds, when it has one.
+priv fn Analyzer.middle(a: Analyzer) -> Option<i64> {
+    if a.first is .Some(f) && a.last is .Some(l) && l.ns > f.ns {
+        let from = floor_div(f.ns, logforge.engine.timestamp.NS)
+        let to = floor_div(l.ns, logforge.engine.timestamp.NS)
+        return .Some(from + (to - from + 1) / 2)
+    }
+    .None
+}
+
+priv fn Group.export(g: Group, middle: Option<i64>) -> MessageGroup {
+    let halves: (u64, u64) = (0, 0)
+    if middle is .Some(m) {
+        for c in g.series { if c.step < m { halves.0 += c.errors } else { halves.1 += c.errors } }
+    }
+    let dated: u64 = 0
+    for c in g.series { dated += c.errors }
+    let every: Option<f64> = .None
+    if dated >= REPEATED && g.first is .Some(f) && g.last is .Some(l) {
+        // Subtracting as floats cannot overflow, unlike the nanoseconds of distant centuries.
+        every = .Some(tenths((l.ns.to_f64() - f.ns.to_f64()) / 1_000_000_000.0 / (dated - 1).to_f64()))
+    }
+    let known = halves.0 + halves.1 > 0
     MessageGroup {
         template: g.template.clone()
         category: g.category.name()
@@ -362,15 +608,24 @@ priv fn Group.export(g: Group) -> MessageGroup {
         warnings: g.warnings
         first: time_text(g.first)
         last: time_text(g.last)
+        every_seconds: every
+        trend: if known { .Some(logforge.engine.anomaly.trend(halves.0, halves.1, 0.5).name()) } else { .None }
+        errors_first_half: halves.0
+        errors_second_half: halves.1
         example: g.example.clone()
         source: g.source.clone()
         line: g.line
     }
 }
 
+/// Rounds for reading.
+priv fn tenths(x: f64) -> f64 { std.f64.round(x * 10.0) / 10.0 }
+
 /// Summarises everything added so far. More records may be added afterwards.
 pub fn Analyzer.report(a: Analyzer) -> Report {
     let top = a.opts.top
+    let joined: Vec<Group> = if a.opts.similar_percent > 0 { join_similar(a.groups, a.opts.similar_percent) } else { [] }
+    let groups: [Group] = if a.opts.similar_percent > 0 { joined.view_of() } else { a.groups.view_of() }
     let severities: Vec<SeverityCount> = []
     for i in 0..logforge.engine.SEVERITY_COUNT {
         let rank = logforge.engine.SEVERITY_COUNT - 1 - i
@@ -386,19 +641,23 @@ pub fn Analyzer.report(a: Analyzer) -> Report {
 
     let by_errors: Vec<u64> = []
     let by_entries: Vec<u64> = []
-    for i in 0..a.groups.len() {
+    let repeated: u64 = 0
+    for i in 0..groups.len() {
         by_entries.push(i)
-        if a.groups[i].errors > 0 { by_errors.push(i) }
+        if groups[i].errors > 0 { by_errors.push(i) }
+        if groups[i].errors >= REPEATED { repeated += 1 }
     }
     let error_group_count = by_errors.len()
-    by_errors.sort_by { x, y => ranked(a.groups[x].errors, a.groups[y].errors, a.groups[x].template, a.groups[y].template) }
-    by_entries.sort_by { x, y => ranked(a.groups[x].entries, a.groups[y].entries, a.groups[x].template, a.groups[y].template) }
+    by_errors.sort_by { x, y => ranked(groups[x].errors, groups[y].errors, groups[x].template, groups[y].template) }
+    by_entries.sort_by { x, y => ranked(groups[x].entries, groups[y].entries, groups[x].template, groups[y].template) }
+    let (anomaly_interval, anomalies) = a.anomalies(groups, by_errors)
     by_errors.truncate(top)
     by_entries.truncate(top)
+    let middle = a.middle()
     let error_groups: Vec<MessageGroup> = []
-    for i in by_errors { error_groups.push(a.groups[i].export()) }
+    for i in by_errors { error_groups.push(groups[i].export(middle)) }
     let message_groups: Vec<MessageGroup> = []
-    for i in by_entries { message_groups.push(a.groups[i].export()) }
+    for i in by_entries { message_groups.push(groups[i].export(middle)) }
 
     Report {
         entries: a.total.entries
@@ -414,16 +673,150 @@ pub fn Analyzer.report(a: Analyzer) -> Report {
         services: move services
         error_group_count
         error_groups: move error_groups
-        message_group_count: a.groups.len()
+        repeated_error_count: repeated
+        message_group_count: groups.len()
         message_groups: move message_groups
         keywords: a.keywords()
         interval_seconds: a.interval.to_u64()
         timeline: a.timeline()
+        anomaly_interval_seconds: anomaly_interval.to_u64()
+        anomalies: move anomalies
         duplicates: a.duplicates
         duplicates_complete: !a.seen_full
         complete: a.ungrouped == 0 && !a.services_full
         ungrouped: a.ungrouped
     }
+}
+
+/// Most steps compared when looking for anomalies.
+priv const ANOMALY_STEPS: i64 = 500
+/// Error groups searched for bursts of their own, starting with the most frequent.
+priv const ANOMALY_GROUPS: u64 = 200
+
+/// Compares the steps of the whole log, and of the most frequent error groups, with those before them.
+priv fn Analyzer.anomalies(a: Analyzer, groups: [Group], by_errors: Vec<u64>) -> (i64, Vec<Anomaly>) {
+    let out: Vec<Anomaly> = []
+    if a.first is .None || a.last is .None { return (0, move out) }
+    let first = floor_div((a.first ?? std.time.Timestamp { ns: 0 }).ns, logforge.engine.timestamp.NS)
+    let last = floor_div((a.last ?? std.time.Timestamp { ns: 0 }).ns, logforge.engine.timestamp.NS)
+    let length = std.num.max(a.interval, a.series_interval)
+    // One of the two may be a length the caller chose that does not divide the other.
+    while length % a.interval != 0 || length % a.series_interval != 0 || (last - first) / length >= ANOMALY_STEPS { length = longer(length) }
+    let start = floor_div(first, length)
+    let n = (floor_div(last, length) - start + 1).to_u64()
+    let entries = Vec.filled<u64>(n, 0)
+    let errors = Vec.filled<u64>(n, 0)
+    a.steps.for_each { step, c =>
+        let i = (floor_div(step, length) - start).to_u64()
+        // A step can begin before the first event, but never before the step that holds it.
+        if i < n {
+            entries[i] += c.entries
+            errors[i] += c.errors
+        }
+    }
+    let rules = a.opts.anomalies
+    for r in logforge.engine.anomaly.find(errors, rules) {
+        if r.high { out.push(anomaly("error_burst", .None, r, start, length)) }
+    }
+    for r in logforge.engine.anomaly.find(entries, rules) {
+        // The log ends somewhere inside its last step, so that one is always low.
+        if r.high {
+            out.push(anomaly("volume_burst", .None, r, start, length))
+        } else if r.to < n {
+            out.push(anomaly("volume_drop", .None, r, start, length))
+        }
+    }
+    out.sort_by { x, y => match std.text.cmp(x.start, y.start) { .Equal => std.text.cmp(x.kind, y.kind), o => o } }
+    let own: Vec<Anomaly> = []
+    for k in 0..std.num.min(by_errors.len(), ANOMALY_GROUPS) {
+        let g = groups[by_errors[k]]
+        let counts = Vec.filled<u64>(n, 0)
+        for c in g.series {
+            let i = (floor_div(c.step, length) - start).to_u64()
+            if i < n { counts[i] += c.errors }
+        }
+        for r in logforge.engine.anomaly.find(counts, rules) {
+            if r.high { own.push(anomaly("error_burst", .Some(g.template.clone()), r, start, length)) }
+        }
+    }
+    // The clearest bursts of single groups.
+    own.sort_by { x, y => if x.deviations > y.deviations { .Less } else if x.deviations < y.deviations { .Greater } else { match std.text.cmp(x.template ?? "", y.template ?? "") { .Equal => std.text.cmp(x.start, y.start), o => o } } }
+    own.truncate(a.opts.top)
+    out.truncate(std.num.max(a.opts.top, 1) * 4)
+    for x in move own { out.push(move x) }
+    (length, move out)
+}
+
+priv fn step_time(step: i64, length: i64) -> str {
+    let ns = (try (step * length).checked_mul(logforge.engine.timestamp.NS)).ok() ?? if step < 0 { std.i64.MIN } else { std.i64.MAX }
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+priv fn anomaly(kind: str, move template: Option<str>, r: logforge.engine.anomaly.Run, start: i64, length: i64) -> Anomaly {
+    Anomaly {
+        kind: kind.clone()
+        template: move template
+        start: step_time(start + r.from.to_i64(), length)
+        end: step_time(start + r.to.to_i64(), length)
+        count: r.total
+        extreme: r.extreme
+        usual: tenths(r.usual)
+        deviations: tenths(r.deviations)
+    }
+}
+
+/// Templates compared with each other when joining similar ones; rarer ones stay as they are.
+priv const SIMILAR_GROUPS: u64 = 2_000
+
+/// Joins groups whose templates have the same number of words, of which at least `percent` agree at
+/// the same place. Words that differ become `<*>`.
+///
+/// Words with digits must agree, so `HTTP 500` and `HTTP 503` stay apart, and errors only join
+/// errors. The most frequent group of each family names it.
+priv fn join_similar(groups: Vec<Group>, percent: u64) -> Vec<Group> {
+    let order: Vec<u64> = []
+    for i in 0..groups.len() { order.push(i) }
+    order.sort_by { x, y => ranked(groups[x].entries, groups[y].entries, groups[x].template, groups[y].template) }
+    let out: Vec<Group> = []
+    let words: Vec<Vec<str>> = []
+    for i in order {
+        let g = groups[i]
+        let mine = g.template.split(" ")
+        let home: Option<u64> = .None
+        for k in 0..std.num.min(words.len(), SIMILAR_GROUPS) {
+            if (out[k].errors > 0) == (g.errors > 0) && similar(words[k], mine, percent) {
+                home = .Some(k)
+                break
+            }
+        }
+        if home is .Some(k) {
+            let _ = out[k].join(g)
+            for w in 0..mine.len() { if words[k][w] != mine[w] { words[k][w] = "<*>" } }
+            out[k].template = std.text.join(words[k], " ")
+        } else {
+            out.push(g.clone())
+            words.push(move mine)
+        }
+    }
+    out
+}
+
+priv fn has_digit(word: [u8]) -> bool {
+    for c in word { if logforge.engine.timestamp.is_digit(c) { return true } }
+    false
+}
+
+priv fn similar(a: Vec<str>, b: Vec<str>, percent: u64) -> bool {
+    if a.len() != b.len() || a.len() < 3 { return false }
+    let same: u64 = 0
+    for i in 0..a.len() {
+        if a[i] == b[i] {
+            same += 1
+        } else {
+            if has_digit(a[i]) || has_digit(b[i]) { return false }
+        }
+    }
+    same * 100 >= a.len() * percent
 }
 
 /// Steps that have entries, in time order.

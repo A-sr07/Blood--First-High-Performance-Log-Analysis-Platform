@@ -1,0 +1,51 @@
+namespace logforge.engine.anomaly
+
+test "a burst is found with its size and the usual level" {
+    let runs = find([4, 5, 6, 5, 4, 5, 6, 40, 60, 5, 4], Rules {})
+    assert runs.len() == 1
+    let r = runs[0]
+    assert r.high && r.from == 7 && r.to == 9 && r.total == 100 && r.extreme == 60
+    assert r.usual == 5.0
+}
+
+test "steady, empty and short series have no anomalies" {
+    assert find([], Rules {}).is_empty()
+    assert find([1, 900], Rules {}).is_empty()
+    assert find([10, 12, 9, 11, 10, 13, 8, 10, 12, 9], Rules {}).is_empty()
+    assert find([0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0], Rules {}).is_empty()
+}
+
+test "a sudden silence is found" {
+    let runs = find([50, 52, 49, 51, 50, 48, 0, 0, 50], Rules {})
+    assert runs.len() == 1 && !runs[0].high && runs[0].from == 6 && runs[0].to == 8
+}
+
+test "a lasting change becomes normal after one window" {
+    let counts: Vec<u64> = []
+    for _ in 0..10 { counts.push(5) }
+    for _ in 0..60 { counts.push(100) }
+    let runs = find(counts, Rules { window: 10 })
+    assert runs.len() == 1 && runs[0].from == 10 && runs[0].to == 20
+}
+
+test "trends need more than chance" {
+    assert trend(0, 9, 0.5) is .New
+    assert trend(9, 0, 0.5) is .Stopped
+    assert trend(10, 40, 0.5) is .Rising
+    assert trend(40, 10, 0.5) is .Falling
+    assert trend(10, 13, 0.5) is .Steady
+    assert trend(0, 2, 0.5) is .Steady
+    assert trend(0, 0, 0.5) is .Steady
+    // Three quarters of the traffic explains three quarters of the errors.
+    assert trend(25, 75, 0.75) is .Steady
+}
+
+test "any series is handled without a trap" (seed: u64, mut t: std.Tape) {
+    let counts: Vec<u64> = []
+    for _ in 0..t.pick(80) { counts.push(if t.pick(5) == 0 { std.u32.MAX.to_u64() } else { t.pick(30) }) }
+    let end: u64 = 0
+    for r in find(counts, Rules { window: t.pick(6), min_history: t.pick(4) }) {
+        assert r.from >= end && r.to > r.from && r.to <= counts.len()
+        end = r.to
+    }
+}

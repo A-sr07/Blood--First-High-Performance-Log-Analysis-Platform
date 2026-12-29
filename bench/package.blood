@@ -3,7 +3,7 @@ Package {
     name: "logforge.bench"
     version: "0.1.0"
     entry: "logforge.bench.main"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "logforge.engine", caps: [] }
         Dep { name: "logforge.ingest", caps: [.Clock, .Fs, .Random] }

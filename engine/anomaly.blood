@@ -1,0 +1,157 @@
+/// Finds unusual steps in a series of counts with a rolling average and standard deviation.
+///
+/// Each count is compared with the ordinary counts before it. It is unusual when it is further from
+/// their mean than `deviations` standard deviations. Nothing is learned beyond that window.
+namespace logforge.engine.anomaly
+
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// Ordinary steps that form the average.
+    pub window: u64 = 20
+    /// Steps needed before anything is judged.
+    pub min_history: u64 = 5
+    pub deviations: f64 = 3.0
+    /// A burst has at least this many entries in a step, so that rare events are not bursts.
+    pub min_count: u64 = 5
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    /// Too few steps came before this one.
+    Learning
+    Normal
+    /// `usual` is the mean of the window and `deviations` the distance from it.
+    High { usual: f64, deviations: f64 }
+    Low { usual: f64, deviations: f64 }
+}
+
+/// Judges one count at a time, for live use.
+pub struct Detector {
+    priv rules: Rules
+    /// Ordinary counts, oldest first from `next` once the window is full.
+    priv recent: Vec<u64>
+    priv next: u64
+    /// Unusual counts since the last ordinary one.
+    priv unusual: Vec<u64>
+}
+
+pub fn Detector.new(rules: Rules) -> Detector {
+    Detector { rules, recent: [], next: 0, unusual: [] }
+}
+
+priv fn Detector.remember(mut d: Detector, count: u64) {
+    let window = std.num.max(d.rules.window, 1)
+    if d.recent.len() < window {
+        d.recent.push(count)
+    } else {
+        d.recent[d.next] = count
+        d.next = (d.next + 1) % window
+    }
+}
+
+/// Compares `count` with the window, then adds it when it is ordinary.
+///
+/// Unusual counts stay out of the window so that a burst does not hide itself. When they go on for
+/// a whole window they are the new normal, and the window restarts from them.
+pub fn Detector.push(mut d: Detector, count: u64) -> Verdict {
+    if d.recent.len() < std.num.max(d.rules.min_history, 1) {
+        d.remember(count)
+        return .Learning
+    }
+    let n = d.recent.len().to_f64()
+    let sum: f64 = 0.0
+    for c in d.recent { sum += c.to_f64() }
+    let mean = sum / n
+    let squares: f64 = 0.0
+    for c in d.recent { squares += (c.to_f64() - mean) * (c.to_f64() - mean) }
+    // Counts of independent events vary by about the square root of their mean, even when a short
+    // window happens to look steadier than that.
+    let spread = std.num.max(std.f64.sqrt(squares / n), std.num.max(std.f64.sqrt(mean), 1.0))
+    let distance = (count.to_f64() - mean) / spread
+    let verdict: Verdict = if distance > d.rules.deviations && count >= d.rules.min_count {
+        .High { usual: mean, deviations: distance }
+    } else if distance < - d.rules.deviations {
+        .Low { usual: mean, deviations: - distance }
+    } else {
+        .Normal
+    }
+    if verdict is .Normal {
+        d.unusual.clear()
+        d.remember(count)
+    } else {
+        d.unusual.push(count)
+        if d.unusual.len() >= std.num.max(d.rules.window, 1) {
+            d.recent = std.mem.take(mut d.unusual)
+            d.next = 0
+        }
+    }
+    verdict
+}
+
+/// Neighbouring steps that are all unusually high, or all unusually low.
+@derive(Copy, Eq, Show)
+pub struct Run {
+    /// First step, and the one after the last.
+    pub from: u64
+    pub to: u64
+    pub high: bool
+    pub total: u64
+    /// The most extreme count, with the average and distance that applied to it.
+    pub extreme: u64
+    pub usual: f64
+    pub deviations: f64
+}
+
+/// The unusual runs in `counts`, in order.
+pub fn find(counts: [u64], rules: Rules) -> Vec<Run> {
+    let d = Detector.new(rules)
+    let out: Vec<Run> = []
+    for i in 0..counts.len() {
+        let c = counts[i]
+        let (high, usual, deviations): (bool, f64, f64) = match d.push(c) {
+            .High { usual, deviations } => (true, usual, deviations)
+            .Low { usual, deviations } => (false, usual, deviations)
+            _ => (false, 0.0, 0.0)
+        }
+        if deviations > 0.0 {
+            let n = out.len()
+            if n > 0 && out[n - 1].to == i && out[n - 1].high == high {
+                out[n - 1].to = i + 1
+                out[n - 1].total += c
+                if deviations > out[n - 1].deviations {
+                    out[n - 1].extreme = c
+                    out[n - 1].usual = usual
+                    out[n - 1].deviations = deviations
+                }
+            } else {
+                out.push(Run { from: i, to: i + 1, high, total: c, extreme: c, usual, deviations })
+            }
+        }
+    }
+    out
+}
+
+/// How a count changed between two periods of equal length.
+@derive(Copy, Eq, Show)
+pub enum Trend { New, Rising, Steady, Falling, Stopped }
+
+pub fn Trend.name(t: Trend) -> str {
+    match t { .New => "new", .Rising => "rising", .Steady => "steady", .Falling => "falling", .Stopped => "stopped" }
+}
+
+/// Compares two counts. `share` is the part of the total expected in `after` when nothing changed:
+/// one half for periods of equal length. A difference counts when it exceeds two standard
+/// deviations of what chance alone would give.
+pub fn trend(before: u64, after: u64, share: f64) -> Trend {
+    let n = (before + after).to_f64()
+    let expected = n * share
+    let spread = std.f64.sqrt(expected * (1.0 - share))
+    let distance = after.to_f64() - expected
+    if distance > 2.0 * spread {
+        if before == 0 { .New } else { .Rising }
+    } else if distance < - 2.0 * spread {
+        if after == 0 { .Stopped } else { .Falling }
+    } else {
+        .Steady
+    }
+}

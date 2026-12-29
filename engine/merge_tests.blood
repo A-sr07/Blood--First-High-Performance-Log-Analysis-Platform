@@ -1,0 +1,165 @@
+/// Dividing an input, analysing the parts and merging the results must change nothing.
+namespace logforge.engine.analyze
+
+priv fn fixed() -> AnalyzeOptions { AnalyzeOptions { key: std.crypto.SipKey.from_bytes([9; 16]), max_steps: 20 } }
+
+priv const LINES: [str; 16] = [
+    "2026-01-02T03:00:00Z ERROR [api] Database connection failed for user 102",
+    "2026-01-02T03:00:09Z ERROR [api] Database connection failed for user 203",
+    "2026-01-02T05:10:00Z FATAL [billing] disk 3 is full",
+    "  at app.Main.run(Main.java:12)",
+    "\tat app.Main.main(Main.java:1)",
+    "Caused by: java.io.IOException: gone",
+    "Traceback (most recent call last):",
+    "  File \"x.py\", line 3, in <module>",
+    "ValueError: bad value 7",
+    "{\"ts\":\"2026-01-03T03:00:00Z\",\"level\":\"error\",\"svc\":\"auth\",\"msg\":\"token 12 expired\"}",
+    "{broken",
+    "",
+    "   ",
+    "2026-01-02T03:00:01Z WARN [api] slow",
+    "plain words",
+    "\r",
+]
+
+priv fn run(d: [u8], parts: Vec<(u64, u64)>) -> (Report, logforge.engine.parse.ParseStats) fails { logforge.engine.group.BadRule } {
+    let whole = Analyzer.new(fixed())?
+    let stats = logforge.engine.parse.ParseStats {}
+    let first = true
+    for part in parts {
+        let p = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+        if first { p.begin("x.log") } else { p.begin_at("x.log", "", 1) }
+        let a = Analyzer.new(fixed())?
+        let rec = logforge.engine.LogRecord.new()
+        p.feed(d[part.0..part.1])
+        p.finish()
+        while p.next(mut rec) { a.add(rec) }
+        a.end_input()
+        whole.merge(move a, stats.lines)
+        stats.add(p.stats())
+        first = false
+    }
+    (whole.report(), stats)
+}
+
+test "a log divided anywhere gives the same report" (seed: u64, mut t: std.Tape) {
+    let text: str = ""
+    for _ in 0..t.pick(60) + 1 {
+        text.push(LINES[t.pick(16)])
+        text.push("\n")
+    }
+    let d: [u8] = text
+    let parts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for _ in 0..t.pick(5) {
+        let guess = from + t.pick(d.len() - from)
+        if logforge.engine.parse.entry_start(d[guess..]) is .Some(at) {
+            parts.push((from, guess + at))
+            from = guess + at
+        }
+    }
+    parts.push((from, d.len()))
+    let (a, a_stats) = run(d, [(0, d.len())])?
+    let (b, b_stats) = run(d, parts)?
+    assert a_stats == b_stats
+    assert a == b
+}
+
+priv fn start(text: str) -> Option<u64> { logforge.engine.parse.entry_start(text) }
+
+test "a continuation is never the start of a part" {
+    assert start("rest\nfirst line\nsecond line\n") == .Some(16)
+    assert start("rest\nfirst line\n  indented line\nValueError: x\nnext line here\n") == .Some(46)
+    assert start("rest\nfirst line\nCaused by: x\nnext line here\n") == .Some(29)
+    assert start("no line break") is .None
+    assert start("") is .None
+}
+
+test "CSV and entries that end at a timestamp are not divided" {
+    let csv = "time,level,message\n2026-01-02T03:00:00Z,INFO,x\n"
+    assert !logforge.engine.parse.can_split(csv, logforge.engine.parse.ParseOptions {})
+    assert logforge.engine.parse.can_split("ERROR x\n", logforge.engine.parse.ParseOptions {})
+    assert !logforge.engine.parse.can_split("ERROR x\n", logforge.engine.parse.ParseOptions { multiline: .UntilTimestamp })
+}
+
+test "reading can start in the middle of a CSV file" {
+    let p = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+    p.begin_at("x.csv", "time,level,message\n2026-01-02T03:00:00Z,INFO,x\n", 40)
+    p.feed("2026-01-02T03:00:00Z,ERROR,late\n")
+    let rec = logforge.engine.LogRecord.new()
+    assert p.next(mut rec)
+    assert rec.message_text() == "late" && rec.severity is .Error && rec.line == 40 && p.stats().entries == 1
+}
+
+test "a waiting entry can be flushed, but not half a line" {
+    let p = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+    let rec = logforge.engine.LogRecord.new()
+    p.begin("x.log")
+    p.feed("ERROR one\n")
+    assert !p.next(mut rec) && p.flush(mut rec) && rec.message_text() == "one"
+    assert !p.flush(mut rec)
+    p.feed("ERROR tw")
+    assert !p.next(mut rec) && !p.flush(mut rec)
+    p.feed("o\n")
+    assert !p.next(mut rec) && p.flush(mut rec) && rec.message_text() == "two" && rec.line == 2
+}
+
+priv fn read(text: str) -> Analyzer fails { logforge.engine.group.BadRule } {
+    let a = Analyzer.new(fixed())?
+    for r in logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {}) { a.add(r) }
+    a
+}
+
+test "bursts, trends and repeated errors are reported" {
+    let text: str = ""
+    for m in 0u64..40 {
+        let stamp = "2026-01-02T03:${std.text.fmt_hex_u64(m / 10, 1)}${m % 10}:00Z"
+        text.push("$stamp INFO [api] tick\n")
+        text.push("$stamp ERROR [api] steady failure $m\n")
+        if m == 30 { for i in 0u64..25 { text.push("$stamp ERROR [db] pool $i exhausted\n") } }
+    }
+    let r = read(text)?.report()
+    assert r.repeated_error_count == 2
+    let pool = r.error_groups[1].clone()
+    assert pool.template == "pool <n> exhausted" && pool.trend == .Some("new") && pool.errors_second_half == 25
+    let calm = r.error_groups[0].clone()
+    assert calm.trend == .Some("steady") && calm.every_seconds == .Some(60.0)
+    let burst: Option<u64> = .None
+    for i in 0..r.anomalies.len() { if r.anomalies[i].kind == "error_burst" && r.anomalies[i].template is .None { burst = .Some(i) } }
+    let .Some(i) = burst else { fail std.NotFound {} }
+    assert r.anomalies[i].start <= "2026-01-02T03:30:00Z" && r.anomalies[i].end > "2026-01-02T03:30:00Z"
+    assert r.anomalies[i].extreme >= 25
+}
+
+test "similar templates join only on request" {
+    let text = "ERROR login failed for ana today\nERROR login failed for bob today\nERROR HTTP 500 from the api\nERROR HTTP 503 from the api\n"
+    assert read(text)?.report().error_group_count == 4
+    let a = Analyzer.new(AnalyzeOptions { similar_percent: 80, ..fixed() })?
+    for r in logforge.engine.parse.parse_all(text, logforge.engine.parse.ParseOptions {}) { a.add(r) }
+    let r = a.report()
+    assert r.error_group_count == 3
+    assert r.error_groups[0].template == "login failed for <*> today" && r.error_groups[0].errors == 2
+}
+
+test "a comparison lists new, gone and changed errors" {
+    let old: str = ""
+    let new: str = ""
+    for i in 0u64..100 {
+        old.push("INFO [api] ok\n")
+        new.push("INFO [web] ok\n")
+        old.push("ERROR [api] same $i\n")
+        new.push("ERROR [api] same $i\n")
+        if i < 5 { old.push("ERROR [api] grows $i\n") }
+        if i < 60 { new.push("ERROR [api] grows $i\n") }
+    }
+    old.push("ERROR [api] was here\n")
+    new.push("ERROR [api] is here\n")
+    let c = compare(read(old)?, read(new)?, 10)
+    assert c.new_group_count == 1 && c.new_groups[0].template == "is here"
+    assert c.gone_group_count == 1 && c.gone_groups[0].change == "stopped"
+    assert c.changed_group_count == 1 && c.changed_groups[0].change == "rising" && c.changed_groups[0].after == 60
+    assert c.steady_group_count == 1 && c.entries == Pair { before: 206, after: 261 }
+    assert c.services[1] == NamedPair { name: "web", before: 0, after: 100 }
+    let same = compare(read("")?, read("")?, 10)
+    assert same.error_change == "steady" && same.entries.after == 0
+}
