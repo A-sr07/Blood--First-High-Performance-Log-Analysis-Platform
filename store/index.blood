@@ -60,18 +60,40 @@ fn index_is_stale() needs { sql.Db } fails { sql.Error } {
 ///
 /// Each word is looked up by itself: for several words at once, SQLite's Blood package collects all
 /// records with each of them first, and fails when those need more than 128 MB.
-fn rarest_word(words: Vec<str>, limit: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+fn rarest_word(words: Vec<str>, limit: i64, step: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
     let out: Option<str> = .None
-    let most = limit
-    for w in words {
-        let n = sql"SELECT count(*) FROM (SELECT rowid FROM search WHERE search MATCH $w LIMIT ${most + 1})".scalar<i64>()?
-        if n <= most {
-            out = .Some(w.clone())
-            most = n - 1
+    // Counting a common word takes long, and is not needed when another one is very rare.
+    for enough in [1_000i64, 30_000, limit] {
+        let most = std.num.min(enough, limit)
+        for w in words {
+            let n = count_up_to(w, most + 1, step)?
+            if n <= most {
+                out = .Some(w.clone())
+                most = n - 1
+            }
+            if n == 0 { break }
         }
-        if n == 0 { break }
+        if out is .Some(_) { break }
     }
     out
+}
+
+@derive(Copy, sql.Row)
+priv struct Counted { n: i64, last: Option<i64> }
+
+/// How many records have the word, or `most` when there are more. Counts `step` at a time, because
+/// SQLite's Blood package keeps in memory what it counts.
+priv fn count_up_to(word: str, most: i64, step: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let total: i64 = 0
+    let last: i64 = 0
+    while total < most {
+        let want = std.num.min(step, most - total)
+        let c = sql"SELECT count(*) AS n, max(id) AS last FROM (SELECT rowid AS id FROM search WHERE search MATCH $word AND rowid > $last ORDER BY rowid LIMIT $want)".query_one<Counted>()?
+        total += c.n
+        if c.n < want { break }
+        last = c.last ?? std.i64.MAX
+    }
+    total
 }
 
 /// The first `limit` records with the word, after `last` and up to `end`.

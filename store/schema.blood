@@ -88,7 +88,7 @@ priv const V1: str = """
     CREATE INDEX monitors_session ON monitors(session_id);
     """
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 struct Id { id: i64 }
 
 /// Creates the tables of a new database and brings an older one up to date. Refuses files of other

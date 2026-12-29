@@ -141,15 +141,13 @@ priv fn whole(all: Vec<Earlier>, e: Earlier) -> bool {
     let start = e.start_at
     let before = e.continues
     while start > 0 {
-        let found = false
-        for x in all {
+        let found = for x in all {
             if before == .Some(x.id) && x.id < e.id {
                 start = x.start_at
                 before = x.continues
-                found = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !found { return false }
     }
     true
@@ -158,7 +156,7 @@ priv fn whole(all: Vec<Earlier>, e: Earlier) -> bool {
 /// The hash of the first `bytes` of a file, if it can be read that far.
 priv fn hash_to(path: str, bytes: u64) -> (Option<Vec<u8>>, std.hash.Blake3) needs { std.sys.Fs } {
     match try logforge.ingest.hash_prefixes(path, [bytes]) {
-        .Ok((hashes, state)) => (if hashes.is_empty() { .None } else { .Some(hashes[0].clone()) }, state.clone())
+        .Ok((hashes, state)) => (if hashes.is_empty() { .None } else { .Some(hashes[0].clone()) }, state)
         .Err(_) => (.None, std.hash.Blake3.new())
     }
 }
@@ -344,7 +342,7 @@ priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options
         f.outcome = .Continued
         from = e.resume_at.to_u64()
         line = e.resume_line.to_u64()
-        hashing = Hashing { state: state.clone(), at: e.bytes.to_u64(), head: std.hash.Blake3.new(), head_bytes: 0 }
+        hashing = Hashing { state, at: e.bytes.to_u64(), head: std.hash.Blake3.new(), head_bytes: 0 }
         l.pending = .Some(e.clone())
     }
     let source = try { logforge.ingest.Source.open_at(path, from, line, mut parser, options.parse.time)? } catch {

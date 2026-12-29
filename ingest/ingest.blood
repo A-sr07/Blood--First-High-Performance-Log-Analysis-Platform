@@ -243,5 +243,5 @@ pub fn random_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.os
 pub fn Analysis.run(a: Analysis) -> logforge.engine.render.Run {
     let files: Vec<logforge.engine.render.RunFile> = []
     for f in a.files { files.push(logforge.engine.render.RunFile { path: f.path.clone(), entries: f.entries, error: f.error.clone() }) }
-    logforge.engine.render.Run { files: move files, input: a.input, elapsed_ms: a.elapsed_ms, interrupted: a.interrupted }
+    logforge.engine.render.Run { files: move files, input: a.input.clone(), elapsed_ms: a.elapsed_ms, interrupted: a.interrupted }
 }

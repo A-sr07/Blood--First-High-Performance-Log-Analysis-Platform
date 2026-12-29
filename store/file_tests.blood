@@ -49,15 +49,24 @@ test "a backup can be made while the database is open and put back later" {
         provide { sql.sqlite.Open(path, trusted: false) } {
             assert backup(path, copy, go)?
             assert !std.sys.Fs.exists("$copy.logforge-partial")? && std.sys.Fs.stat(copy)?.mode & 0o777 == 0o600
-            let again = try { backup(path, copy, go)? } catch { _ => false }
+            let again = try { backup(path, copy, go)? } catch {
+                StoreError.Refused { .. } => false
+                _ => ?
+            }
             assert !again
             let _ = delete_session(1, go)?
             assert stored()? == ""
             // While it is open here, it cannot be replaced.
-            let busy = try { restore(copy, path, true, go)? is .Stopped } catch { _ => true }
+            let busy = try { restore(copy, path, true, go)? is .Stopped } catch {
+                StoreError.Busy => true
+                _ => ?
+            }
             assert busy && stored()? == ""
         }
-        let refused = try { restore(copy, path, false, go)? is .Stopped } catch { _ => true }
+        let refused = try { restore(copy, path, false, go)? is .Stopped } catch {
+            StoreError.Refused { .. } => true
+            _ => ?
+        }
         assert refused
         assert restore(copy, path, true, { _ => false })? is .Stopped
         assert restore(copy, path, true, go)? == Restored.Replaced { kept: "$path.before-restore" } && stored_at(path)? == "1:INFO one|2:ERROR two"
@@ -120,6 +129,24 @@ test "compacting removes deleted text from the file" {
     }
 }
 
+/// Reads, writes and checks a database that may be damaged.
+priv fn use_all(path: str, log: str, trusted: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    try {
+        provide { sql.sqlite.Open(path, trusted: trusted) } {
+            prepare()?
+            let _ = found(Selection {})?
+            let _ = load(log, options())?
+            check(go)?.is_empty()
+        }
+    } catch {
+        logforge.engine.search.BadTerm { reason, .. } => fail StoreError.Fault { what: reason.clone() }
+        StoreError.Refused { reason } => fail StoreError.Refused { reason: reason.clone() }
+        StoreError.Fault { what } => fail StoreError.Fault { what: what.clone() }
+        StoreError.Busy | StoreError.Damaged | StoreError.Unreadable | StoreError.Newer => fail StoreError.Damaged
+        e => fail from_sql(e)
+    }
+}
+
 test "damage is noticed, whatever the damaged byte is" (seed: u64, mut t: std.Tape) {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("logforge-store")?
@@ -136,19 +163,15 @@ test "damage is noticed, whatever the damaged byte is" (seed: u64, mut t: std.Ta
         }
         std.sys.Fs.write(path, bytes)?
         // It may still work, when only text changed, but it must not trap.
-        let sound = try {
-            provide { sql.sqlite.Open(path, trusted: t.pick(2) == 0) } {
-                prepare()?
-                let _ = found(Selection {})?
-                let _ = load(dir.join("a.log")?, options())?
-                check(go)?.is_empty()
-            }
-        } catch { _ => false }
+        let sound = (try use_all(path, dir.join("a.log")?, t.pick(2) == 0)).ok() ?? false
         // Restoring a damaged file must not replace anything.
         if !sound {
             let good = new_database(dir.join("good")?)?
-            let _ = try { restore(path, good, true, go)? is .Created } catch { _ => false }
-            assert stored_at(good)?.contains("INFO one") || std.sys.Fs.exists("$good.before-restore")?
+            let replaced = try { restore(path, good, true, go)? is .Replaced(_) } catch {
+                std.sys.IoError { .. } => false
+                e => e.message().is_empty()
+            }
+            assert if replaced { std.sys.Fs.exists("$good.before-restore")? } else { stored_at(good)?.contains("INFO one") }
         }
     }
 }

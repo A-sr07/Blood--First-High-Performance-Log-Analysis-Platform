@@ -86,7 +86,10 @@ test "a search can be limited to sessions and stopped" {
         let _ = load("b.log", options())?
         assert found(Selection {})? == ["a.log:1", "a.log:2", "b.log:1"]
         assert found(Selection { sessions: [2] })? == ["b.log:1"]
-        let missing = try { found(Selection { sessions: [3] })?.len() } catch { _ => 99 }
+        let missing = try { found(Selection { sessions: [3] })?.len() } catch {
+            StoreError.Refused { .. } => 99
+            _ => ?
+        }
         assert missing == 99
         let n: u64 = 0
         let _ = scan(Selection {}, { _ =>

@@ -52,6 +52,7 @@ fn encode_layout(rec: logforge.engine.LogRecord) -> Vec<u8> {
 }
 
 /// Reads numbers and never past the end. `bad` is set when the bytes are no layout.
+@derive(Copy)
 priv struct Reader { at: u64, bad: bool }
 
 priv fn Reader.take(mut r: Reader, d: [u8]) -> u64 {

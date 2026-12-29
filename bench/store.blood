@@ -88,7 +88,7 @@ priv fn best(run: () -> () fails E) -> u64 needs { std.sys.Clock } fails E {
 priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10} ms" }
 
 /// Times one lookup by each column, without and with an index. Leaves the database as it was.
-priv fn measure_lookups(db: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+priv fn measure_lookups(db: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     provide { sql.sqlite.Open(db, trusted: true) } {
         let start = sql"SELECT min(time_ns) FROM records".scalar<i64>()?
         let hour: i64 = 3_600_000_000_000
@@ -130,7 +130,7 @@ priv fn containing(text: str) -> logforge.engine.search.SearchSpec {
 }
 
 /// Times searches as the program runs them.
-priv fn measure_searches(db: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error, logforge.store.StoreError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule } {
+priv fn measure_searches(db: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error, logforge.store.StoreError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule } {
     provide { sql.sqlite.Open(db, trusted: true) } {
         let start = sql"SELECT min(time_ns) FROM records".scalar<i64>()?
         let request = sql"SELECT request_id FROM records WHERE request_id IS NOT NULL LIMIT 1 OFFSET 5000".scalar<str>()?

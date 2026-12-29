@@ -228,7 +228,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                 }
             }
             .Watch { files, json, all, every, seconds, store, database, screen, report, filters, input } => watch_command(files, WatchJob { json, all, every_ms: every, seconds, store, db: database.db.clone() }, screen, report, filters, input)?
-            .Compare { old, new, stored, database, json, output, screen, report, filters, input } => compare_command(old, new, stored, database.db, json, output, screen, report, filters, input)?
+            .Compare { old, new, stored, database, json, output, screen, report, filters, input } => compare_command(CompareJob { old: old.clone(), new: new.clone(), stored, json, output: output.clone(), db: database.db.clone() }, screen, report, filters, input)?
             .Import { files, name, again, index, database, json, screen, filters, input } => import_command(files, ImportJob { name: name.clone(), again, index, json, db: database.db.clone() }, screen, filters, input)?
             .Sessions { id, limit, json, screen, database } => sessions_command(id, limit, json, database.db, screen)?
             .Groups { session, from, to, zone, limit, json, screen, database } => groups_command(GroupsJob { sessions: session.clone(), from: from.clone(), to: to.clone(), zone: zone.clone(), limit, json, db: database.db.clone() }, screen)?

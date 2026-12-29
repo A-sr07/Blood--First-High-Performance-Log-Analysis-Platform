@@ -52,7 +52,7 @@ pub fn info() -> Info needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
 /// Everything that is wrong with the database. Empty when it is sound.
 pub fn check(tick: logforge.ingest.Progress -> bool) -> Vec<str> needs { sql.Db, sql.sqlite.Sqlite } fails { StoreError } {
     let out: Vec<str> = []
-    let state = try { sql.sqlite.Sqlite.pragma_str("integrity_check")? } catch { _ => "the file cannot be read completely" }
+    let state = try { sql.sqlite.Sqlite.pragma_str("integrity_check")? } catch { e => "the file cannot be read completely (${std.text.show(e)})" }
     if state != "ok" {
         // Without sound pages, what follows would only repeat the same thing.
         out.push("SQLite: $state")
@@ -65,7 +65,7 @@ pub fn check(tick: logforge.ingest.Progress -> bool) -> Vec<str> needs { sql.Db,
     if wrong > 0 { out.push("the counts of $wrong files are wrong") }
     try { let _ = scan(Selection { index: .Never }, { _ => true }, tick)? } catch {
         StoreError.Damaged => out.push("an entry cannot be read back")
-        logforge.engine.search.BadTerm { .. } => ()
+        logforge.engine.search.BadTerm { reason, .. } => out.push(reason.clone())
         _ => ?
     }
     out
@@ -74,7 +74,7 @@ pub fn check(tick: logforge.ingest.Progress -> bool) -> Vec<str> needs { sql.Db,
 /// Ids that one transaction goes through to delete records.
 priv const DELETE_STEP: i64 = 50_000
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct Removed { file_id: i64, n: i64, e: i64, w: i64 }
 
 /// Deletes the records that meet the condition and corrects the counts of their files.
@@ -105,7 +105,7 @@ priv fn delete_between(low: i64, high: i64, which: sql.Query, mut progress: logf
     true
 }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct Extent { id: i64, first_id: i64, last_id: i64 }
 
 /// Deletes a session with its files and entries. Returns the number of entries. When `tick` stops
@@ -131,16 +131,17 @@ pub fn delete_session(id: i64, tick: logforge.ingest.Progress -> bool) -> u64 ne
 /// index, so that check is off here. The conditions make sure of the same.
 priv fn remove_unused() needs { sql.Db } fails { StoreError } {
     let (tx, _) = lift(try sql.Db.begin_with_foreign_keys(.Off))?
+    // `DISTINCT` keeps memory small: SQLite's Blood package collects the whole list of a `NOT IN`.
     try {
         provide { sql.InTx(tx) } {
-            let _ = sql"DELETE FROM services WHERE id NOT IN (SELECT service_id FROM records WHERE service_id IS NOT NULL)".exec()?
-            let _ = sql"DELETE FROM error_groups WHERE id NOT IN (SELECT group_id FROM records WHERE group_id IS NOT NULL)".exec()?
+            let _ = sql"DELETE FROM services WHERE id NOT IN (SELECT DISTINCT service_id FROM records WHERE service_id IS NOT NULL)".exec()?
+            let _ = sql"DELETE FROM error_groups WHERE id NOT IN (SELECT DISTINCT group_id FROM records WHERE group_id IS NOT NULL)".exec()?
             set_setting("cleanups", .Some((setting("cleanups")? ?? 0) + 1))?
         }
         sql.Db.commit(tx)?
     } catch {
         e => {
-            let _ = try sql.Db.rollback(tx)
+            let _ = (try sql.Db.rollback(tx)).ok()
             fail from_sql(e)
         }
     }
@@ -287,7 +288,7 @@ priv fn copy_private(from: str, to: str, tick: logforge.ingest.Progress -> bool)
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
 
 /// Removes a database file with the files SQLite keeps beside it.
-priv fn remove_all(path: str) needs { std.sys.Fs } { for end in ["", "-wal", "-shm"] { let _ = try std.sys.Fs.remove("$path$end") } }
+priv fn remove_all(path: str) needs { std.sys.Fs } { for end in ["", "-wal", "-shm"] { let _ = (try std.sys.Fs.remove("$path$end")).ok() } }
 
 /// Opens a copy, which takes in its log, and makes sure that all of it can be read.
 priv fn verify(path: str) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
@@ -322,7 +323,7 @@ pub fn backup(path: str, target: str, tick: logforge.ingest.Progress -> bool) ->
     remove_all(partial)
     errdefer remove_all(partial)
     // Only makes the copy smaller, so it does not matter when somebody is in the way.
-    let _ = try sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)
+    let _ = (try sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)).ok()
     if !copy_open(path, partial, tick)? {
         remove_all(partial)
         return false

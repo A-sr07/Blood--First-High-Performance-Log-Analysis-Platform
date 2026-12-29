@@ -21,7 +21,7 @@ priv fn stored() -> str needs { sql.Db } fails { sql.Error } {
 @derive(sql.Row)
 priv struct LineText { line: i64, raw: str }
 
-@derive(sql.Row, Eq, Show)
+@derive(Copy, sql.Row, Eq, Show)
 priv struct Counts { entries: i64, stored: i64, errors: i64, warnings: i64 }
 
 priv fn counts() -> Vec<Counts> needs { sql.Db } fails { sql.Error } { sql"SELECT entries, stored, errors, warnings FROM files ORDER BY id".query_as<Counts>()? }

@@ -151,12 +151,12 @@ fn watch_files(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: Re
     loop {
         let now = std.sys.Clock.now()
         if !kept.is_empty() && now >= next_prune {
-            // When somebody else is writing, the next time will do.
+            next_prune = now + PRUNE_EVERY * SECOND
             try { Storage.prune()? } catch {
-                logforge.store.StoreError.Busy => ()
+                // Somebody else is writing.
+                logforge.store.StoreError.Busy => next_prune = now + SECOND
                 _ => ?
             }
-            next_prune = now + PRUNE_EVERY * SECOND
         }
         let bytes: u64 = 0
         let events: Vec<str> = []

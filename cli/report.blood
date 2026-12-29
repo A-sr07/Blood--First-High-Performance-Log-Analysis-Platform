@@ -107,33 +107,35 @@ priv fn analyze_side(name: str, stored: bool, database: str, args: ReportArgs, o
     analyze_history(database, history.selection(.None, filters, input)?, options, screen)?
 }
 
-fn compare_command(old: str, new: str, stored: bool, db: Option<str>, json: bool, output: Option<str>, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
+struct CompareJob { old: str, new: str, stored: bool, json: bool, output: Option<str>, db: Option<str> }
+
+fn compare_command(job: CompareJob, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals, std.tasks.Tasks } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
     let _ = filters.compile(.None, input)?
     // Both analyses need the same options, including the key.
     let options = args.options()?
-    if !stored && db is .Some(p) { fail bad("--db", p, "add --stored to compare stored sessions") }
-    let database = if stored { open_database(db, .Read)? } else { "" }
-    let screen = Screen.new(screen_args, output is .Some(_))
-    let out = Out.open(output, if stored { [database.clone()] } else { [old.clone(), new.clone()] })?
+    if !job.stored && job.db is .Some(p) { fail bad("--db", p, "add --stored to compare stored sessions") }
+    let database = if job.stored { open_database(job.db, .Read)? } else { "" }
+    let screen = Screen.new(screen_args, job.output is .Some(_))
+    let out = Out.open(job.output, if job.stored { [database.clone()] } else { [job.old.clone(), job.new.clone()] })?
     errdefer Out.discard(move out)
-    let (a, before) = analyze_side(old, stored, database, args, options, filters, input, screen)?
+    let (a, before) = analyze_side(job.old, job.stored, database, args, options, filters, input, screen)?
     remarks(a, screen)
     if a.interrupted || a.failed_files > 0 {
         Out.discard(move out)
         return if a.interrupted { 130 } else { 1 }
     }
-    let (b, after) = analyze_side(new, stored, database, args, options, filters, input, screen)?
+    let (b, after) = analyze_side(job.new, job.stored, database, args, options, filters, input, screen)?
     remarks(b, screen)
     if b.interrupted || b.failed_files > 0 {
         Out.discard(move out)
         return if b.interrupted { 130 } else { 1 }
     }
     let c = logforge.engine.analyze.compare(before, after, args.limit)
-    if json {
+    if job.json {
         out.buffer.push_str(std.json.encode_pretty(c))
         out.buffer.push_byte('\n')
     } else {
-        let (x, y) = if stored { ("session $old", "session $new") } else { (old.clone(), new.clone()) }
+        let (x, y) = if job.stored { ("session ${job.old}", "session ${job.new}") } else { (job.old.clone(), job.new.clone()) }
         out.buffer.push_str(logforge.engine.render.comparison_text(c, x, y, screen.style))
     }
     out_code(move out, 0, false)

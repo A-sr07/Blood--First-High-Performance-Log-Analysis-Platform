@@ -165,3 +165,18 @@ test "the entry to keep up to is found in steps, across gaps" {
         }
     }
 }
+
+test "the rarest word is found by counting in steps" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        std.sys.write_text("a.log", "INFO a b c\nINFO a b\nINFO a\nINFO x\nINFO a b\nINFO a c\n")?
+        let _ = load("a.log", options())?
+        let _ = build_index(go)?
+        for step in 1i64..8 {
+            assert rarest_word(["\"a\"", "\"b\"", "\"c\""], 5, step)? == .Some("\"c\"")
+            assert rarest_word(["\"a\"", "\"b\""], 3, step)? == .Some("\"b\"")
+            assert rarest_word(["\"a\"", "\"b\""], 2, step)? is .None && rarest_word([], 5, step)? is .None
+            assert rarest_word(["\"a\"", "\"nowhere\"", "\"c\""], 0, step)? == .Some("\"nowhere\"")
+        }
+    }
+}

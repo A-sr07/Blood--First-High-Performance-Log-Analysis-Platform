@@ -40,7 +40,7 @@ pub struct StoredFile { pub id: i64, pub session_id: i64, pub path: str, pub sto
 @derive(sql.Row)
 priv struct Found { id: i64, file_id: i64, line: i64, time_ns: Option<i64>, severity: i64, raw: str, decoded: Option<str>, layout: Vec<u8> }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct Bounds { low: Option<i64>, high: Option<i64> }
 
 /// Records in one result, and the ids that one query looks at. Short steps keep memory small and
@@ -50,6 +50,8 @@ priv const STEP: i64 = 50_000
 
 /// Text that is matched by at most this share of the records is looked up in the index: one in 20.
 priv const RARE: i64 = 20
+/// Matches that are looked up in the text index at once. Each time, SQLite starts again at the first.
+priv const INDEX_PAGE: u64 = 50_000
 /// Time ranges with at most this many records are turned into a range of ids first.
 priv const NARROW: i64 = 100_000
 /// Most files that are named in a query. With more, each record's file is checked afterwards.
@@ -144,7 +146,7 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
     if !words.is_empty() { indexed = lift(try indexed_to())? }
     let word: Option<str> = .None
     if indexed >= low && (high - low > STEP || sel.index is .Always) {
-        word = lift(try rarest_word(words, if sel.index is .Auto { indexed / RARE } else { indexed }))?
+        word = lift(try rarest_word(words, if sel.index is .Auto { indexed / RARE } else { indexed }, INDEX_PAGE.to_i64()))?
     }
 
     let rec = logforge.engine.LogRecord.new()
@@ -152,18 +154,26 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
     if sel.redact is .Some(z) { redactor.push(z.clone()) }
     let progress = logforge.ingest.Progress { bytes: 0, total: std.num.max(high - low + 1, 0).to_u64() }
     let last = low - 1
+    let indexed_end = std.num.min(indexed, high)
+    // What the text index says comes next, and how much of that was read.
+    let ids: Vec<i64> = []
+    let used: u64 = 0
     while last < high {
         let end = std.num.min(last + STEP, high)
         let where = sql"id > $last AND id <= $end"
-        if word is .Some(w) && last < indexed {
-            // The index says which records come next.
-            let ids = lift(try records_with(w, last, std.num.min(indexed, high), PAGE))?
-            end = if ids.len() == PAGE { ids[PAGE - 1] } else { std.num.min(indexed, high) }
-            if ids.is_empty() {
+        if word is .Some(w) && last < indexed_end {
+            if used == ids.len() {
+                ids = lift(try records_with(w, last, indexed_end, INDEX_PAGE))?
+                used = 0
+            }
+            let next = ids[used..std.num.min(used + PAGE, ids.len())].to_vec()
+            used += next.len()
+            end = if used == ids.len() && ids.len() < INDEX_PAGE { indexed_end } else { next[next.len() - 1] }
+            if next.is_empty() {
                 last = end
                 continue
             }
-            where = sql"id IN ${sql.list(ids)}"
+            where = sql"id IN ${sql.list(next)}"
         }
         for p in parts { where = sql"$where AND $p" }
         let page = lift(try sql"SELECT id, file_id, line, time_ns, severity, raw, decoded, layout FROM records WHERE $where ORDER BY id LIMIT ${PAGE.to_i64()}".query_as<Found>())?
