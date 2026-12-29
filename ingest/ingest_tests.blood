@@ -68,3 +68,25 @@ test "real files: chunks, directories, UTF-16 and a year from the file time" {
         assert r.report.error_groups[0].entries == 20_000
     }
 }
+
+test "a file can be read in two parts, and hashes tell whether its beginning is the same" {
+    provide { std.sys.MemFs } {
+        let text = "level,message\nERROR,\"a\nb\"\nINFO,two\n"
+        std.sys.write_text("a.csv", text)?
+        let parser = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+        let time = logforge.engine.timestamp.Context {}
+        let s = Source.open_at("a.csv", 26, 4, mut parser, time)?
+        defer Source.close(move s)
+        while s.read(mut parser)? > 0 {}
+        assert s.offset() == text.len()
+        let rec = logforge.engine.LogRecord.new()
+        assert parser.next(mut rec) && rec.line == 4 && rec.message_text() == "two" && rec.severity is .Info
+        assert !parser.next(mut rec) && parser.position() == .Some((0, 5))
+
+        let (hashes, state) = hash_prefixes("a.csv", [0, 5, 35, 1_000])?
+        assert hashes.len() == 3 && hashes[1] == std.hash.blake3(b"level").to_vec() && hashes[2] == std.hash.blake3(text).to_vec()
+        state.update(b"x")
+        assert state.finish() == std.hash.blake3("${text}x")
+        assert (try hash_prefixes("gone", [])).is_err()
+    }
+}

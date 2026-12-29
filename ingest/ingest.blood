@@ -94,6 +94,19 @@ pub fn Source.open(path: str, mut parser: logforge.engine.parse.Parser, time: lo
     open_piece(path, Piece { file: 0, from: 0, to: std.u64.MAX, id: .None }, mut parser, time)?
 }
 
+/// Opens a file to continue at `from`, where an entry begins on line `line`. See
+/// [[logforge.engine.parse.Parser.position]].
+pub fn Source.open_at(path: str, from: u64, line: u64, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context) -> Source needs { std.sys.Fs } fails { FileError } {
+    let s = open_piece(path, Piece { file: 0, from, to: std.u64.MAX, id: .None }, mut parser, time)?
+    errdefer Source.close(move s)
+    if from > 0 {
+        let head = std.bytes.Bytes.new()
+        let _ = try { std.sys.Fs.read_at(s.fd, 0, WINDOW, mut head)? } catch { e => fail io_error(path, e) }
+        parser.begin_at(path, head, line)
+    }
+    s
+}
+
 priv fn open_piece(path: str, piece: Piece, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context) -> Source needs { std.sys.Fs } fails { FileError } {
     let (fd, stat) = open_file(path)?
     errdefer std.sys.Fs.close_quiet(move fd)
@@ -120,6 +133,12 @@ pub fn Source.read(mut s: Source, mut parser: logforge.engine.parse.Parser) -> u
     parser.feed(s.chunk)
     n
 }
+
+/// What the last call of [[Source.read]] read.
+pub fn Source.chunk(s: Source) -> [u8] from { s } { s.chunk }
+
+/// The offset after the last chunk.
+pub fn Source.offset(s: Source) -> u64 { s.at }
 
 pub fn Source.close(move s: Source) needs { std.sys.Fs } {
     let Source { fd, .. } = move s
@@ -149,6 +168,29 @@ pub fn Stream.add(mut s: Stream, mut parser: logforge.engine.parse.Parser, chunk
 /// A UTF-16 or UTF-32 byte order mark.
 priv fn wide_encoding(d: [u8]) -> bool {
     std.bytes.starts_with(d, b"\xff\xfe") || std.bytes.starts_with(d, b"\xfe\xff") || std.bytes.starts_with(d, b"\x00\x00\xfe\xff")
+}
+
+/// Hashes of the beginning of a file, one for each length in `lengths`, which must ascend. A length
+/// past the end of the file gets no hash. Also returns the state after the last one, so that hashing
+/// can go on from there. Two files whose hashes agree begin with the same bytes.
+pub fn hash_prefixes(path: str, lengths: [u64]) -> (Vec<Vec<u8>>, std.hash.Blake3) needs { std.sys.Fs } fails { FileError } {
+    let (fd, _) = open_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = std.hash.Blake3.new()
+    let out: Vec<Vec<u8>> = []
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let at: u64 = 0
+    for length in lengths {
+        while at < length {
+            chunk.clear()
+            let n = try { std.sys.Fs.read_at(fd, at, std.num.min(CHUNK_BYTES, length - at), mut chunk)? } catch { e => fail io_error(path, e) }
+            if n == 0 { return (move out, move state) }
+            state.update(chunk)
+            at += n
+        }
+        out.push(state.finish().to_vec())
+    }
+    (move out, move state)
 }
 
 /// The outcome for one of the files given to [[analyze]].

@@ -4,12 +4,26 @@
 /// once. The caller decides how often to look, by calling [[Tail.poll]].
 namespace logforge.ingest
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum TailStart {
     /// Only entries written from now on.
     End
     /// Everything that is already in the file, too.
     Beginning
+    /// Where an earlier [[Tail.position]] was. When the file is no longer the same, it is read from
+    /// its beginning.
+    At { position: TailPosition }
+}
+
+/// A place in a file, for continuing after a restart.
+@derive(Eq, Show)
+pub struct TailPosition {
+    /// Identifies the file, whatever its name.
+    pub file: str
+    pub offset: u64
+    pub line: u64
+    /// Hash of the bytes just before the offset, to notice that the file was written anew.
+    pub before: str
 }
 
 /// Something about the file itself that the user should know.
@@ -46,14 +60,14 @@ pub linear struct Tail {
 /// Does not open the file yet, so it may still be missing.
 ///
 /// `hold_ms` is how long the last entry waits for lines that continue it, such as a stack trace.
-pub fn Tail.new(path: str, start: TailStart, move parse: logforge.engine.parse.ParseOptions, hold_ms: u64) -> Tail {
+pub fn Tail.new(path: str, move start: TailStart, move parse: logforge.engine.parse.ParseOptions, hold_ms: u64) -> Tail {
     let time = parse.time
     Tail {
         path: path.clone()
         fd: .None
         id: .None
         offset: 0
-        start
+        start: move start
         parser: logforge.engine.parse.Parser.new(move parse)
         time
         failing: false
@@ -72,6 +86,39 @@ pub fn Tail.stats(t: Tail) -> logforge.engine.parse.ParseStats { t.parser.stats(
 
 /// Whether the file could be read at the last poll.
 pub fn Tail.is_reading(t: Tail) -> bool { t.fd is .Some(_) }
+
+priv fn id_text(id: FileId) -> str { "${id.dev}:${id.inode}:${id.inode_hi}" }
+
+/// Bytes that [[TailPosition.before]] covers at most.
+priv const MARK_BYTES: u64 = 256
+
+priv fn mark(fd: std.os.Fd, offset: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    let size = std.num.min(offset, MARK_BYTES)
+    let n = std.sys.Fs.read_at(fd, offset - size, size, mut bytes) ?? 0
+    if n != size { return .None }
+    .Some(std.text.to_hex(std.hash.blake3(bytes).to_vec()))
+}
+
+/// The end of the last entry that was passed on. `None` when no file is open or it cannot be read.
+pub fn Tail.position(t: Tail) -> Option<TailPosition> needs { std.sys.Fs } {
+    let .Some(id) = t.id else { return .None }
+    let .Some((waiting, line)) = t.parser.position() else { return .None }
+    let offset = t.offset - waiting
+    if t.fd is .Some(fd) && mark(fd, offset) is .Some(before) { return .Some(TailPosition { file: id_text(id), offset, line, before }) }
+    .None
+}
+
+/// Continues at an earlier position if the file still has what was before it.
+priv fn Tail.resume(mut t: Tail, fd: std.os.Fd, id: FileId, p: TailPosition) -> bool needs { std.sys.Fs } {
+    if id_text(id) != p.file || mark(fd, p.offset) != .Some(p.before.clone()) { return false }
+    if p.offset == 0 { return true }
+    let head = std.bytes.Bytes.new()
+    if (std.sys.Fs.read_at(fd, 0, WINDOW, mut head) ?? 0) == 0 { return false }
+    t.parser.begin_at(t.path, head, p.line)
+    t.offset = p.offset
+    true
+}
 
 priv fn Tail.drop_file(mut t: Tail) needs { std.sys.Fs } {
     let old = std.mem.replace(mut t.fd, .None)
@@ -132,7 +179,7 @@ priv fn Tail.attach(mut t: Tail, tell: TailEvent -> ()) -> bool needs { std.sys.
             if !t.failing { tell(TailEvent.Unavailable { reason: e.message() }) }
             t.failing = true
             // A file that appears later is new, so all of it counts.
-            if t.id is .None { t.start = .Beginning }
+            if t.id is .None && t.start is .End { t.start = .Beginning }
             return false
         }
     }
@@ -149,6 +196,10 @@ priv fn Tail.attach(mut t: Tail, tell: TailEvent -> ()) -> bool needs { std.sys.
                     return false
                 }
             }
+        }
+        if !replaced && t.start is .At(p) {
+            let same = t.resume(fd, id_of(stat), p.clone())
+            if !same { tell(.Rotated) }
         }
         if replaced { tell(.Rotated) }
     }

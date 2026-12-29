@@ -36,7 +36,7 @@ priv fn look(mut t: Tail, now: u64) -> str needs { std.sys.Fs } {
 
 priv fn append_all(mut a: Vec<str>, b: Vec<str>) { for x in b { a.push("[$x]") } }
 
-priv fn follow(path: str, start: TailStart) -> Tail { Tail.new(path, start, logforge.engine.parse.ParseOptions {}, 500) }
+priv fn follow(path: str, move start: TailStart) -> Tail { Tail.new(path, move start, logforge.engine.parse.ParseOptions {}, 500) }
 
 test "new entries are read once and keep their line numbers" {
     provide { std.sys.Host } {
@@ -151,5 +151,32 @@ test "following a CSV file uses the header it already has" {
         assert look(mut t, 0) == ""
         append(path, "2026-01-02T03:00:01Z,ERROR,\"new\nentry\"\n")?
         assert look(mut t, SECOND) == "3:new\nentry"
+    }
+}
+
+test "following continues after a restart, unless the file was replaced or written anew" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.csv")?
+        std.sys.write_text(path, "level,message\nINFO,one\nINFO,two\nINFO,ha")?
+        let first = follow(path, .Beginning)
+        let before = look(mut first, 0)
+        let position = first.position()
+        Tail.close(move first)
+        let .Some(p) = position else { fail std.NotFound {} }
+        assert before == "2:one 3:two" && p.offset == 32 && p.line == 4
+        append(path, "lf\nINFO,four\n")?
+        let second = follow(path, .At(p.clone()))
+        let after = look(mut second, 0)
+        Tail.close(move second)
+        assert after == "4:half 5:four"
+
+        // The same file with other content, although it is longer than before.
+        overwrite(path, "level,message\nINFO,other\nINFO,lines\nINFO,here\nINFO,now\n")?
+        let third = follow(path, .At(p.clone()))
+        let anew = look(mut third, 0)
+        Tail.close(move third)
+        assert anew == "2:other 3:lines 4:here 5:now [rotated]"
     }
 }

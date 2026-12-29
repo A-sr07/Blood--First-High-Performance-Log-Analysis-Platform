@@ -135,6 +135,11 @@ pub fn Parser.stats(p: Parser) -> ParseStats { p.stats }
 /// Bytes waiting for the rest of their entry.
 pub fn Parser.buffered(p: Parser) -> u64 { p.buffer.len() - p.at }
 
+/// How many bytes wait for the rest of their entry, and the number of the line they begin on. A
+/// parser that starts there with [[Parser.begin_at]] continues where this one stopped. `None` in
+/// the middle of a line that is too long to keep.
+pub fn Parser.position(p: Parser) -> Option<(u64, u64)> { if p.skip is .RestOfLine { .None } else { .Some((p.buffered(), p.line)) } }
+
 /// Starts a new input. Line numbers restart at 1; counts continue. Anything unread is discarded.
 pub fn Parser.begin(mut p: Parser, source: str) {
     p.source = source.clone()
