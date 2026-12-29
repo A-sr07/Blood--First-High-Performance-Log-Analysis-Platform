@@ -34,6 +34,7 @@ How to read the evidence:
 | Need | What works | What is missing |
 |---|---|---|
 | SQLite through `sql` and `sql.sqlite` | `sql.insert_many`, `sql"... $value"`, `sql.sqlite.Open`, `sql.sqlite.Memory`, FTS5 `MATCH`. All tested | `REGEXP` (tested: refused). Documented gaps: `EXPLAIN`, `ANALYZE`, recursive `WITH`, `RIGHT` and `FULL` joins, FTS5 `prefix=` |
+| SQLite at scale | Files of 1.7 GB with 10 million entries, write-ahead log, crash recovery, `VACUUM`, foreign keys, migrations. Tested, `store/`. SQLite 3.55 reads the files and finds them sound | See [SQLite in practice](#sqlite-in-practice) |
 | HTTP through `http` | `@derive(http.Api)`, `http.App`, `http.call`, `http.BoundServer`. JSON, 404 and 405 tested in memory | No multipart parser was found in the source. Request bodies are buffered, with a 1 MiB default limit (`Config.max_body`) |
 | Live events | `http.Outcome.Sse`, `http.SseHub.Memory`, `http.Ticker`. Tested over a real local socket | Not in the basic `http.App` interface; needs `http.Exchange` |
 | Timestamps through `std.time` | `parse_rfc3339`, `format_rfc3339`. Tested | No parser for Apache, syslog or comma-fraction formats (tested: refused). LogForge must write these |
@@ -63,8 +64,27 @@ How to read the evidence:
 - A trap in a request handler ends the whole server (documented), so input must never reach one.
 - `std.Map` has a predictable hash (documented). Use `std.SecureMap` for keys taken from logs.
 - A forked task may raise one error type.
-- One SQLite connection writes at a time (documented). Writes will be batched.
+- One SQLite connection writes at a time (tested). Writes are batched.
 - With `sql.sqlite.Open` defaults, a power failure can lose the most recent commits (documented: WAL with `synchronous = NORMAL`).
+
+## SQLite in practice
+
+Found by measuring `sql.sqlite` with 1 to 10 million entries. The first column is what LogForge must avoid.
+
+| Behaviour | What LogForge does |
+|---|---|
+| `min(id)` and `max(id)` read the whole table | `ORDER BY id LIMIT 1`, which is instant |
+| A condition on a column did not use a partial index (`CREATE INDEX ... WHERE`) | Full indexes only |
+| `OFFSET`, `count(*)` over a `LIMIT`, and the list of a `NOT IN` keep all their rows in memory, and fail above 128 MB | Counts in steps, and uses `DISTINCT` in the list |
+| `MATCH` with several words collects all matches of each, and fails above 128 MB | Looks up only the rarest word; the engine checks the rest |
+| `id IN (SELECT rowid FROM search ...)` did not start from the text index | Fetches the ids first, then the rows |
+| One transaction in WAL mode cannot be larger than 1 GiB, which includes `VACUUM` (documented) | Leaves WAL mode to compact |
+| A database path that is a link is refused | Follows the link first |
+| A full disk and a damaged file are the same error | The message names both |
+| `VACUUM INTO` is missing | Copies the file and its log while it holds the write lock, then checks the copy |
+| `trusted: false` checks the structure of the whole file when it is opened | Used before writing only, because it takes about a quarter of a second for a million entries |
+
+Also: `std.sys.Fs.stat` describes a link and not the file it leads to. `stat_follow_os` follows it.
 
 ## Large files
 

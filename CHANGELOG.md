@@ -4,6 +4,11 @@
 
 ### Added
 
+- An SQLite database for log entries: `import`, `sessions`, `groups`, `reports` and `db`, `--stored` in every command that reads logs, `watch --store` and `analyze --save`.
+- Imports that go on after an interruption or a crash, store only the new part of a grown file, and recognise files they have seen.
+- An optional text index for searches in the history.
+- Retention rules, deletion, compaction, integrity checks, backup and restore.
+- `--redact` and `--hide`, which replace passwords, tokens and keys. Entries are always redacted before they are stored, unless `--keep-secrets` is given.
 - Commands `analyze`, `search`, `filter`, `stats`, `export`, `watch` and `compare`, with filters, colour, progress and clean interruption.
 - Analysis on several threads, with the same result as on one.
 - Following of growing files through rotation, truncation and read errors.
@@ -19,3 +24,7 @@
 - Sixteen tested examples of Blood fundamentals.
 - Capability tests for the regex, gzip, SQLite, HTTP and file-watching packages.
 - Compatibility report, architecture draft, development guide and progress record.
+
+### Fixed
+
+- The progress of `search` and `filter` was wrong for logs that are links.

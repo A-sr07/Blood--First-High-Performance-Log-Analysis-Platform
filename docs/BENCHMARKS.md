@@ -32,6 +32,122 @@ A small file stays on one thread, because another one would not pay off. Memory 
 
 JSON divides like text: 154 MB took 438 ms on four threads. CSV cannot be divided and stays on one.
 
+## The database
+
+Measured in Phase 4 on the same kind of machine, with the same invented log. The database was on a local disk whose content was in the operating system's cache. Values are the median of three runs, except where noted.
+
+### Commands
+
+One million entries (83 MB of text) become a database of 167 MB.
+
+| Command | Time | Peak memory |
+|---|---|---|
+| `import`, new file | 7,881 ms, 127,000 entries/s | 45.7 MB |
+| `import`, the same file again | 284 ms | 13.0 MB |
+| `import --index` (one run) | 22,287 ms | 45.9 MB |
+| `filter --stored`, retrieving everything | 1,134 ms | 27.5 MB |
+| `export --stored --records --format csv` | 1,171 ms | 27.4 MB |
+| `stats --stored` | 1,494 ms | 57.5 MB |
+| `groups` | 181 ms | 26.5 MB |
+| `sessions` | 5 ms | 12.8 MB |
+| `db info` | 194 ms | 26.7 MB |
+| `db check` | 5,110 ms | 27.4 MB |
+| `db backup`, with its check (one run) | 5,254 ms | 27.7 MB |
+| `db restore --replace`, with its check (one run) | 5,381 ms | 27.5 MB |
+| `db delete` of a session with all entries (one run) | 7,769 ms | 27.7 MB |
+
+Analysing the file itself is faster than analysing stored entries: 0.3 seconds with four threads. The database pays off when only a part of the history is wanted, or when the logs are gone.
+
+### Searches
+
+1,178,466 entries in five sessions, best of three runs inside one process, as `search --stored` and `filter --stored` do it.
+
+| Search | Found | Without the text index | With it |
+|---|---|---|---|
+| Everything | 1,178,466 | 1,196 ms | the same |
+| `ERROR` and above | 220,967 | 470 ms | the same |
+| One hour | 26,278 | 52 ms | the same |
+| Errors of one service in one hour | 806 | 34 ms | the same |
+| One request identifier | 3 | 278 ms | 1.2 ms |
+| Text `timed out` | 36,758 | 1,241 ms | 388 ms |
+| Text `for order 4242` | 5 | 1,228 ms | 2.9 ms |
+| Text that is nowhere | 0 | 1,243 ms | 0.2 ms |
+
+From start to exit, `search "for order 4242" --stored` took 12 ms with the text index. The same search in the log file took 361 ms.
+
+The text index took 17 seconds to build and made the file grow from 200 to 279 MB (one run).
+
+### Indexes
+
+A lookup in one million entries that also reads the entries, best of three:
+
+| Condition | Found | Without an index | With one |
+|---|---|---|---|
+| One hour | 26,278 | 116 ms | 9 ms |
+| One request identifier | 3 | 129 ms | under 0.1 ms |
+| One error group | 31,126 | 115 ms | 42 ms |
+| `FATAL` only | 62,764 | 116 ms | 105 ms |
+| `ERROR` and above | 187,579 | 120 ms | 110 ms |
+| One service | 167,142 | 123 ms | 113 ms |
+
+What each index costs, importing 200,000 entries:
+
+| Indexes | Time | Entries per second | Size |
+|---|---|---|---|
+| None | 1,140 ms | 175,000 | 28 MB |
+| File | 1,303 ms | 153,000 | 29 MB |
+| **File and time, as in LogForge** | 1,409 ms | 142,000 | 33 MB |
+| File, time, service | 1,586 ms | 126,000 | 36 MB |
+| File, time, error group | 1,661 ms | 120,000 | 36 MB |
+| File, time, severity | 1,720 ms | 116,000 | 37 MB |
+| File, time, request identifier | 2,093 ms | 96,000 | 38 MB |
+
+An index on severity or service does not pay: such a search finds so many entries that reading them takes most of the time.
+
+### One by one or in bulk
+
+Storing entries that are already parsed:
+
+| Entries in one transaction | Entries per second |
+|---|---|
+| 1 | 6,900 |
+| 100 | 115,000 |
+| 10,000 | 161,000 |
+| 50,000, as in LogForge | 164,000 |
+
+### Ten million entries
+
+One run each, 827 MB of text.
+
+| Command | Time | Peak memory |
+|---|---|---|
+| `import` | 76.6 s, 131,000 entries/s | 45.9 MB |
+| `import`, the same file again | 3.0 s | 12.7 MB |
+| `stats --stored` | 14.3 s | 57.5 MB |
+| `groups` | 1.8 s | 26.7 MB |
+| `filter --stored`, retrieving everything | 11.1 s | 27.6 MB |
+| `filter --stored --level ERROR` in one hour | 59 ms | 17.7 MB |
+| `db index` | 206 s | 39.9 MB |
+| `search "for order 4242" --stored`, with the text index | 207 ms | 28.0 MB |
+| `filter --request-id ID --stored`, with the text index | 9 ms | 12.9 MB |
+| `db prune`, deleting 2 million | 23.1 s | 27.7 MB |
+| `db check` | 39.1 s | 27.7 MB |
+| `db backup`, with its check | 43.0 s | 27.9 MB |
+| `db compact`, with a new text index | 198 s | 39.0 MB |
+
+The database had 1.7 GB, and 2.3 GB with the text index. The last three rows are for the 8 million entries that remained after `db prune`.
+
+### What was optimised in the database
+
+Measuring found these, and each was fixed:
+
+- An index of request identifiers cost a third of the import time. It was dropped, and the text index answers instead.
+- SQLite looked up the file, service and group of each new row, which LogForge had just done. Leaving that out saved about a quarter.
+- A search with a very common word failed on four million entries, because all its matches were collected in memory. Only the rarest word is looked up now.
+- SQLite did not start from the text index, but tested every entry against it. Fetching the entry numbers first, and finding the ends of the table without reading it, took one search in four million entries from 1.8 seconds to less than 0.1.
+- Pruning ten million entries failed at its last step, because a list of all entries was collected in memory.
+- Deleting one million entries took 50 seconds, because each step searched for its entries anew. Going through ranges takes 8.
+
 ## The engine on one thread
 
 Measured in Phase 2. The Phase 3 changes left analysis on one thread at the same speed: old and new builds took 738 and 744 ms side by side.
@@ -66,6 +182,12 @@ mkdir -p build && blood build logforge.bench.main -o build/logforge-bench
 ./build/logforge-bench generate --format text --entries 1000000 > /tmp/1m.log
 ./build/logforge-bench measure --stage analyze --jobs 4 /tmp/1m.log
 /usr/bin/time -v ./build/logforge analyze --jobs 4 /tmp/1m.log > /dev/null
+
+./build/logforge-bench insert --db /tmp/bench.db --indexes file,time /tmp/1m.log
+./build/logforge-bench insert --db /tmp/bench.db --batch 1 --entries 3000 /tmp/1m.log
+./build/logforge import /tmp/1m.log --db /tmp/1m.db
+./build/logforge-bench lookup /tmp/1m.db
+./build/logforge-bench search /tmp/1m.db
 ```
 
-Formats are `text`, `json` and `csv`. Stages are `parse`, `search`, `regex` and `analyze`. The generator always writes the same bytes.
+Formats are `text`, `json` and `csv`. Stages are `parse`, `search`, `regex` and `analyze`. The generator always writes the same bytes. `insert` replaces its database, and `lookup` builds trial indexes in it, so use neither on a database you need.

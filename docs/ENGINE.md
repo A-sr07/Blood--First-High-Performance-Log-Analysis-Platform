@@ -22,6 +22,9 @@ let text = logforge.engine.export.report_json(result.report)
 | Handle records one at a time | `ingest.read_file`, or `ingest.Source` to stop early |
 | Follow a growing file | `ingest.Tail`: call `poll` at an interval |
 | Parse bytes from anywhere | `engine.parse.Parser`: `begin`, `feed` each chunk, call `next` until it returns false, then `finish` and call `next` again |
+| Go on where an earlier read stopped | `Parser.position`, then `ingest.Source.open_at`, or `TailStart.At` for `ingest.Tail` |
+| Hide secrets | `ParseOptions.redact`, or `Redactor.apply` on one record |
+| Keep and search records later | [`logforge.store`](DATABASE.md#for-developers) |
 | Combine analyses | `Analyzer.merge`, in input order and with the same options |
 | Compare two analyses | `engine.analyze.compare` |
 | Show a report | `engine.render.report_text`, `report_html`, or `engine.export` |
@@ -73,6 +76,10 @@ In a JSON or CSV severity field, numbers 0 to 7 are read as syslog levels and 10
 `FilterSpec` combines minimum or exact severity, a date range, a daily time window, source patterns with `*` and `?`, services, a request identifier, error categories and a search. All that are set must hold. For anything else, build a `Condition` from `All`, `Any` and `NoneOf`.
 
 Entries without a timestamp never match a date or time filter.
+
+## Redaction
+
+`engine.redact.Redactor.compile(patterns)` returns the built-in rules together with your own regular expressions. With `ParseOptions { redact: .Some(it) }`, every record leaves the parser without the secrets it recognises: values after names such as `password` or `api_key`, `Authorization` headers, passwords in URLs, private keys, JSON web tokens and well-known access keys. They are replaced in the original text and in every decoded part, so no copy is left in the record. Rules cannot recognise every secret; [the limits](DATABASE.md#secrets) are listed.
 
 ## Error groups
 

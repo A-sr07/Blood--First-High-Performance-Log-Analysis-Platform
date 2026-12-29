@@ -8,23 +8,26 @@ Each package is a Blood workspace member with its own list of allowed capabiliti
 
 ```text
         cli  (logforge)            server  (logforge.server)  <--- browser dashboard
-           \                         /        |
-            \                       /      store  (logforge.store)
-             \                     /          |
-              +-----> ingest <----+           |
-              |   (logforge.ingest)           |
-              |          |                    |
-              +----->  engine  <--------------+
-                  (logforge.engine)
+             |                          |                             Phases 5 and 6
+             +------------+-------------+
+             |            |
+             |            v
+             |     store  (logforge.store)  ---> sql, sql.sqlite ---> one SQLite file
+             |            |
+             +-----> ingest  (logforge.ingest)  ---> log files
+             |            |
+             +-----> engine  (logforge.engine)       no access to anything outside
 ```
+
+An arrow means "uses". The engine knows nothing of the others.
 
 | Package | Responsibility | `caps` | State |
 |---|---|---|---|
-| `logforge.engine` in `engine/` | Data model, parsing, classification, search, filters, grouping, statistics, anomalies, comparison, report and export formats; later redaction | none | **exists** |
+| `logforge.engine` in `engine/` | Data model, parsing, classification, search, filters, grouping, statistics, anomalies, comparison, redaction, report and export formats | none | **exists** |
 | `logforge.ingest` in `ingest/` | Opens files, streams them through the engine on one or more threads, follows growing files | `Clock`, `Fs`, `Random` | **exists** |
 | `logforge.bench` in `bench/` | Developer tool for invented logs and measurements. Not shipped | `Clock`, `Env`, `Fs`, `Random`, `Scheduler`, `Stdio` | **exists** |
 | `logforge` in `cli/` | Arguments, output, progress, signals, exit codes; later starts the server | `Clock`, `Env`, `Fs`, `Process` (signals), `Random`, `Scheduler`, `Stdio`, `Tty` | **exists** |
-| `logforge.store` in `store/` | SQLite schema, bulk insert, history, retention | `Clock`, `Fs`, `Stdio` | Phase 4 |
+| `logforge.store` in `store/` | SQLite schema, import, history, text index, retention, backup | `Clock`, `Fs`, `Random`, `Stdio` | **exists** |
 | `logforge.server` in `server/` | REST API, uploads, live events, static dashboard files | those of `http` | Phase 5 |
 | `web/` | HTML, CSS and minimal JavaScript | not Blood | Phase 6 |
 
@@ -40,10 +43,13 @@ Inside the engine, each concern has its own namespace:
 | `logforge.engine.group` | Message templates and error categories |
 | `logforge.engine.analyze` | `Analyzer` and its `Report` |
 | `logforge.engine.anomaly` | Rolling averages, deviations and trends |
+| `logforge.engine.redact` | Hiding of passwords, tokens and keys |
 | `logforge.engine.render` | Text and HTML reports |
 | `logforge.engine.export` | JSON and CSV output |
 
 [Using the engine](docs/ENGINE.md) describes the interfaces.
+
+The store has one file for each concern: `open` and `schema` for connections and tables, `recorder` and `codec` for insertion, `import` for files and going on, `query` and `index` for searching, `history` for sessions, groups and reports, and `maintenance`. [The database](docs/DATABASE.md) describes them and the tables.
 
 ## Decisions
 
@@ -83,22 +89,38 @@ Inside the engine, each concern has its own namespace:
 
 **The database is an adapter.** Code asks for the `sql.Db` service. Tests supply an in-memory database and production supplies a file.
 
+**The engine decides what matches, also in the database.** SQL only narrows the entries down, by time, severity, service, request, file and rare words. Each remaining entry is read back as the same `LogRecord` and passes the same filter. A search in the history therefore gives the results of a search in the files, and SQLite's lack of `REGEXP` does not matter. A property test compares the two.
+
+**Entries are stored with the places of their parts.** A row has the original text and a short list of offsets, so reading a record back needs no parsing. Timestamps, severity, service, group and request are also columns, because SQL narrows by them.
+
+**A file is known by its contents.** The hash of what was read, and the position after it, are written in the same transaction as the entries. An import that was killed goes on after its last batch, and a grown or renamed file is recognised.
+
+**Few indexes.** Each one slows every import. Only the two that made real queries much faster are kept; [the measurements](docs/DATABASE.md#indexes) are listed. The text index is optional and built separately.
+
+**Redaction happens before storage.** A secret that never reaches the disk needs no protection there. The caller can turn it off, and the session records whether it was on.
+
+**Bulk writes check references themselves.** LogForge finds or adds the service, group and file of each entry in the transaction that writes it, so SQLite's own check of the same rows is off during imports, which saved about a quarter of the time. `db check` verifies all references.
+
+**A write starts with a check of the whole file.** Writing into a damaged database could destroy more of it. Reads skip the check.
+
+**Nothing is deleted by default.** Retention is a rule the user sets, kept in the database itself.
+
 **Local only by default.** `http.serve` and `http.ServerConfig` listen on `127.0.0.1`. LogForge will not use Blood's unaudited TLS.
 
 ## Data flow
 
-Chunks, lines, parsing, classification, filters, aggregation and output exist. Gzip, redaction and the store are planned.
+Everything here exists except gzip.
 
 ```text
-file, stdin or upload -> chunks -> optional gzip decoding -> lines or CSV records
-  -> parser -> record -> classifier -> redaction -> filters -> aggregation -> text, JSON, CSV or HTML
-                                          |
-                                          +-> store (batched inserts) -> history and dashboard
+file or stdin -> chunks -> optional gzip decoding -> lines or CSV records -> parser -> record
+  -> redaction -> filters -+-> aggregation -> text, JSON, CSV or HTML
+                           +-> store, in batches -> SQLite file
+                                                        |
+SQLite file -> SQL conditions -> record -> redaction -> the same filters -> aggregation or output
 ```
 
 ## Open questions
 
 | Question | Decide in |
 |---|---|
-| Whether message search uses FTS5 or an engine scan. SQL `REGEXP` is not available | Phase 4 |
 | How to accept large uploads. `http` buffers request bodies and has no multipart parser | Phase 5 |

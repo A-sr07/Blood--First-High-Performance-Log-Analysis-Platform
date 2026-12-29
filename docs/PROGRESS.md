@@ -2,14 +2,39 @@
 
 Update this file at the end of every work session. Git holds the authoritative version of every file.
 
-**Current phase:** 3 of 7, concurrency and the command line. Its tasks are complete and it awaits the owner's review, as do Phases 1 and 2.
-**Next:** Phase 4, the database. The owner has already sent the prompts for Phases 2 to 7.
+**Current phase:** 4 of 7, the database. Its tasks are complete and it awaits the owner's review, as do Phases 1 to 3.
+**Next:** Phase 5, the HTTP server. The owner has already sent the prompts for Phases 2 to 7.
+
+The pull requests build on each other: each phase starts from the branch of the one before.
 
 ## How work is done
 
 The owner's directive of 29 December 2026 moved development into Claude Projects. VS Code and the owner's own computer are not part of the workflow. Work runs in a cloud Linux container with a real terminal, Blood compiler and Git. If a later session has no compiler, it must label its code unverified and give the exact commands to check it.
 
 Label every result as **verified** (it ran), **statically reviewed** (it was read) or **unverified**.
+
+## Phase 4 deliverables
+
+| Deliverable | Location | State |
+|---|---|---|
+| Connections, schema, migrations | `store/open.blood`, `schema.blood` | Verified |
+| Single and bulk insertion, transactions, recognising files, going on after an interruption, import history | `store/recorder.blood`, `codec.blood`, `import.blood` | Verified |
+| Historical search, optional text index | `store/query.blood`, `index.blood` | Verified |
+| Sessions, stored error groups, saved reports, positions of `watch`, analysis and comparison of stored entries | `store/history.blood` | Verified |
+| Size, checks, deletion, retention, compaction, backup, restore | `store/maintenance.blood` | Verified |
+| Redaction of secrets | `engine/redact.blood` | Verified |
+| Commands `import`, `sessions`, `groups`, `reports`, `db`; options `--stored`, `--store`, `--save`, `--redact` | `cli/import.blood`, `history.blood`, `database.blood` and the existing commands | Verified |
+| Measurements of insertion, lookups and searches | `bench/store.blood`, `docs/BENCHMARKS.md` | Verified |
+| Database guide | `docs/DATABASE.md` | Done |
+
+New: every file in `store/`, `engine/redact.blood`, `cli/import.blood`, `cli/history.blood`, `cli/database.blood`, `cli/history_tests.blood`, `bench/store.blood`, `docs/DATABASE.md`. Modified: the rest of `cli/`, `engine/parser.blood`, `model.blood`, `search.blood`, `render.blood`, `ingest/ingest.blood`, `tail.blood`, `bench/main.blood`, their tests, `tests/end_to_end.sh`, the package files and the documents. Dependencies `sql` and `sql.sqlite`, which the capability tests already used, now belong to the application.
+
+### For Phase 5
+
+- The server can use `logforge.store` as the CLI does. Every function asks for `sql.Db`; the server provides one `sql.sqlite.Open` with `readers`.
+- `store.scan`, `analyze_stored`, `error_groups`, `sessions`, `saved_reports` and `delete_session` match the planned endpoints for logs, statistics, error groups, reports and datasets. Paging through `scan` by entry number does not exist yet.
+- `store.import_stream` accepts chunks from any source, such as an upload.
+- A function that takes `tick` calls it often and stops when it returns false. Long ones must not run on the thread that serves requests.
 
 ## Phase 3 deliverables
 
@@ -56,6 +81,18 @@ All of these files were new in Phase 1, except `README.md`, which replaced a one
 
 ## Verified results
 
+Phase 4, 29 December 2026, Blood 0.0.26, Ubuntu 24.04:
+
+| Check | Result |
+|---|---|
+| `blood check`, `blood lint` | `ok: check`, no findings |
+| `blood test` | 269 passed, 0 failed, 0 refused: CLI 38, store 27, engine, ingest and bench 133, fundamentals and capabilities 71 |
+| Searches in the database against the same searches in files, 300 random logs with six searches each, with and without the text index | Equal results |
+| A database file cut off, with up to 40 bytes overwritten, or with a cleared page, at random places, 150 times | Refused or still readable, and never a trap |
+| `tests/end_to_end.sh` on the built program: also killed and interrupted imports, a full disk, `watch` killed while storing, two writers | 42 passed, 0 failed |
+| SQLite 3.55 (from Python) on a database written by LogForge | `integrity_check` and `foreign_key_check` clean, text index consistent, entries byte for byte those of the log |
+| Speed and memory up to 10 million entries | `docs/BENCHMARKS.md` |
+
 Phase 3, 29 December 2026, Blood 0.0.26, Ubuntu 24.04:
 
 | Check | Result |
@@ -92,6 +129,17 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 | Decision | Reason |
 |---|---|
+| The database is SQLite through Blood's `sql` and `sql.sqlite` | The owner asked for Blood's own packages. They were tested first, and measured with up to 10 million entries |
+| SQL narrows down, the engine decides | Searches in files and in the history must agree, and SQLite here has no `REGEXP` |
+| Redaction is on by default for everything stored, and off for output | A stored secret stays for a long time and is copied by backups. Output is seen by the person who already has the log |
+| A file is recognised by the hash of its contents and the choices it was imported with | Names change with rotation. Another filter gives other entries |
+| Repeated entries are kept, repeated files are not | A repeated line in a log is information, a repeated import is a mistake |
+| Indexes on time and source file only | Measured; `docs/DATABASE.md` lists what each gains and costs |
+| The text index is optional | It triples the import time and adds 40% to the file |
+| Bulk transactions skip SQLite's reference checks | It saves a quarter of the time. LogForge checks the same rows itself, and `db check` verifies everything |
+| Writing starts with a check of the whole file, reading does not | Writing into a damaged file can destroy more; a check takes about a quarter of a second for a million entries |
+| Retention only on request, stored in the database | The owner's rule: never delete data without explicit configuration |
+| `restore` keeps the old database | A mistaken restore can be undone |
 | `CRITICAL` and `FATAL` are one level | Loggers use them for the same thing. The original word stays in the record |
 | CSV is chosen for a whole input, JSON or text for each entry | Real JSON logs contain plain lines from process managers |
 | Entries that do not fit their format are kept as text | Nothing is lost, and the report counts them |
@@ -112,6 +160,9 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Not verified
 
+- A real power failure. Killed processes and full disks were tested.
+- The database on network drives, and with more than 10 million entries.
+- Whether the redaction rules find the secrets of real logs. They were tested with invented ones.
 - Windows, WSL2 and macOS.
 - Any behaviour marked "documented" in the compatibility report.
 - Speed on real logs. The benchmarks use invented ones.
@@ -125,11 +176,15 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 - Service names in text logs are found by position, so an unusual layout can name the wrong word. `ParseOptions.guess_service` turns this off.
 - In plain text, an unknown severity word stays in the message, because it cannot be told from an ordinary word.
-- Output is not redacted. Secrets in a log appear in reports. Redaction is still to be built.
+- Redaction finds secrets by name or shape only. `docs/DATABASE.md` lists what it misses. Output is redacted only with `--redact`.
+- Importing a file after `watch --store` has followed it stores its entries twice.
+- `watch --store` misses the last lines of a log that was rotated while it was not running.
+- A killed process leaves its session marked `running`.
+- SQLite's Blood package has slow or limited cases, listed under "SQLite in practice" in the compatibility report.
 - Compressed logs are not read. `gzip -dc app.log.gz | logforge analyze` works.
 - Entries exported as `--format json` are one array, which LogForge does not read back. Use `jsonl`.
 - When a file is emptied in place, lines written since the last look are lost to `watch`.
 
-## Remaining in Phase 3
+## Remaining in Phase 4
 
 Owner review.

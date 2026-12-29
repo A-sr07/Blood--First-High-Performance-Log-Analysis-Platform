@@ -11,9 +11,12 @@
 | `export FILES` | Write a report, or the entries with `--records`, for other programs |
 | `watch FILES` | Follow growing files and report bursts of errors |
 | `compare OLD NEW` | Show errors that are new, changed or gone |
+| `import FILES` | Store entries in the database |
+| `sessions`, `groups`, `reports` | List what is stored: imports and watches, errors, saved reports |
+| `db COMMAND` | Look after the database: size, checks, text index, retention, backup and restore |
 | `version`, `help` | Print the version, or help |
 
-The commands that read logs accept text, JSON lines and CSV, also mixed over several files. Without a file name, or with `-`, they read standard input; `watch` and `compare` need files.
+The commands that read logs accept text, JSON lines and CSV, also mixed over several files. Without a file name, or with `-`, they read standard input; `watch` and `compare` need files. With `--stored`, they read the database instead. [The database](DATABASE.md) explains it and the commands for it.
 
 ## Examples
 
@@ -27,6 +30,7 @@ logforge export app.log --format html --output report.html
 logforge export app.log --records --format csv --output entries.csv
 logforge watch app.log --level WARN
 logforge compare yesterday.log today.log
+logforge import app.log && logforge search "timed out" --stored
 journalctl -o cat | logforge stats
 ```
 
@@ -78,7 +82,7 @@ Every command that reads logs takes these. All that are given must hold.
 
 **CSV and spreadsheets.** A spreadsheet runs a cell that begins with `=`, `+`, `-` or `@`, and an attacker may control what is in a log. LogForge puts `'` before such text. `export --raw-cells`, also in `search` and `filter`, turns this off for programs that need the exact text.
 
-**Secrets.** Output contains what the logs contain. Passwords and tokens are not removed yet, so check a report before you share it.
+**Secrets.** Output contains what the logs contain, unless you add `--redact`. It replaces passwords, tokens and keys with `[redacted]`, and `--hide REGEX` hides whatever else matches. Entries are always redacted before they are stored, unless you add `--keep-secrets`. The rules find secrets by their name or shape and [can miss some](DATABASE.md#secrets), so check a report before you share it.
 
 ## Errors and unusual periods
 
@@ -101,6 +105,7 @@ logforge watch app.log --level WARN
 - Prints every entry once. An entry waits up to a second for lines that continue it.
 - Counts errors over ten seconds and prints one line when a burst begins.
 - Ctrl+C ends it with a summary. `--for 60` ends it after a minute.
+- `--store` also stores the entries, and the next `watch --store` goes on where this one stopped. When the database is busy, entries wait in memory and are written later.
 
 When a file is renamed or deleted, the rest of it is still read. When a file is emptied in place, lines written since the last look, normally a quarter of a second, are lost.
 
@@ -116,5 +121,5 @@ Ctrl+C stops reading and prints the result so far. When only LogForge gets the s
 |---|---|
 | 0 | Success, also when nothing matched, and when Ctrl+C ended `watch` |
 | 1 | Something could not be read or written. Results of the readable files are still printed |
-| 2 | Wrong usage |
+| 2 | Wrong usage, or something the database cannot do, such as deleting a session that does not exist |
 | 130 | Interrupted. The result covers what was read |
