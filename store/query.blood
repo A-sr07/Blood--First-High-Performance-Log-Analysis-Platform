@@ -7,6 +7,8 @@ pub struct Selection {
     pub sessions: Vec<i64> = []
     pub spec: logforge.engine.filter.FilterSpec = logforge.engine.filter.FilterSpec {}
     pub index: IndexUse = .Auto
+    /// Hides secrets in entries that were stored with them.
+    pub redact: Option<logforge.engine.redact.Redactor> = .None
 }
 
 /// When a search uses the text index. The results are the same either way.
@@ -87,6 +89,8 @@ priv fn conditions(sel: Selection, files: Vec<StoredFile>) -> Option<Vec<sql.Que
         for s in spec.severities { ranks.push(s.rank().to_i64()) }
         out.push(sql"severity IN ${sql.list(ranks)}")
     }
+    // Hiding secrets could change any text, so then only the engine can tell.
+    if sel.redact is .Some(_) { return .Some(move out) }
     if spec.request_id is .Some(id) { out.push(sql"request_id = $id") }
     if !spec.services.is_empty() {
         let ids: Vec<i64> = []
@@ -143,11 +147,13 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
     if out.files.is_empty() { return out }
     let (low, high) = lift(try bounds(sel, out.files))?
     let indexed: i64 = 0
-    let words = if sel.index is .Never { "" } else { index_query(sel.spec.text, lift(try setting("index_has_private_use"))? is .None) }
+    let words = if sel.index is .Never || sel.redact is .Some(_) { "" } else { index_query(sel.spec, lift(try setting("index_has_private_use"))? is .None) }
     if !words.is_empty() { indexed = lift(try indexed_to())? }
     if indexed >= low && sel.index is .Auto && !lift(try matches_at_most(words, indexed / RARE))? { indexed = 0 }
 
     let rec = logforge.engine.LogRecord.new()
+    let redactor: Vec<logforge.engine.redact.Redactor> = []
+    if sel.redact is .Some(z) { redactor.push(z.clone()) }
     let progress = logforge.ingest.Progress { bytes: 0, total: std.num.max(high - low + 1, 0).to_u64() }
     let last = low - 1
     while last < high {
@@ -167,6 +173,7 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
             rec.line = r.line.to_u64()
             rec.timestamp = match r.time_ns { .Some(ns) => .Some(std.time.Timestamp { ns }), .None => .None }
             rec.severity = logforge.engine.Severity.from_rank(r.severity.to_u64())
+            for i in 0..redactor.len() { let _ = redactor[i].apply(mut rec) }
             if filter.matches(rec) && !each(rec) { return out }
         }
         last = if page.len() == PAGE { page[page.len() - 1].id } else { end }

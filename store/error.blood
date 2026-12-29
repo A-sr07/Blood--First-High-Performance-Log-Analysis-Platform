@@ -20,15 +20,15 @@ pub enum StoreError {
 pub fn StoreError.message(e: StoreError) -> str {
     match e {
         .Busy => "the database is in use by another program; try again"
-        .Damaged => "the database is damaged, or the disk is full; logforge db check tells which"
-        .Unreadable => "the database cannot be opened; is it an SQLite file that you may read and write?"
+        .Damaged => "the disk is full, or the database is damaged; make some room and run logforge db check"
+        .Unreadable => "the database cannot be opened, read or written; is it an SQLite file that you may change?"
         .Newer => "the database was made by a newer version of LogForge"
         .Refused(reason) => reason.clone()
         .Fault(what) => "unexpected database error: $what"
     }
 }
 
-fn from_sql(e: sql.Error) -> StoreError {
+pub fn from_sql(e: sql.Error) -> StoreError {
     match e {
         .Busy | .Timeout => .Busy
         .Internal | .Decode => .Damaged

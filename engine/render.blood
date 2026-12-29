@@ -133,7 +133,8 @@ pub fn moment(time: str) -> str {
 
 /// `error` or `errors`.
 priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "${number(n)} ${one}s" } }
-priv fn plural_entries(n: u64) -> str { if n == 1 { "1 entry" } else { "${number(n)} entries" } }
+/// Such as `1 entry` or `1,234 entries`.
+pub fn plural_entries(n: u64) -> str { if n == 1 { "1 entry" } else { "${number(n)} entries" } }
 
 /// A table whose last column takes the rest of the line.
 pub struct Table {

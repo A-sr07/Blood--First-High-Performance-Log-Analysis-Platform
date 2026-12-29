@@ -64,35 +64,37 @@ fn matches_at_most(words: str, limit: i64) -> bool needs { sql.Db } fails { sql.
 @inline
 priv fn token_byte(c: u8) -> bool { c >= '0' && c <= '9' || (c | 32) >= 'a' && (c | 32) <= 'z' }
 
-/// An index query that finds every record the search can match, and possibly more. Empty when the
+/// An index query that finds every record the filters can match, and possibly more. Empty when the
 /// index cannot help.
 ///
 /// The index knows whole words. A word inside a longer search text is certainly a whole word of the
 /// record too. The first one may be the end of a longer word, which the index cannot find, and the
-/// last one may be the start of one. With whole-word search, all of them count. Only plain ASCII
-/// words are used, because letters are compared differently here and there otherwise.
-///
-/// `whole_words` is false when the index can have a whole word as a part of a longer one.
-fn index_query(search: logforge.engine.search.SearchSpec, whole_words: bool) -> str {
+/// last one may be the start of one. With whole-word search, all of them count, unless the index can
+/// have a whole word as a part of a longer one. Around a request identifier there is always
+/// punctuation, or it would have been read as a part of it.
+fn index_query(spec: logforge.engine.filter.FilterSpec, whole_words: bool) -> str {
     let out: Vec<str> = []
-    for t in search.all {
-        if t.kind is .Regex { continue }
-        let d: [u8] = t.text
-        let i: u64 = 0
-        while i < d.len() {
-            if !token_byte(d[i]) {
-                i += 1
-                continue
-            }
-            let from = i
-            while i < d.len() && token_byte(d[i]) { i += 1 }
-            let whole = whole_words && t.kind is .Word | .Exact
-            let clear_start = if from == 0 { whole } else { d[from - 1] < 128 }
-            let clear_end = if i == d.len() { whole } else { d[i] < 128 }
-            if clear_start && (clear_end || i == d.len()) {
-                out.push(if clear_end { "\"${t.text[from..i]}\"" } else { "\"${t.text[from..i]}\"*" })
-            }
+    for t in spec.text.all { if !(t.kind is .Regex) { push_words(mut out, t.text, whole_words && t.kind is .Word | .Exact) } }
+    if spec.request_id is .Some(id) { push_words(mut out, id, true) }
+    std.text.join(out, " AND ")
+}
+
+/// Only plain ASCII words are used, because the index and the engine compare other letters
+/// differently.
+priv fn push_words(mut out: Vec<str>, text: str, whole: bool) {
+    let d: [u8] = text
+    let i: u64 = 0
+    while i < d.len() {
+        if !token_byte(d[i]) {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < d.len() && token_byte(d[i]) { i += 1 }
+        let clear_start = if from == 0 { whole } else { d[from - 1] < 128 }
+        let clear_end = if i == d.len() { whole } else { d[i] < 128 }
+        if clear_start && (clear_end || i == d.len()) {
+            out.push(if clear_end { "\"${text[from..i]}\"" } else { "\"${text[from..i]}\"*" })
         }
     }
-    std.text.join(out, " AND ")
 }

@@ -145,6 +145,9 @@ pub struct Retention {
     pub entries: Option<i64> = .None
 }
 
+/// Whether everything is kept.
+pub fn Retention.is_empty(r: Retention) -> bool { r.days is .None && r.entries is .None }
+
 pub fn retention() -> Retention needs { sql.Db } fails { StoreError } {
     Retention { days: lift(try setting("keep_days"))?, entries: lift(try setting("keep_entries"))? }
 }
@@ -303,9 +306,18 @@ pub fn backup(path: str, target: str, tick: logforge.ingest.Progress -> bool) ->
     true
 }
 
+@derive(Eq, Show)
+pub enum Restored {
+    Created
+    /// The database that was there before now has the name `kept`.
+    Replaced { kept: str }
+    /// `tick` stopped it, and nothing was changed.
+    Stopped
+}
+
 /// Puts a backup in the place of the database at `path`. An existing database is only replaced with
-/// `replace`, and is kept beside it. Returns where. The database must not be open.
-pub fn restore(source: str, path: str, replace: bool, tick: logforge.ingest.Progress -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError, std.sys.IoError } {
+/// `replace`, and is kept beside it. The database must not be open.
+pub fn restore(source: str, path: str, replace: bool, tick: logforge.ingest.Progress -> bool) -> Restored needs { std.sys.Fs, std.sys.Clock } fails { StoreError, std.sys.IoError } {
     if !std.sys.Fs.exists(source)? { fail std.sys.IoError { kind: .NotFound, path: source.clone() } }
     let size = std.sys.Fs.stat(source)?.len
     if size == 0 { fail StoreError.Refused { reason: "$source is empty" } }
@@ -323,12 +335,12 @@ pub fn restore(source: str, path: str, replace: bool, tick: logforge.ingest.Prog
     if !old && create(path)? { std.sys.Fs.remove(path)? }
     if !copy_private(source, partial, tick)? {
         remove_all(partial)
-        fail StoreError.Refused { reason: "stopped; nothing was changed" }
+        return .Stopped
     }
     verify(partial)?
     if !old {
         std.sys.Fs.rename(partial, path)?
-        return .None
+        return .Created
     }
     // Fails while another program has the database open. One that is damaged cannot tell.
     let closed: Result<(), StoreError> = .Ok(())
@@ -347,5 +359,5 @@ pub fn restore(source: str, path: str, replace: bool, tick: logforge.ingest.Prog
     let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(kept))
     if linked is .Err(_) { std.sys.Fs.rename(path, kept)? }
     std.sys.Fs.rename(partial, path)?
-    .Some(kept)
+    Restored.Replaced { kept }
 }

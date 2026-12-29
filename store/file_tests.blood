@@ -51,15 +51,15 @@ test "a backup can be made while the database is open and put back later" {
             let _ = delete_session(1, go)?
             assert stored()? == ""
             // While it is open here, it cannot be replaced.
-            let busy = try { restore(copy, path, true, go)? is .None } catch { _ => true }
+            let busy = try { restore(copy, path, true, go)? is .Stopped } catch { _ => true }
             assert busy && stored()? == ""
         }
-        let refused = try { restore(copy, path, false, go)? is .None } catch { _ => true }
+        let refused = try { restore(copy, path, false, go)? is .Stopped } catch { _ => true }
         assert refused
-        let kept = restore(copy, path, true, go)?
-        assert kept == .Some("$path.before-restore") && stored_at(path)? == "1:INFO one|2:ERROR two"
-        assert stored_at(kept ?? "")? == ""
-        assert restore(copy, dir.join("new/other.db")?, false, go)? is .None
+        assert restore(copy, path, true, { _ => false })? is .Stopped
+        assert restore(copy, path, true, go)? == Restored.Replaced { kept: "$path.before-restore" } && stored_at(path)? == "1:INFO one|2:ERROR two"
+        assert stored_at("$path.before-restore")? == ""
+        assert restore(copy, dir.join("new/other.db")?, false, go)? is .Created
         assert stored_at(dir.join("new/other.db")?)? == "1:INFO one|2:ERROR two"
         // A backup that was stopped leaves nothing behind.
         provide { sql.sqlite.Open(path, trusted: true) } { assert !backup(path, dir.join("half.db")?, { _ => false })? }
@@ -78,6 +78,8 @@ test "a backup includes what is still in the log" {
             again.again = true
             assert load(dir.join("a.log")?, again)?.stored == 2
             assert std.sys.Fs.stat("$path-wal")?.len > 0
+            // The log and its index have the text of entries in them, too.
+            assert std.sys.Fs.stat("$path-wal")?.mode & 0o777 == 0o600 && std.sys.Fs.stat("$path-shm")?.mode & 0o777 == 0o600
             assert copy_open(path, copy, go)?
         }
         assert std.sys.Fs.stat("$copy-wal")?.len > 0
@@ -141,7 +143,7 @@ test "damage is noticed, whatever the damaged byte is" (seed: u64, mut t: std.Ta
         // Restoring a damaged file must not replace anything.
         if !sound {
             let good = new_database(dir.join("good")?)?
-            let _ = try { restore(path, good, true, go)?.map({ move s => s.len() }) ?? 0 } catch { _ => 0 }
+            let _ = try { restore(path, good, true, go)? is .Created } catch { _ => false }
             assert stored_at(good)?.contains("INFO one") || std.sys.Fs.exists("$good.before-restore")?
         }
     }

@@ -96,11 +96,29 @@ priv fn set_id(mut names: std.SecureMap<Vec<u8>, Known>, i: u64, id: i64) {
     all[i].id = id
 }
 
+/// Runs `body` in a write transaction in which SQLite does not look up foreign keys, which took a
+/// quarter of the time of an import. [[Recorder.write]] makes sure of them instead. `body` gets the
+/// number of the transaction for `sql.InTx`.
+@inline
+fn bulk_tx<T>(body: u64 -> T from { body } fails E) -> T needs { sql.Db } fails { sql.Error, E } {
+    let (id, _) = sql.Db.begin_with_foreign_keys(.Off)?
+    let committed = false
+    defer { if !committed { let _ = (try sql.Db.rollback(id)).ok() } }
+    let out = body(id)?
+    sql.Db.commit(id)?
+    committed = true
+    out
+}
+
 /// Writes everything that waits, as part of the given file. Call it inside a transaction. After a
 /// failure the recorder must not be used again, since it may know ids that were rolled back.
-pub fn Recorder.write(mut r: Recorder, file: i64) -> Written needs { sql.Db } fails { sql.Error } {
+///
+/// Every row this refers to exists: the file is looked up here, and services and groups have just
+/// been found or added, or no clean-up has happened since they were.
+fn Recorder.write(mut r: Recorder, file: i64) -> Written needs { sql.Db } fails { sql.Error } {
     let done = Written {}
     if r.rows.is_empty() { return done }
+    if sql"SELECT count(*) FROM files WHERE id = $file".scalar<i64>()? == 0 { fail .ForeignKeyViolation }
     let cleanups = setting("cleanups")? ?? 0
     if cleanups != r.cleanups {
         for i in 0..r.services.len() { set_id(mut r.services, i, 0) }

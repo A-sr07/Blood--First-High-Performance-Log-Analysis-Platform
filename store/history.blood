@@ -152,12 +152,18 @@ pub fn monitor_position(path: str) -> Option<logforge.ingest.TailPosition> needs
     .None
 }
 
+/// Ends a session of watching. One that stored nothing leaves no trace in the list.
+pub fn end_watch(session: i64) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    end_session(session, "complete")?
+    let _ = lift(try sql"DELETE FROM sessions WHERE id = $session AND NOT EXISTS (SELECT 1 FROM records WHERE file_id IN (SELECT id FROM files WHERE session_id = $session))".exec())?
+}
+
 /// Writes entries of a watched file together with how far it was read, so that after a restart no
 /// entry is missing or stored twice.
 pub fn write_watched(session: i64, file: i64, path: str, mut recorder: Recorder, entries: u64, position: Option<logforge.ingest.TailPosition>) needs { sql.Db, std.sys.Clock } fails { StoreError } {
     try {
-        sql.tx_write { mut tx =>
-            provide { sql.InTx(tx.id()) } {
+        bulk_tx { tx =>
+            provide { sql.InTx(tx) } {
                 write_counted(file, mut recorder, entries)?
                 if position is .Some(p) {
                     let _ = sql"INSERT INTO monitors(path, session_id, file, position, line, before, updated_ns) VALUES($path, $session, ${p.file}, ${p.offset.to_i64()}, ${p.line.to_i64()}, ${p.before}, ${now_ns()}) ON CONFLICT(path) DO UPDATE SET session_id = excluded.session_id, file = excluded.file, position = excluded.position, line = excluded.line, before = excluded.before, updated_ns = excluded.updated_ns".exec()?

@@ -95,8 +95,8 @@ pub fn insert_one(file: i64, mut recorder: Recorder, rec: logforge.engine.LogRec
 /// Writes what the recorder holds in one transaction. `entries` were read for it.
 pub fn write_batch(file: i64, mut recorder: Recorder, entries: u64) needs { sql.Db } fails { StoreError } {
     try {
-        sql.tx_write { mut tx =>
-            provide { sql.InTx(tx.id()) } { write_counted(file, mut recorder, entries)? }
+        bulk_tx { tx =>
+            provide { sql.InTx(tx) } { write_counted(file, mut recorder, entries)? }
         }?
     } catch { e => fail from_sql(e) }
 }
@@ -366,8 +366,8 @@ priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options
     let ending: Option<Ending> = .None
     while ending is .None {
         ending = try {
-            sql.tx_write { mut tx =>
-                provide { sql.InTx(tx.id()) } {
+            bulk_tx { tx =>
+                provide { sql.InTx(tx) } {
                     read_batch(mut l, mut source, mut parser, filter, mut rec, mut recorder, mut hashing, mut f.error, { n =>
                         progress.bytes += n
                         tick(progress)
@@ -379,4 +379,69 @@ priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options
     if ending is .Some(.Stopped) { result.interrupted = true }
     f.entries = l.entries
     f.stored = lift(try sql"SELECT stored FROM files WHERE id = ${l.file}".scalar<i64>())?.to_u64()
+}
+
+/// A pipe on Linux holds this much. Less means that whoever writes to it is slower than LogForge.
+priv const PIPE_BYTES: u64 = 65_536
+
+/// Stores input that is not a file, such as standard input. It is not compared with earlier imports.
+///
+/// `read` adds the next chunk to an empty buffer. Entries from a slow source are written as they
+/// arrive, and those from a fast one in batches.
+pub fn import_stream(name: str, filter: logforge.engine.filter.Condition, options: ImportOptions, read: (mut std.bytes.Bytes) -> logforge.ingest.Chunk) -> ImportResult needs { sql.Db, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let start = std.sys.Clock.now()
+    let parser = logforge.engine.parse.Parser.new(options.parse.clone())
+    let recorder = Recorder.new()?
+    let session = begin_session("import", options.name, options.choices, options.parse.redact is .Some(_))?
+    let file = add_file(session, name)?
+    let stream = logforge.ingest.Stream.new(name, mut parser)
+    let chunk = std.bytes.Bytes.with_capacity(logforge.ingest.CHUNK_BYTES)
+    let rec = logforge.engine.LogRecord.new()
+    let error: Option<str> = .None
+    let interrupted = false
+    let seen: u64 = 0
+    let ended = false
+    while !ended {
+        chunk.clear()
+        match read(mut chunk) {
+            .More => ()
+            .End => chunk.clear()
+            .Stop => {
+                interrupted = true
+                chunk.clear()
+            }
+            .Failed(reason) => {
+                error = .Some("$name: $reason")
+                chunk.clear()
+            }
+        }
+        ended = chunk.is_empty()
+        try { stream.add(mut parser, chunk)? } catch {
+            e => {
+                error = .Some(e.message())
+                ended = true
+            }
+        }
+        while parser.next(mut rec) {
+            seen += 1
+            if filter.matches(rec) { recorder.add(rec) }
+        }
+        let (rows, bytes) = recorder.waiting()
+        if ended || rows >= BATCH_ENTRIES || bytes >= BATCH_BYTES || rows > 0 && chunk.len() < PIPE_BYTES {
+            write_batch(file, mut recorder, seen)?
+            seen = 0
+        }
+    }
+    let _ = lift(try sql"UPDATE files SET error = $error WHERE id = $file".exec())?
+    end_session(session, if interrupted { "interrupted" } else if error is .Some(_) { "failed" } else { "complete" })?
+    let stored = lift(try sql"SELECT stored FROM files WHERE id = $file".scalar<i64>())?.to_u64()
+    let stats = parser.stats()
+    ImportResult {
+        session: .Some(session)
+        files: [FileImport { path: name.clone(), outcome: if error is .Some(_) { .Failed } else { .Imported }, entries: stats.entries, stored, earlier_session: .None, error }]
+        stored
+        interrupted
+        input: stats
+        elapsed_ms: (std.sys.Clock.now() - start) / 1_000_000
+    }
 }
