@@ -95,7 +95,8 @@ fn cursor_text(order: logforge.store.Order, p: logforge.store.Place) -> str {
 priv fn bad_cursor() -> http.Answered { bad_parameter("cursor", "it is not one that this list gave as next") }
 
 fn cursor_place(order: logforge.store.Order, cursor: str) -> logforge.store.Place fails { http.Answered } {
-    if cursor.len() < 2 { fail bad_cursor() }
+    // Cutting a letter of several bytes in two would end the whole program.
+    if cursor.len() < 2 || cursor.byte(0) >= 128 { fail bad_cursor() }
     let rest = cursor[1..]
     match (order, cursor.byte(0)) {
         (.Stored, 'e') => logforge.store.Place { id: cursor_id(rest)?, time_ns: .None }

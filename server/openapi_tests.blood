@@ -1,0 +1,64 @@
+namespace logforge.server
+
+priv fn names_in(query: str) -> Vec<str> fails { http.QueryError } {
+    let out: Vec<str> = []
+    for (name, _) in http.parse_query_pairs(query)? { out.push(name.clone()) }
+    out.sort_by({ a, b => std.text.cmp(a, b) })
+    out
+}
+
+priv fn described(struct_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in params_of(struct_name) { out.push(p.name.clone()) }
+    out.sort_by({ a, b => std.text.cmp(a, b) })
+    out
+}
+
+test "every parameter that is taken is described, and no other" {
+    let entry = EntryFilter { dataset: [1], level: .Some("a"), severity: ["a"], from: .Some("a"), to: .Some("a"), zone: .Some("a"), service: ["a"], source: ["a"], category: ["a"], request_id: .Some("a"), group: .Some(1) }
+    assert names_in(http.format_query(entry))? == described("EntryFilter")
+    assert names_in(http.format_query(TextFilter { q: ["a"], any: ["a"], exclude: ["a"], mode: .Regex, case_sensitive: true }))? == described("TextFilter")
+    assert names_in(http.format_query(EntryRange { limit: 7, cursor: .Some("a"), sort: .Entry, order: .Asc }))? == described("EntryRange")
+    assert names_in(http.format_query(ListRange { limit: 7, cursor: .Some("a") }))? == described("ListRange")
+    assert names_in(http.format_query(RankFilter { dataset: [1], from: .Some("a"), to: .Some("a"), zone: .Some("a"), limit: 7 }))? == described("RankFilter")
+    assert names_in(http.format_query(StatsOptions { detail: .Totals, top: 7, interval: 7 }))? == described("StatsOptions")
+    assert names_in(http.format_query(UploadOptions { name: .Some("a"), format: .Some("a"), zone: .Some("a"), multiline: .Some("a"), again: true }))? == described("UploadOptions")
+}
+
+priv fn has(v: std.json.Value, name: str) -> bool { (try v.get(name)) is .Ok(_) }
+
+/// All `$ref` in a document.
+priv fn references(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split("\"$$ref\":\"#/components/schemas/")
+    for i in 1..parts.len() { out.push(parts[i].split("\"")[0].clone()) }
+    out
+}
+
+test "the OpenAPI document covers every route and refers to nothing that is missing" {
+    let text = openapi_document()
+    let doc: std.json.Value = std.json.Value.parse(text)?
+    let paths = doc.get("paths")?
+    let endpoints = Api.Http.contract().endpoints
+    assert endpoints.len() == 22
+    for e in endpoints {
+        let op = paths.get(e.path)?.get(method_name(e.method).lower())?
+        assert !e.summary.is_empty() && has(op, "responses")
+    }
+    assert has(paths, "/api/stream")
+    let schemas = doc.get("components")?.get("schemas")?
+    let wanted = references(text)
+    assert wanted.len() > 40
+    for name in wanted { assert has(schemas, name) }
+    // An entry has its schema, although it is written as text.
+    assert Entry.json_schema() is .Object { .. }
+    // No parameter is without a description.
+    assert !text.contains("\"description\":\"\"")
+}
+
+test "a parameter is known only where it is taken" {
+    let t = ParamTable.new()
+    assert t.knows(.Get, "/api/logs", "dataset") && t.knows(.Head, "/api/logs", "cursor") && t.knows(.Post, "/api/logs/upload", "name")
+    assert t.knows(.Get, "/api/logs/search", "q") && t.knows(.Get, "/api/datasets/compare", "old") && t.knows(.Get, "/api/errors/groups", "sort")
+    assert !t.knows(.Get, "/api/logs", "q") && !t.knows(.Get, "/api/logs", "Dataset") && !t.knows(.Post, "/api/logs", "limit") && !t.knows(.Get, "/api/stream", "limit") && !t.knows(.Get, "/api/nothing", "limit")
+}

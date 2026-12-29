@@ -29,9 +29,14 @@ fn Desk.work(desk: Desk) needs { http.App } {
 /// Tasks for each queue, and requests that may wait in it.
 const QUICK_TASKS: u64 = 4
 const SLOW_TASKS: u64 = 2
-priv const QUICK_WAITING: u64 = 32
+priv const QUICK_WAITING: u64 = 24
 priv const SLOW_WAITING: u64 = 8
 priv const WRITES_WAITING: u64 = 4
+
+/// HTTP workers. Each one stays with its request until there is an answer. So there is one for
+/// every request that is being worked on or waits, and a few that are free to say that a queue is
+/// full. With fewer, waiting imports could keep the quick requests out.
+const RELAYS: u64 = QUICK_TASKS + QUICK_WAITING + SLOW_TASKS + SLOW_WAITING + 1 + WRITES_WAITING + 5
 
 pub struct Desks {
     /// Reads that take milliseconds, or at most the time for a search.
@@ -88,7 +93,7 @@ pub layer AtDesk(desks: Desks): http.WorkerHandler {
         let answers = std.sync.Channel.new<http.Response>(1)
         let desk = desks.for_request(req)
         let errand = Errand { req: take(mut req), answer: answers.sink() }
-        let outcome: http.Outcome = match desk.errands.send(move errand) {
+        let outcome: http.Outcome = match desk.errands.try_send(move errand) {
             .Ok(_) => match (try answers.recv()) {
                 .Ok(response) => .Reply(move response)
                 .Err(_) => .Reply(problem_later(503, "stopping", "the server is stopping", 1))

@@ -18,6 +18,8 @@ pub struct Settings {
     /// Milliseconds for searches and for analyses in one request.
     pub search_ms: u64 = 2_000
     pub analysis_ms: u64 = 30_000
+    /// Milliseconds to wait while another program writes to the database.
+    pub busy_ms: u64 = 5_000
     /// Print a line for each request, without the values of its parameters.
     pub verbose: bool = false
 }

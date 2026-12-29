@@ -11,27 +11,63 @@ priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net } fails { s
     rx.to_str() ?? ""
 }
 
+priv fn receive(move fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+    rx.to_str() ?? ""
+}
+
+/// Sends every request before it reads the first answer, so that all are under way at once.
+priv fn all_at_once(port: u16, requests: Vec<str>) -> Vec<str> needs { std.sys.Net } {
+    let open = Vec.new_linear<std.os.Fd>()
+    for request in requests {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+            std.sys.Net.send(fd, request) ?? ()
+            open.push_linear(move fd)
+        }
+    }
+    let answers: Vec<str> = []
+    Vec.drain_with(move open) { move fd => answers.push(receive(move fd)) }
+    answers
+}
+
 /// Sends a request and gives back the whole answer, or why there is none.
 priv fn ask(port: u16, request: str) -> str needs { std.sys.Net } {
     try { exchange(port, request)? } catch { e => "no answer: ${std.sys.IoKind.message(e.kind)}" }
 }
 
-priv fn get(port: u16, target: str) -> str needs { std.sys.Net } { ask(port, "GET $target HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\n\r\n") }
+priv fn get_request(target: str) -> str { "GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" }
+priv fn post_request(target: str, body: str) -> str { "POST $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
 
-priv fn post(port: u16, target: str, body: str) -> str needs { std.sys.Net } { ask(port, "POST $target HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body") }
+priv fn fetch(port: u16, target: str) -> str needs { std.sys.Net } { ask(port, get_request(target)) }
+priv fn post(port: u16, target: str, body: str) -> str needs { std.sys.Net } { ask(port, post_request(target, body)) }
+
+priv fn no_signals(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } { if move w is .Some(x) { let _ = (try std.sys.Signals.close(move x)).ok() } }
+
+/// Runs a server and gives away the handle that stops it. Returns whether it ended without an error.
+priv fn run_until_told(path: str, settings: Settings, doors: std.sync.Channel<http.ServerHandle>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let signals: Option<std.sys.SignalWatcher> = .None
+    defer no_signals(move signals)
+    let end: Option<()> = try run(path, settings, signals, { h =>
+        match doors.send(h.share()) {
+            .Ok(_) => ()
+            .Err(.Full { item }) | .Err(.Closed { item }) => http.ServerHandle.release(move item)
+        }
+    })
+    doors.close()
+    end is .Some(_)
+}
 
 /// Runs a server with a new database while `body` uses it.
+@inline
 priv fn serving(path: str, settings: Settings, body: u16 -> ()) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, logforge.store.StoreError } {
     let _ = logforge.store.create(path)?
     logforge.store.make_ready(path, true)?
     let doors = std.sync.Channel.new<http.ServerHandle>(1)
     defer close_doors(move doors)
     scope {
-        let server = fork {
-            let end: Option<()> = try run(path, settings, .None, { h => match doors.send(h.share()) { .Ok(_) => (), .Err(.Full { item }) | .Err(.Closed { item }) => (move item).release() } })
-            doors.close()
-            end is .Some(_)
-        }
+        let server = fork { run_until_told(path, settings, doors) }
         defer check_end(move server)
         if (try doors.recv()) is .Ok(handle) {
             defer stop(move handle)
@@ -52,14 +88,295 @@ priv fn check_end(move server: std.tasks.Task<bool, std.tasks.NoError>) needs { 
     assert ended_well
 }
 
-test "the server answers over a connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+/// The settings of a test: any free port.
+priv fn settings() -> Settings { Settings { port: 0 } }
+
+/// Status code of an answer.
+priv fn status(answer: str) -> str { answer.get_view(9, 12) ?? "none" }
+/// What comes after the head.
+priv fn content(answer: str) -> str {
+    let at = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
+    answer.get_view(std.num.min(at + 4, answer.len()), answer.len()) ?? ""
+}
+
+priv fn lines_of(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..n { out.push_str("2026-01-02T10:00:00Z ${if i % 10 == 0 { "ERROR" } else { "INFO" }} [api] request $i was answered, and this is a line of the usual length for a log\n") }
+    out.into_str_lossy()
+}
+
+layer Machine = { std.sys.Host, std.tasks.PoolTasks }
+
+test "the server answers over a connection and says how to treat the answer" {
+    provide { Machine } {
         let dir = std.r#test.TempDir.with_prefix("logforge-server")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        serving("${dir.path()}/logs.db", Settings { port: 0, verbose: true }, { port =>
-            for t in ["/api/health", "/api/logs?limit=1", "/api/nothing", "/api/logs?nonsense=1", "/api/logs?limit=x"] { std.sys.Stdio.eprintln(get(port, t)) }
-            std.sys.Stdio.eprintln(post(port, "/api/logs/upload?name=a.log", "2026-01-02T03:04:05Z ERROR api: boom password=hunter2\n"))
-            for t in ["/api/logs", "/api/stats?detail=totals", "/api/errors/groups", "/api/services", "/api/datasets"] { std.sys.Stdio.eprintln(get(port, t)) }
+        serving("${dir.path()}/logs.db", settings(), { port =>
+            let health = fetch(port, "/api/health")
+            assert status(health) == "200" && content(health).contains("\"status\":\"ok\"")
+            assert status(post(port, "/api/logs/upload?name=a.log", "2026-01-02T03:04:05Z ERROR api: boom password=hunter2\n")) == "201"
+            assert content(fetch(port, "/api/logs")).contains("password=[redacted]")
+            // Errors of every origin have one form, and all answers the same protection.
+            let answers: Vec<(str, str, str)> = []
+            let add: (str, str, str) = ("404", "not_found", fetch(port, "/"))
+            answers.push(add)
+            answers.push(("404", "not_found", fetch(port, "/api/../etc/passwd")))
+            answers.push(("404", "not_found", fetch(port, "/api/logs/abc")))
+            answers.push(("404", "no_entry", fetch(port, "/api/logs/2")))
+            answers.push(("400", "bad_request", fetch(port, "/api/logs?limit=x")))
+            answers.push(("400", "unknown_parameter", fetch(port, "/api/logs?limti=5")))
+            answers.push(("422", "bad_body", post(port, "/api/reports", "{")))
+            answers.push(("405", "method_not_allowed", post(port, "/api/logs", "")))
+            answers.push(("403", "forbidden", ask(port, "GET /api/logs HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")))
+            answers.push(("403", "forbidden", ask(port, "DELETE /api/datasets/1 HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n")))
+            answers.push(("415", "unsupported_type", ask(port, "POST /api/logs/upload HTTP/1.1\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=x\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")))
+            answers.push(("415", "unsupported_type", ask(port, "POST /api/logs/upload HTTP/1.1\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx")))
+            for (code, word, answer) in answers {
+                assert status(answer) == code && content(answer).contains("\"code\":\"$word\"")
+                for h in ["Content-Type: application/problem+json", "X-Content-Type-Options: nosniff", "Cache-Control: no-store", "Content-Security-Policy: default-src 'none'"] { assert answer.contains(h) }
+            }
+            // Nothing invites a page from elsewhere.
+            assert !health.contains("Access-Control-Allow")
+            // The dataset is still there.
+            assert content(fetch(port, "/api/datasets")).contains("\"id\":1")
+        })?
+    }
+}
+
+test "requests that are no HTTP are refused and the server goes on" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        serving("${dir.path()}/logs.db", Settings { port: 0, max_upload: 1_000 }, { port =>
+            let host = "Host: localhost\r\nConnection: close\r\n"
+            for (request, code) in [
+                ("\r\n\r\n\r\n", "")
+                ("nonsense\r\n\r\n", "400")
+                ("GET /api/logs\r\n\r\n", "400")
+                ("GET /api/logs HTTP/9.9\r\n$host\r\n", "")
+                ("GET /api/logs HTTP/1.1\r\n\r\n", "400")
+                ("GET /api/logs HTTP/1.1\r\n${host}Host: evil.example\r\n\r\n", "400")
+                ("GET /api/logs HTTP/1.1\r\n${host}Bad Header: x\r\n\r\n", "400")
+                ("GET /api/logs HTTP/1.1\r\n${host}X: ${"y".repeat(20_000)}\r\n\r\n", "431")
+                ("POST /api/reports HTTP/1.1\r\n${host}Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello", "400")
+                ("POST /api/reports HTTP/1.1\r\n${host}Content-Length: -1\r\n\r\n", "400")
+                ("POST /api/reports HTTP/1.1\r\n${host}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "400")
+                ("POST /api/reports HTTP/1.1\r\n${host}Content-Length: 99999999999999999999999\r\n\r\n", "")
+                ("POST /api/logs/upload HTTP/1.1\r\n${host}Content-Length: 5000\r\n\r\n", "413")
+                ("POST /api/logs/upload HTTP/1.1\r\n${host}Transfer-Encoding: chunked\r\n\r\n1389\r\n${"z".repeat(5_001)}\r\n0\r\n\r\n", "413")
+                ("POST /api/logs/upload HTTP/1.1\r\n${host}Transfer-Encoding: chunked\r\n\r\nxyz\r\n", "400")
+            ] {
+                let answer = ask(port, request)
+                // Some only end the connection. None may count as fine.
+                assert !answer.contains(" 200 ") && !answer.contains(" 201 ")
+                if !code.is_empty() { assert status(answer) == code }
+            }
+            // A client that leaves in the middle of its request.
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? { assert false; return }
+            std.sys.Net.send(fd, "POST /api/logs/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 900\r\n\r\nabc") ?? ()
+            std.sys.Net.close_quiet(move fd)
+            assert status(fetch(port, "/api/health")) == "200" && content(fetch(port, "/api/datasets")).contains("\"datasets\":[]")
+        })?
+    }
+}
+
+/// What a connection has sent when `part` has arrived, or after some seconds without it.
+priv fn read_until(fd: std.os.Fd, mut rx: std.bytes.Bytes, part: str) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).ok()
+    for _ in 0..500 {
+        if std.bytes.find(rx.view_of(), 0, rx.len(), part) < rx.len() { return true }
+        let n = std.sys.Net.recv_upto(fd, mut rx, 65_536) ?? 0
+        if n == 0 { std.tasks.sleep(std.time.millis(10)) ?? () }
+    }
+    false
+}
+
+/// Opens the event stream. The answer has its beginning when this returns.
+priv fn listen_to(port: u16, more: str) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /api/stream HTTP/1.1\r\nHost: localhost:$port\r\n$more\r\n")?
+    move fd
+}
+
+priv fn add_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Asks until an answer contains `part`, for some seconds.
+priv fn wait_for(port: u16, target: str, part: str) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    for _ in 0..300 {
+        if content(fetch(port, target)).contains(part) { return true }
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+    }
+    false
+}
+
+test "many requests at once are all answered, also while a log is being stored" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        serving("${dir.path()}/logs.db", Settings { port: 0, rate: 100_000 }, { port =>
+            assert status(post(port, "/api/logs/upload?name=a.log", lines_of(2_000))) == "201"
+            let targets: Vec<str> = ["/api/logs?limit=50", "/api/errors", "/api/logs/search?q=request%201", "/api/health", "/api/stats", "/api/services", "/api/datasets", "/api/logs/5"]
+            // The log is sent whole while the first reads are under way.
+            let requests: Vec<str> = []
+            for i in 0..8 { requests.push(get_request(targets[i])) }
+            requests.push(post_request("/api/logs/upload?name=b.log", lines_of(30_000).replace("answered", "stored")))
+            for i in 0..56 { requests.push(get_request(targets[i % targets.len()])) }
+            let answers = all_at_once(port, requests)
+            assert answers.len() == 65
+            let ok: u64 = 0
+            let later: u64 = 0
+            for a in answers {
+                if status(a) == "200" { ok += 1 }
+                // The queue for analyses is short, and says so.
+                if status(a) == "503" && a.contains("overloaded") { later += 1 }
+            }
+            assert status(answers[8]) == "201" && ok + later == 64 && ok >= 50
+            assert content(fetch(port, "/api/stats?detail=totals")).contains("\"entries\":32000,")
+        })?
+    }
+}
+
+test "a large answer arrives whole, and a client may leave before its end" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        serving("${dir.path()}/logs.db", settings(), { port =>
+            assert status(post(port, "/api/logs/upload", lines_of(30_000))) == "201"
+            let answer = fetch(port, "/api/logs/export?order=asc")
+            let body = content(answer)
+            assert status(answer) == "200" && body.len() > 4_000_000 && answer.contains("Content-Length: ${body.len()}\r\n")
+            assert body.lines().len() == 30_000 && body.ends_with("}\n")
+            for _ in 0..5 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? { assert false; return }
+                std.sys.Net.send(fd, "GET /api/logs/export HTTP/1.1\r\nHost: localhost\r\n\r\n") ?? ()
+                let rx = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(fd, mut rx, 1_000) ?? 0
+                std.sys.Net.close_quiet(move fd)
+            }
+            assert status(fetch(port, "/api/health")) == "200"
+        })?
+    }
+}
+
+test "the event stream tells of new entries, survives lost connections and goes on after them" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        serving("${dir.path()}/logs.db", Settings { port: 0, max_listeners: 3 }, { port =>
+            assert status(post(port, "/api/logs/upload", "2026-01-02T10:00:00Z INFO first\n")) == "201"
+            let fd = listen_to(port, "") ?? { assert false; return }
+            let rx = std.bytes.Bytes.new()
+            assert read_until(fd, mut rx, "\"after\":\"e1\"}\n\n") || read_until(fd, mut rx, "\"last_entry\":1")
+            assert std.bytes.find(rx.view_of(), 0, rx.len(), "Content-Type: text/event-stream") < rx.len()
+            assert status(post(port, "/api/logs/upload", "2026-01-02T10:00:01Z ERROR swordfish\n2026-01-02T10:00:02Z ERROR another\n")) == "201"
+            assert read_until(fd, mut rx, "event: entries\nid: 3\n") && read_until(fd, mut rx, "\"errors\":2") && read_until(fd, mut rx, "event: datasets\n")
+            // Events count and never quote.
+            assert std.bytes.find(rx.view_of(), 0, rx.len(), "swordfish") == rx.len()
+            assert content(fetch(port, "/api/monitor")).contains("\"listeners\":1")
+            std.sys.Net.close_quiet(move fd)
+
+            // Lost connections are noticed and make room.
+            for _ in 0..8 {
+                let lost = listen_to(port, "") ?? { assert false; return }
+                let some = std.bytes.Bytes.new()
+                assert read_until(lost, mut some, "\n\n")
+                std.sys.Net.close_quiet(move lost)
+            }
+            assert wait_for(port, "/api/monitor", "\"listeners\":0")
+
+            // The browser says what it saw last, and learns how to get the rest.
+            let back = listen_to(port, "Last-Event-ID: 1\r\n") ?? { assert false; return }
+            let seen = std.bytes.Bytes.new()
+            assert read_until(back, mut seen, "\"after\":\"e1\"")
+            let missed = content(fetch(port, "/api/logs?sort=entry&order=asc&cursor=e1"))
+            assert missed.contains("\"id\":2,") && missed.contains("\"id\":3,") && !missed.contains("\"id\":1,")
+            let two = listen_to(port, "Last-Event-ID: nonsense\r\n") ?? { std.sys.Net.close_quiet(move back); assert false; return }
+            let three = listen_to(port, "Last-Event-ID: 99\r\n") ?? { std.sys.Net.close_quiet(move back); std.sys.Net.close_quiet(move two); assert false; return }
+            let more = std.bytes.Bytes.new()
+            assert read_until(two, mut more, "\"after\":\"e3\"") && { more.clear(); read_until(three, mut more, "\"after\":\"e3\"") }
+            let refused_one = fetch(port, "/api/stream")
+            assert status(refused_one) == "503" && refused_one.contains("Retry-After: 30") && refused_one.contains("too_many_listeners")
+            std.sys.Net.close_quiet(move back)
+            std.sys.Net.close_quiet(move two)
+            // The server ends although somebody still listens.
+            std.sys.Net.close_quiet(move three)
+        })?
+    }
+}
+
+test "a watched file is stored as it grows, and goes on after a restart" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let log = "${dir.path()}/app.log"
+        let on = Settings { port: 0, watch: [Watched { name: "app.log", path: log.clone() }] }
+        serving("${dir.path()}/logs.db", on, { port =>
+            assert wait_for(port, "/api/monitor", "\"state\":\"waiting\"")
+            std.sys.write_text(log, "2026-01-02T10:00:00Z ERROR [api] one token=abcdef123456\n") ?? ()
+            assert wait_for(port, "/api/monitor", "\"state\":\"reading\"") && wait_for(port, "/api/logs", "one token=[redacted]")
+            assert content(fetch(port, "/api/datasets")).contains("\"kind\":\"watch\"")
+            assert status(ask(port, "DELETE /api/datasets/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")) == "409"
+        })?
+        // Written while no server runs.
+        add_to(log, "2026-01-02T10:00:01Z INFO [api] two\n")?
+        serving("${dir.path()}/logs.db", on, { port =>
+            assert wait_for(port, "/api/logs", "two")
+            // The first line is not stored a second time.
+            assert content(fetch(port, "/api/stats?detail=totals")).contains("\"entries\":2,")
+        })?
+    }
+}
+
+test "a database in use by another program makes requests wait, and then fail" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/logs.db"
+        serving(path, Settings { port: 0, busy_ms: 150 }, { port =>
+            assert status(post(port, "/api/logs/upload", "2026-01-02T10:00:00Z INFO first\n")) == "201"
+            let answers: Option<Vec<str>> = try {
+                provide { sql.sqlite.Open(path, trusted: true) } {
+                    sql.tx_write { mut _tx =>
+                        // Somebody writes for a while. Reading goes on.
+                        let requests: Vec<str> = [get_request("/api/logs")]
+                        for i in 0..12 { requests.push(post_request("/api/logs/upload", "2026-01-02T10:00:00Z INFO other $i\n")) }
+                        all_at_once(port, requests)
+                    }?
+                }
+            }
+            let .Some(all) = answers else { assert false; return }
+            assert status(all[0]) == "200"
+            let busy: u64 = 0
+            let shed: u64 = 0
+            for a in all[1..] {
+                assert status(a) == "503" && a.contains("Retry-After: 1\r\n")
+                if a.contains("database_busy") { busy += 1 }
+                if a.contains("overloaded") { shed += 1 }
+            }
+            // One is worked on and four may wait. The others are told at once.
+            assert busy >= 1 && shed >= 1 && busy + shed == 12
+            assert status(post(port, "/api/logs/upload", "2026-01-02T10:00:00Z INFO after\n")) == "201"
+            assert content(fetch(port, "/api/stats?detail=totals")).contains("\"entries\":2,")
+        })?
+    }
+}
+
+test "too many requests in a short time are refused" {
+    provide { Machine } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-server")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        serving("${dir.path()}/logs.db", Settings { port: 0, rate: 5 }, { port =>
+            let refused_ones: u64 = 0
+            for _ in 0..30 {
+                let a = fetch(port, "/api/health")
+                if status(a) == "429" && a.contains("Retry-After: 1\r\n") && a.contains("too_many_requests") { refused_ones += 1 }
+            }
+            assert refused_ones >= 10 && refused_ones <= 25
         })?
     }
 }

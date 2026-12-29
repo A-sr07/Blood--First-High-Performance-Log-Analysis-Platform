@@ -1,0 +1,116 @@
+namespace logforge.server
+
+/// The code and detail of the problem that a check raises, or `ok`.
+priv fn outcome<T>(move r: Result<T, http.Answered>) -> str {
+    match move r {
+        .Ok(_) => "ok"
+        .Err(a) => match a.answer.body {
+            .Text(t) => {
+                let p: Option<Problem> = try std.json.decode<Problem>(t)
+                if p is .Some(x) { "${x.status} ${x.code} ${x.detail}" } else { "not a problem" }
+            }
+            _ => "no text"
+        }
+    }
+}
+
+test "a cursor leads back to its place" {
+    for id in [0i64, 1, 77, std.i64.MAX] {
+        assert cursor_place(.Stored, cursor_text(.Stored, logforge.store.Place { id, time_ns: .None }))? == logforge.store.Place { id, time_ns: .None }
+        assert cursor_place(.Time, cursor_text(.Time, logforge.store.Place { id, time_ns: .None }))? == logforge.store.Place { id, time_ns: .None }
+        for time in [std.i64.MIN, -1i64, 0, 1_767_225_600_000_000_000, std.i64.MAX] {
+            let p = logforge.store.Place { id, time_ns: .Some(time) }
+            assert cursor_place(.Time, cursor_text(.Time, p))? == p
+        }
+    }
+}
+
+test "a cursor that no list gave is refused" {
+    for c in ["", "e", "e-1", "ex", "e1.2", "t5", "t.5", "t5.", "t5.x", "tx.5", "u", "e99999999999999999999", "t99999999999999999999.1", "'; DROP TABLE records", "é1"] {
+        assert outcome(try cursor_place(.Stored, c)).starts_with("400 bad_parameter cursor")
+        assert outcome(try cursor_place(.Time, c)).starts_with("400 bad_parameter cursor")
+    }
+    // One of another order would silently lead somewhere else.
+    assert outcome(try cursor_place(.Time, "e5")).starts_with("400") && outcome(try cursor_place(.Stored, "t5.5")).starts_with("400") && outcome(try cursor_place(.Stored, "u5")).starts_with("400")
+}
+
+test "a filter becomes what the store expects" {
+    let f = EntryFilter { dataset: [3, std.u64.MAX], level: .Some("warning"), severity: ["unknown", "ERROR"], from: .Some("2026-01-02"), to: .Some("2026-01-02"), zone: .Some("+05:30"), service: ["api"], source: ["*.log"], category: ["timeout"], request_id: .Some("r1"), group: .Some(7) }
+    let sel = f.selection(.Some(TextFilter { q: ["a"], any: ["b", "c"], exclude: ["d"], mode: .Word, case_sensitive: true }))?
+    assert sel.sessions == [3, std.i64.MAX] && sel.group == .Some(7)
+    assert sel.spec.min_severity == .Some(.Warn) && sel.spec.severities == [.Unknown, .Error] && sel.spec.categories == [.Timeout]
+    // A date is a whole day in the zone that was given.
+    assert std.time.format_rfc3339(sel.spec.from ?? std.time.Timestamp { ns: 0 }) == "2026-01-01T18:30:00Z"
+    assert std.time.format_rfc3339(sel.spec.to ?? std.time.Timestamp { ns: 0 }).starts_with("2026-01-02T18:29:59.9")
+    assert sel.spec.services == ["api"] && sel.spec.sources == ["*.log"] && sel.spec.request_id == .Some("r1")
+    assert sel.spec.text.all.len() == 1 && sel.spec.text.any.len() == 2 && sel.spec.text.none[0] == logforge.engine.search.Term { text: "d", kind: .Word, case_sensitive: true }
+}
+
+test "a filter with a mistake names the parameter" {
+    let none = EntryFilter.none()
+    let long = "x".repeat(2_001)
+    let many: Vec<str> = []
+    for _ in 0..51 { many.push("a") }
+    let cases: Vec<(str, EntryFilter)> = []
+    let add: (str, EntryFilter) = ("level", EntryFilter { level: .Some("loud"), ..none.clone() })
+    cases.push(add)
+    cases.push(("severity", EntryFilter { severity: [""], ..none.clone() }))
+    cases.push(("from", EntryFilter { from: .Some("yesterday"), ..none.clone() }))
+    cases.push(("to", EntryFilter { to: .Some("2026-13-01"), ..none.clone() }))
+    cases.push(("from", EntryFilter { from: .Some("2026-01-03"), to: .Some("2026-01-01"), ..none.clone() }))
+    cases.push(("zone", EntryFilter { from: .Some("2026-01-03"), zone: .Some("Mars"), ..none.clone() }))
+    cases.push(("service", EntryFilter { service: [""], ..none.clone() }))
+    cases.push(("source", EntryFilter { source: many.clone(), ..none.clone() }))
+    cases.push(("category", EntryFilter { category: ["weather"], ..none.clone() }))
+    cases.push(("request_id", EntryFilter { request_id: .Some(long.clone()), ..none.clone() }))
+    for (name, f) in cases { assert outcome(try f.selection(.None)).starts_with("400 bad_parameter $name: ") }
+    assert outcome(try none.selection(.Some(TextFilter { q: [long.clone()], any: [], exclude: [], mode: .Text, case_sensitive: false }))).starts_with("400 bad_parameter q: ")
+}
+
+test "limits have bounds" {
+    assert limit_of(1, 10)? == 1 && limit_of(10, 10)? == 10
+    assert outcome(try limit_of(0, 10)) == "400 bad_parameter limit: use 1 to 10" && outcome(try limit_of(11, 10)).starts_with("400")
+}
+
+test "an upload cannot name a place on this computer" {
+    assert upload_name(.None)? == "upload.log" && upload_name(.Some("my app (1).log"))? == "my app (1).log"
+    for n in ["", ".", "..", "/etc/passwd", "../x.log", "a/b.log", "a\\b.log", "a\0b", "a\nb", "\x7f", "x".repeat(256)] { assert outcome(try upload_name(.Some(n.clone()))).starts_with("400 bad_parameter name: ") }
+}
+
+test "what is certainly no log is refused before it is stored" {
+    assert outcome(try check_upload(b"")).starts_with("422 empty_upload")
+    for d in [std.bytes.of_str("a\0b"), b"\x1f\x8b\x08\x00".to_vec(), b"PK\x03\x04".to_vec(), b"\xff\xfea\x00".to_vec(), b"\xfd7zXZ\x00".to_vec()] { assert outcome(try check_upload(d)).starts_with("415 unsupported_type") }
+    // Broken UTF-8 and lines without meaning are up to the parser.
+    assert outcome(try check_upload(b"\xc3\x28 hello")) == "ok" && outcome(try check_upload(b"\n")) == "ok"
+}
+
+test "the way a log is read has the words of logforge import" {
+    let (options, words) = parse_options(.Some("json"), .Some("+05:30"), .Some("off"))?
+    assert words == "--input-format json --zone +05:30 --multiline off" && options.redact is .Some(_) && options.time.offset_seconds == 19_800
+    assert parse_options(.None, .None, .None)?.1 == "" && parse_options(.Some("auto"), .Some("UTC"), .Some("indented"))?.1 == ""
+    assert outcome(try parse_options(.Some("xml"), .None, .None)).starts_with("400 bad_parameter format")
+    assert outcome(try parse_options(.None, .None, .Some("maybe"))).starts_with("400 bad_parameter multiline")
+}
+
+test "only pages of this server may ask" {
+    for h in ["localhost", "localhost:8471", "LOCALHOST:80", "127.0.0.1:8471", "[::1]:8471", "[::1]"] { assert intruder(.Some(h.clone()), .None, .None) is .None }
+    // Another name for this computer, as in DNS rebinding, and names that only look right.
+    for h in ["evil.example", "evil.example:8471", "localhost.evil.example", "127.0.0.1.evil.example", "127.0.0.2", "0.0.0.0", "", ":8471", "[::1", "[::2]:8471", "localhost@evil.example"] { assert intruder(.Some(h.clone()), .None, .None) is .Some(_) }
+    assert intruder(.None, .None, .None) is .Some(_)
+    let host = Option.Some("localhost:8471")
+    assert intruder(host, .Some("http://localhost:8471"), .Some("same-origin")) is .None && intruder(host, .None, .Some("none")) is .None
+    for o in ["null", "http://evil.example", "https://localhost:8471", "http://localhost:3000", "http://127.0.0.1:8471", "http://localhost:8471.evil.example"] { assert intruder(host, .Some(o.clone()), .None) is .Some(_) }
+    for s in ["cross-site", "same-site", ""] { assert intruder(host, .None, .Some(s.clone())) is .Some(_) }
+}
+
+test "events tell what changed and never what an entry says" {
+    let old = logforge.store.Totals { sessions: 1, entries: 5, errors: 2, warnings: 1, last_entry: 5, last_session: 1, running: 0 }
+    assert changes(old, old).is_empty()
+    let more = changes(old, logforge.store.Totals { entries: 8, errors: 3, last_entry: 8, ..old })
+    assert more.len() == 1 && more[0].event == "entries" && more[0].id == "8"
+    let e: EntriesEvent = std.json.decode<EntriesEvent>(more[0].data)?
+    assert e.added == 3 && e.totals.errors == 3 && e.after == "e5"
+    // After a deletion nothing was added, and a new dataset is told apart from new entries.
+    let fewer = changes(old, logforge.store.Totals { sessions: 0, entries: 0, errors: 0, warnings: 0, last_entry: 5, last_session: 1, running: 0 })
+    assert fewer.len() == 2 && std.json.decode<EntriesEvent>(fewer[0].data)?.added == 0 && fewer[1].event == "datasets" && fewer[1].id == ""
+}

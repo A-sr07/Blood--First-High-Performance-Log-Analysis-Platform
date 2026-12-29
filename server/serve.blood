@@ -1,10 +1,6 @@
 /// Puts the parts together and runs them until the server is told to stop.
 namespace logforge.server
 
-/// Threads that hold a request while its answer is made: one for each that may be worked on, and a
-/// few that notice when a queue is full.
-priv const RELAYS: u64 = 16
-
 /// Milliseconds for requests that are being answered when the server stops.
 priv const DRAIN_MS: u64 = 3_000
 
@@ -35,7 +31,7 @@ pub fn run(path: str, settings: Settings, signals: Option<std.sys.SignalWatcher>
 priv fn serve(path: str, settings: Settings, board: view Board, signals: Option<std.sys.SignalWatcher>, ready: http.ServerHandle -> ()) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { sql.Error, logforge.store.StoreError, std.sys.IoError } {
     let desks = Desks.new()
     defer desks.release()
-    provide { http.PipeLane.None, http.Ticker.None, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }), sql.sqlite.Open(path, trusted: true, readers: QUICK_TASKS + SLOW_TASKS) } {
+    provide { http.PipeLane.None, http.Ticker.None, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64 }), sql.sqlite.Open(path, trusted: true, readers: QUICK_TASKS + SLOW_TASKS, busy_ms: settings.busy_ms) } {
         board.set_totals(logforge.store.totals()?)
         provide { Api.Live(board, settings), Api.Http.App, http.Exchange.FromApp, Guarded(board, settings), AtDesk(desks) } {
             // Two routes that exclude each other are noticed here and not later.

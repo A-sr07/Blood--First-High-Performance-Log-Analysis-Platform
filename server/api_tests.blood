@@ -1,0 +1,374 @@
+/// Calls every address without a network, with the database and all files in memory.
+namespace logforge.server
+
+layer Lab = { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, sql.sqlite.Memory }
+
+priv const APP: str = """
+    2026-01-02T10:00:00Z INFO [api] started
+    2026-01-02T10:00:01Z ERROR [api] connection to 10.0.0.1 refused
+      at Main.run
+    2026-01-02T10:00:02Z ERROR [web] request 7 timed out
+    2026-01-02T10:00:03Z WARN [web] =1+1 slow
+    INFO without a time
+
+    """
+
+priv const NEXT: str = """
+    2026-01-03T10:00:00Z INFO [api] started
+    2026-01-03T10:00:02Z ERROR [web] request 9 timed out
+    2026-01-03T10:00:03Z FATAL [web] out of memory
+
+    """
+
+priv fn call(board: view Board, settings: Settings, req: http.TestReq) -> http.TestRes needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    provide { Api.Live(board, settings), Api.Http.App } { http.call_req(req, http.Config { max_body: settings.max_upload }) }
+}
+
+priv fn get(board: view Board, target: str) -> http.TestRes needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } { call(board, Settings {}, http.TestReq.get(target)) }
+
+/// The answer as a value of its type. Whatever is not expected fails the test.
+priv fn read<T: std.Json>(board: view Board, target: str) -> T needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.Malformed, std.json.Bad } {
+    let r = get(board, target)
+    assert r.status == 200
+    r.json<T>()?
+}
+
+priv fn upload(board: view Board, target: str, text: str) -> http.TestRes needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } { call(board, Settings {}, http.TestReq.post(target).body_text(text)) }
+
+/// Status and code of a refusal.
+priv fn refused(r: http.TestRes) -> str fails { std.Malformed } {
+    let p: Option<Problem> = try r.json<Problem>()
+    if p is .Some(x) { "${r.status} ${x.code}" } else { "${r.status} without a problem: ${r.body_text()?}" }
+}
+
+/// `id`s of a page in their order.
+priv fn ids(p: EntryPage) -> Vec<i64> fails { std.json.Bad, std.NotFound } {
+    let out: Vec<i64> = []
+    for e in p.entries { out.push(std.num.parse_i64(e.json[6..std.bytes.find_byte(e.json, 0, e.json.len(), ',')]) ?? -1) }
+    out
+}
+
+priv fn two_uploads(board: view Board) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { logforge.store.StoreError } {
+    logforge.store.prepare()?
+    assert upload(board, "/api/logs/upload?name=app.log", APP).status == 201
+    assert upload(board, "/api/logs/upload?name=next.log", NEXT).status == 201
+}
+
+test "an upload is stored once and goes on where it stopped" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        let r = upload(board, "/api/logs/upload?name=app.log", APP)
+        let a: ImportAnswer = r.json<ImportAnswer>()?
+        assert r.status == 201 && r.header("Location") == .Some("/api/datasets/1") && a.dataset == .Some(1) && a.stored == 5
+        assert a.files == [ImportedFile { path: "app.log", outcome: "imported", entries: 5, stored: 5, earlier_dataset: .None, error: .None }]
+        // The same bytes under another name are known.
+        let again = upload(board, "/api/logs/upload?name=copy.log", APP)
+        let b: ImportAnswer = again.json<ImportAnswer>()?
+        assert again.status == 200 && b.dataset is .None && b.stored == 0 && b.files[0].outcome == "known" && b.files[0].earlier_dataset == .Some(1)
+        // Of a log that has grown, only the rest is new.
+        let longer = upload(board, "/api/logs/upload?name=app.log", "${APP}2026-01-02T11:00:00Z ERROR [api] late\n")
+        let c: ImportAnswer = longer.json<ImportAnswer>()?
+        assert longer.status == 201 && c.stored == 1 && c.files[0].outcome == "continued"
+        // Unless that is wanted.
+        assert upload(board, "/api/logs/upload?name=app.log&again=true", APP).json<ImportAnswer>()?.stored == 5
+        // Nothing was written outside the database.
+        assert !std.sys.Fs.exists("app.log")? && !std.sys.Fs.exists("copy.log")?
+    }
+}
+
+test "secrets in an upload are hidden before they are stored" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        let a = upload(board, "/api/logs/upload", "2026-01-02T10:00:00Z ERROR login failed password=hunter2 token=abc123def456\n").json<ImportAnswer>()?
+        assert a.redacted == 1 && a.files[0].path == "upload.log"
+        for t in ["/api/logs", "/api/logs/1", "/api/errors/groups", "/api/logs/export", "/api/stats"] {
+            let text = get(board, t).body_text()?
+            assert text.contains(logforge.engine.redact.MASK) && !text.contains("hunter2") && !text.contains("abc123def456")
+        }
+        // There is nothing to find either.
+        assert read<EntryPage>(board, "/api/logs/search?q=hunter2")?.entries.is_empty()
+        // Entries that the command stored with their secrets are hidden when they are shown.
+        let parse = logforge.engine.parse.ParseOptions {}
+        std.sys.write_text("open.log", "2026-01-02T10:00:00Z ERROR pay password=swordfish\n")?
+        let _ = logforge.store.import_files(["open.log"], .All([]), logforge.store.ImportOptions { name: "open", parse, choices: "--keep-secrets" }, { _ => true })?
+        for t in ["/api/logs?limit=9", "/api/logs/2", "/api/errors/groups", "/api/logs/export?format=text", "/api/stats?top=5", "/api/logs/search?q=pay"] {
+            let text = get(board, t).body_text()?
+            assert text.contains("pay") && !text.contains("swordfish")
+        }
+    }
+}
+
+test "uploads that are no logs change nothing" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        assert refused(upload(board, "/api/logs/upload", ""))? == "422 empty_upload"
+        assert refused(upload(board, "/api/logs/upload", "a\0b"))? == "415 unsupported_type"
+        assert refused(upload(board, "/api/logs/upload?name=..%2Fx.log", APP))? == "400 bad_parameter"
+        assert refused(upload(board, "/api/logs/upload?format=xml", APP))? == "400 bad_parameter"
+        assert call(board, Settings { max_upload: 10 }, http.TestReq.post("/api/logs/upload").body_text(APP)).status == 413
+        assert read<DatasetList>(board, "/api/datasets")?.datasets.is_empty()
+        // Lines without any known form are entries without a time.
+        assert upload(board, "/api/logs/upload", "\n\nnonsense\n").json<ImportAnswer>()?.stored == 1
+    }
+}
+
+test "entries come in pages, in either order" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        assert ids(read<EntryPage>(board, "/api/logs")?)? == [8, 7, 6, 4, 3, 2, 1, 5]
+        assert ids(read<EntryPage>(board, "/api/logs?order=asc")?)? == [1, 2, 3, 4, 6, 7, 8, 5]
+        assert ids(read<EntryPage>(board, "/api/logs?sort=entry")?)? == [8, 7, 6, 5, 4, 3, 2, 1]
+        for how in ["sort=time&order=desc", "sort=time&order=asc", "sort=entry&order=desc", "sort=entry&order=asc"] {
+            let whole = ids(read<EntryPage>(board, "/api/logs?$how")?)?
+            let parts: Vec<i64> = []
+            let cursor = ""
+            for _ in 0..9 {
+                let p = read<EntryPage>(board, "/api/logs?limit=3&$how$cursor")?
+                for i in ids(p)? { parts.push(i) }
+                assert p.complete && p.entries.len() <= 3
+                let .Some(next) = p.next else { break }
+                cursor = "&cursor=$next"
+            }
+            assert parts == whole
+        }
+    }
+}
+
+test "filters and searches choose entries" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let cases: Vec<(str, Vec<i64>)> = []
+        let add: (str, Vec<i64>) = ("/api/logs?dataset=2", [8, 7, 6])
+        cases.push(add)
+        cases.push(("/api/logs?dataset=1&dataset=2&level=error", [8, 7, 3, 2]))
+        cases.push(("/api/logs?severity=WARN&severity=FATAL", [8, 4]))
+        cases.push(("/api/logs?service=web&from=2026-01-03", [8, 7]))
+        cases.push(("/api/logs?to=2026-01-02T10:00:01Z", [2, 1]))
+        cases.push(("/api/logs?source=n*.log", [8, 7, 6]))
+        cases.push(("/api/logs?category=timeout", [7, 3]))
+        cases.push(("/api/logs/search?q=TIMED", [7, 3]))
+        cases.push(("/api/logs/search?q=TIMED&case_sensitive=true", []))
+        cases.push(("/api/logs/search?q=time", [7, 3, 5]))
+        cases.push(("/api/logs/search?q=time&mode=word", [5]))
+        cases.push(("/api/logs/search?q=request%20%5B0-8%5D&mode=regex", [3]))
+        cases.push(("/api/logs/search?any=memory&any=refused&exclude=10.0", [8]))
+        cases.push(("/api/logs/search?q=Main.run", [2]))
+        cases.push(("/api/errors", [8, 7, 3, 2]))
+        cases.push(("/api/errors?level=fatal", [8]))
+        cases.push(("/api/errors?level=info&q=out", [8, 7, 3]))
+        for (target, wanted) in cases { assert ids(read<EntryPage>(board, target)?)? == wanted }
+        // The group of an error leads to its entries.
+        let groups = read<ErrorGroups>(board, "/api/errors/groups")?
+        assert groups.groups[0].errors == 2 && groups.groups[0].datasets == 2 && groups.groups[0].template.contains("timed out")
+        assert ids(read<EntryPage>(board, "/api/errors?group=${groups.groups[0].id}")?)? == [7, 3]
+    }
+}
+
+test "one entry comes with its original text" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let r = get(board, "/api/logs/2")
+        let v: std.json.Value = std.json.Value.parse(r.body_text()?)?
+        assert r.status == 200 && std.json.encode(v.get("raw")?) == "\"2026-01-02T10:00:01Z ERROR [api] connection to 10.0.0.1 refused\\n  at Main.run\""
+        assert std.json.encode(v.get("lines")?) == "2" && std.json.encode(v.get("dataset")?) == "1" && std.json.encode(v.get("source")?) == "\"app.log\""
+        for t in ["/api/logs/0", "/api/logs/9", "/api/logs/18446744073709551615"] { assert refused(get(board, t))? == "404 no_entry" }
+        for t in ["/api/logs/x", "/api/logs/-1", "/api/logs/99999999999999999999"] { assert get(board, t).status == 404 }
+    }
+}
+
+test "statistics and rankings agree with the entries" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let s = read<Stats>(board, "/api/stats")?
+        assert s.complete && s.totals == Totals { datasets: 2, entries: 8, errors: 4, warnings: 1, last_entry: 8 }
+        let .Some(report) = s.report else { assert false; return }
+        assert report.entries == 8 && report.errors == 4 && report.service_count == 2 && report.undated == 1
+        // The second time it is not computed again, until something changes.
+        assert read<Stats>(board, "/api/stats")? == s
+        assert read<Stats>(board, "/api/stats?level=error&dataset=2")?.report.map({ move r => r.entries }) == .Some(2)
+        assert read<Stats>(board, "/api/stats?detail=totals")? == Stats { totals: s.totals, report: .None, complete: true }
+        assert refused(get(board, "/api/stats?detail=totals&level=error"))? == "400 bad_parameter"
+        assert upload(board, "/api/logs/upload", "2026-02-01T00:00:00Z ERROR new\n").status == 201
+        assert read<Stats>(board, "/api/stats")?.totals.entries == 9
+
+        let v = read<Services>(board, "/api/services?limit=1")?
+        assert v.more && v.services == [ServiceInfo { service: .Some("web"), entries: 4, errors: 3, warnings: 1, datasets: 2 }]
+        assert !read<Services>(board, "/api/services?dataset=2")?.more
+        let latest = read<ErrorGroups>(board, "/api/errors/groups?sort=latest&limit=1")?
+        assert latest.more && latest.groups[0].template == "new" && latest.groups[0].last == .Some("2026-02-01T00:00:00Z")
+        for t in ["/api/errors/groups?dataset=77", "/api/services?dataset=77", "/api/logs?dataset=77", "/api/stats?dataset=77", "/api/datasets/compare?old=1&new=77"] { assert refused(get(board, t))? == "404 no_dataset" }
+    }
+}
+
+test "reports are made, read, exported and deleted" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let r = call(board, Settings {}, http.TestReq.post("/api/reports").body_json("{\"name\":\"  night\\nshift \",\"datasets\":[1],\"level\":\"warn\"}"))
+        let info: ReportInfo = r.json<ReportInfo>()?
+        assert r.status == 201 && r.header("Location") == .Some("/api/reports/1") && info.name == "night shift" && info.entries == 3 && info.errors == 2 && info.source == "stored session 1; warn and above"
+        let saved = read<SavedAnalysis>(board, "/api/reports/1")?
+        assert saved.info == info && saved.analysis.report.entries == 3
+        assert call(board, Settings {}, http.TestReq.post("/api/reports").body_json("{\"name\":\"all\"}")).status == 201
+        let first = read<ReportList>(board, "/api/reports?limit=1")?
+        assert first.reports[0].id == 2 && first.next == .Some("2")
+        assert read<ReportList>(board, "/api/reports?limit=1&cursor=2")? == ReportList { reports: [info.clone()], next: .None }
+
+        let kinds: Vec<(str, str, str)> = [("json", "application/json", "\"entries\""), ("csv", "text/csv; charset=utf-8", "errors,entries,severity"), ("html", "text/html; charset=utf-8", "<!DOCTYPE html>"), ("text", "text/plain; charset=utf-8", "3 entries")]
+        for (format, content_type, part) in kinds {
+            let file = get(board, "/api/reports/1/export?format=$format")
+            assert file.status == 200 && file.content_type() == .Some(content_type) && file.body_text()?.contains(part)
+            assert (file.header("Content-Disposition") ?? "").starts_with("attachment; filename=\"logforge-report-1.")
+        }
+        assert call(board, Settings {}, http.TestReq.delete("/api/reports/1")).status == 204
+        assert refused(get(board, "/api/reports/1"))? == "404 no_report" && refused(get(board, "/api/reports/1/export"))? == "404 no_report" && refused(call(board, Settings {}, http.TestReq.delete("/api/reports/1")))? == "404 no_report"
+
+        for body in ["", "{", "[]", "{}", "{\"name\":5}", "{\"name\":\"\"}", "{\"name\":\"a\",\"extra\":1}", "{\"name\":\"${"x".repeat(201)}\"}"] { assert call(board, Settings {}, http.TestReq.post("/api/reports").body_json(body)).status == 422 }
+        for body in ["{\"name\":\"a\",\"top\":0}", "{\"name\":\"a\",\"top\":101}", "{\"name\":\"a\",\"from\":\"soon\"}", "{\"name\":\"a\",\"interval\":99999999999}"] { assert refused(call(board, Settings {}, http.TestReq.post("/api/reports").body_json(body)))? == "400 bad_parameter" }
+        assert read<ReportList>(board, "/api/reports")?.reports.len() == 1
+    }
+}
+
+test "datasets are listed, compared and deleted" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let list = read<DatasetList>(board, "/api/datasets?limit=1")?
+        assert list.datasets[0].id == 2 && list.datasets[0].name == "next.log" && list.datasets[0].redacted && list.datasets[0].state == "complete" && list.next == .Some("2")
+        assert read<DatasetList>(board, "/api/datasets?limit=1&cursor=2")?.next is .None
+        let d = read<DatasetDetail>(board, "/api/datasets/1")?
+        assert d.dataset.stored == 5 && d.dataset.errors == 2 && d.files.len() == 1 && d.files[0].path == "app.log" && d.files[0].bytes == APP.len().to_i64()
+        let c = read<logforge.engine.analyze.Comparison>(board, "/api/datasets/compare?old=1&new=2&top=5")?
+        assert c.entries == logforge.engine.analyze.Pair { before: 5, after: 3 } && c.new_group_count == 1
+        for t in ["/api/datasets/compare", "/api/datasets/compare?old=1", "/api/datasets/compare?old=1&new=2&top=0"] { assert get(board, t).status == 400 }
+
+        let r = call(board, Settings {}, http.TestReq.delete("/api/datasets/1"))
+        assert r.status == 200 && r.json<Deleted>()? == Deleted { entries: 5 }
+        assert refused(call(board, Settings {}, http.TestReq.delete("/api/datasets/1")))? == "404 no_dataset" && refused(get(board, "/api/datasets/1"))? == "404 no_dataset"
+        assert ids(read<EntryPage>(board, "/api/logs")?)? == [8, 7, 6]
+        // The one that receives watched entries has to stay while they come.
+        assert board.set_monitor(Monitor { watching: true, dataset: .Some(2), ..board.monitor() })
+        assert refused(call(board, Settings {}, http.TestReq.delete("/api/datasets/2")))? == "409 in_use"
+        assert read<Monitor>(board, "/api/monitor")?.dataset == .Some(2)
+    }
+}
+
+test "files are imported from the import folder and from nowhere else" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        std.sys.Fs.make_dir_all("/in/sub")?
+        std.sys.Fs.make_dir_all("/inside")?
+        std.sys.write_text("/in/a.log", APP)?
+        std.sys.write_text("/in/sub/b.log", NEXT)?
+        std.sys.write_text("/inside/secret.log", NEXT)?
+        std.sys.write_text("/secret.log", NEXT)?
+        std.sys.Fs.symlink("/secret.log", "/in/link.log")?
+        let on = Settings { import_dir: .Some("/in") }
+        let ask = http.TestReq.post("/api/datasets").body_json("{\"files\":[\"a.log\",\"sub/b.log\"],\"name\":\"both\"}")
+        assert refused(call(board, Settings {}, ask))? == "403 imports_off"
+        for name in ["", "/in/a.log", "/secret.log", "../secret.log", "sub/../../secret.log", "../inside/secret.log", "link.log", "sub", "missing.log", "a.log\\u0000"] {
+            assert refused(call(board, on, http.TestReq.post("/api/datasets").body_json("{\"files\":[\"$name\"]}")))? == "422 no_file"
+        }
+        assert refused(call(board, on, http.TestReq.post("/api/datasets").body_json("{\"files\":[]}")))? == "422 bad_body"
+        assert read<DatasetList>(board, "/api/datasets")?.datasets.is_empty()
+        let r = call(board, on, ask)
+        let a: ImportAnswer = r.json<ImportAnswer>()?
+        assert r.status == 201 && a.stored == 8 && a.files.len() == 2 && a.files[1].path == "/in/sub/b.log"
+        assert read<DatasetDetail>(board, "/api/datasets/1")?.dataset.name == "both"
+        assert call(board, on, ask).status == 200
+    }
+}
+
+test "exports come as files, in parts that can be joined" {
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let whole = get(board, "/api/logs/export?format=csv")
+        assert whole.status == 200 && whole.header("X-Next-Cursor") is .None && whole.content_type() == .Some("text/csv; charset=utf-8")
+        assert whole.body_text()?.lines().len() == 10 && whole.body_text()?.contains("'=1+1 slow")
+        let joined = ""
+        let cursor = ""
+        for _ in 0..5 {
+            let r = get(board, "/api/logs/export?format=csv&limit=3$cursor")
+            joined.push(r.body_text()?)
+            let .Some(next) = r.header("X-Next-Cursor") else { break }
+            cursor = "&cursor=$next"
+        }
+        assert joined == whole.body_text()?
+        assert get(board, "/api/logs/export?format=text&dataset=2&order=asc").body_text()? == NEXT
+        assert get(board, "/api/logs/export?q=memory").body_text()?.contains("\"message\":\"out of memory\"")
+        assert refused(get(board, "/api/logs/export?limit=50001"))? == "400 bad_parameter"
+    }
+}
+
+test "wrong parameters are refused with their names" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        for t in ["/api/logs?limit=0", "/api/logs?limit=1001", "/api/logs?cursor=x", "/api/logs?cursor=%C3%A9", "/api/logs?sort=entry&cursor=t1.1", "/api/logs?level=loud", "/api/logs?from=x", "/api/logs/search", "/api/logs/search?exclude=a", "/api/stats?top=0", "/api/services?limit=0", "/api/reports?cursor=-1", "/api/datasets?limit=5000"] {
+            assert refused(get(board, t))? == "400 bad_parameter"
+        }
+        for t in ["/api/logs/search?q=(&mode=regex", "/api/logs/search?q=a&any=%5B&mode=regex"] { assert refused(get(board, t))? == "400 bad_search" }
+        for t in ["/api/logs?limit=-1", "/api/logs?limit=1e3", "/api/logs?sort=up", "/api/logs?dataset=x", "/api/logs?group=1.5", "/api/logs?limit=1&limit=2", "/api/logs?level=%FF", "/api/logs?level=%zz", "/api/logs/search?q=a&mode=magic", "/api/stats?detail=some"] { assert get(board, t).status == 400 }
+        assert get(board, "/api/nothing").status == 404 && call(board, Settings {}, http.TestReq.delete("/api/logs")).status == 405
+        // No body where none belongs.
+        assert call(board, Settings {}, http.TestReq.get("/api/logs").body_text("x")).status == 413
+    }
+}
+
+/// Strange places, also at the very ends of what numbers can hold, lead nowhere but not to an end
+/// of the program.
+test "any cursor is survived"(seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { Lab } {
+        let board = Board.new()
+        defer board.release()
+        two_uploads(board)?
+        let numbers: Vec<str> = ["0", "1", "5", "8", "9", "9223372036854775807", "9223372036854775806", "1767348000000000000", "-1", "-9223372036854775808", "-9223372036854775807"]
+        let n = numbers.len()
+        let a = numbers[t.pick(n)].clone()
+        let b = numbers[t.pick(n)].clone()
+        for how in ["sort=time&order=desc", "sort=time&order=asc", "sort=entry&order=desc", "sort=entry&order=asc"] {
+            for c in ["t$a.$b", "u$a", "e$a"] {
+                for more in ["", "&level=error", "&from=2026-01-03"] {
+                    let r = get(board, "/api/logs?limit=3&$how&cursor=$c$more")
+                    assert r.status == 200 || r.status == 400
+                }
+            }
+        }
+    }
+}
+
+test "a database that fails gives an error and not an end" {
+    provide { Lab } {
+        // Nothing was prepared, so there is no table.
+        let board = Board.new()
+        defer board.release()
+        for t in ["/api/health", "/api/logs", "/api/logs/1", "/api/stats", "/api/errors", "/api/errors/groups", "/api/services", "/api/reports", "/api/reports/1", "/api/datasets", "/api/datasets/1"] {
+            let r = get(board, t)
+            assert r.status >= 500 && !r.body_text()?.contains("SELECT") && !r.body_text()?.contains("no such table")
+        }
+        assert upload(board, "/api/logs/upload", APP).status >= 500
+        assert get(board, "/api/monitor").status == 200 && get(board, "/api/openapi.json").status == 200
+    }
+}
