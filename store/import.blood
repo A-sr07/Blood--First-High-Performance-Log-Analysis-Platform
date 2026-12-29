@@ -101,7 +101,7 @@ pub fn write_batch(file: i64, mut recorder: Recorder, entries: u64) needs { sql.
     } catch { e => fail from_sql(e) }
 }
 
-priv fn write_counted(file: i64, mut recorder: Recorder, entries: u64) needs { sql.Db } fails { sql.Error } {
+fn write_counted(file: i64, mut recorder: Recorder, entries: u64) needs { sql.Db } fails { sql.Error } {
     let w = recorder.write(file)?
     count_written(file, entries, w)?
 }
@@ -211,6 +211,7 @@ priv fn drop_tail(e: Earlier) needs { sql.Db } fails { sql.Error } {
     if e.tail_id is .Some(from) {
         let _ = sql"UPDATE files SET stored = stored - (SELECT count(*) FROM records WHERE file_id = ${e.id} AND id >= $from), errors = errors - (SELECT count(*) FROM records WHERE file_id = ${e.id} AND id >= $from AND severity >= 6), warnings = warnings - (SELECT count(*) FROM records WHERE file_id = ${e.id} AND id >= $from AND severity = 5) WHERE id = ${e.id}".exec()?
         let _ = sql"DELETE FROM records WHERE file_id = ${e.id} AND id >= $from".exec()?
+        index_is_stale()?
     }
     let _ = sql"UPDATE files SET entries = entries - tail_entries, tail_entries = 0, tail_id = NULL WHERE id = ${e.id}".exec()?
 }

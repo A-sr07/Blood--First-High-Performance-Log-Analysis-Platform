@@ -47,7 +47,13 @@ priv fn index_step(last: i64, end: i64) -> u64 needs { sql.Db } fails { sql.Erro
 
 /// Removes the index. Searches still work, by reading every record.
 pub fn drop_index() needs { sql.Db } fails { StoreError } {
-    lift(try sql.exec_script("BEGIN; DROP TABLE IF EXISTS search; DELETE FROM settings WHERE name IN ('indexed_to', 'index_has_private_use'); COMMIT"))?
+    lift(try sql.exec_script("BEGIN; DROP TABLE IF EXISTS search; DELETE FROM settings WHERE name IN ('indexed_to', 'index_has_private_use', 'index_stale'); COMMIT"))?
+}
+
+/// Notes that the index still has words of deleted entries. They never appear in results, because
+/// the entries are gone, but they take space and remain in the file until [[compact]].
+fn index_is_stale() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO settings(name, value) SELECT ${"index_stale"}, 1 FROM settings WHERE name = ${"indexed_to"}".exec()?
 }
 
 /// Whether `words` occur in at most `limit` records.

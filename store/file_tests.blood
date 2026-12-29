@@ -1,0 +1,148 @@
+/// These tests use a real file, because a database in memory has no log, no locks and no damage.
+namespace logforge.store
+
+/// A folder with a database that holds two entries.
+priv fn new_database(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError, std.sys.IoError, sql.Error } {
+    let path = std.path.join(dir, "data/logforge.db")
+    assert create(path)? && !create(path)?
+    let log = std.path.join(dir, "a.log")
+    std.sys.write_text(log, "INFO one\nERROR two\n")?
+    provide { sql.sqlite.Open(path, trusted: false) } {
+        prepare()?
+        assert load(log, options())?.stored == 2
+    }
+    path
+}
+
+priv fn stored_at(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { StoreError, sql.Error } {
+    provide { sql.sqlite.Open(path, trusted: false) } {
+        prepare()?
+        stored()?
+    }
+}
+
+test "entries survive closing the file, which only its owner can read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = new_database(dir.path())?
+        assert stored_at(path)? == "1:INFO one|2:ERROR two"
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat(std.path.parent(path) ?? "")?.mode & 0o777 == 0o700
+        provide { sql.sqlite.Open(path, trusted: false) } {
+            prepare()?
+            assert load(dir.join("a.log")?, options())?.files[0].outcome is .Known
+            assert info()?.bytes > 0 && check(go)?.is_empty()
+        }
+    }
+}
+
+test "a backup can be made while the database is open and put back later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = new_database(dir.path())?
+        let copy = dir.join("copy.db")?
+        provide { sql.sqlite.Open(path, trusted: false) } {
+            assert backup(path, copy, go)?
+            assert !std.sys.Fs.exists("$copy.logforge-partial")? && std.sys.Fs.stat(copy)?.mode & 0o777 == 0o600
+            let again = try { backup(path, copy, go)? } catch { _ => false }
+            assert !again
+            let _ = delete_session(1, go)?
+            assert stored()? == ""
+            // While it is open here, it cannot be replaced.
+            let busy = try { restore(copy, path, true, go)? is .None } catch { _ => true }
+            assert busy && stored()? == ""
+        }
+        let refused = try { restore(copy, path, false, go)? is .None } catch { _ => true }
+        assert refused
+        let kept = restore(copy, path, true, go)?
+        assert kept == .Some("$path.before-restore") && stored_at(path)? == "1:INFO one|2:ERROR two"
+        assert stored_at(kept ?? "")? == ""
+        assert restore(copy, dir.join("new/other.db")?, false, go)? is .None
+        assert stored_at(dir.join("new/other.db")?)? == "1:INFO one|2:ERROR two"
+        // A backup that was stopped leaves nothing behind.
+        provide { sql.sqlite.Open(path, trusted: true) } { assert !backup(path, dir.join("half.db")?, { _ => false })? }
+        assert !std.sys.Fs.exists(dir.join("half.db")?)? && !std.sys.Fs.exists(dir.join("half.db.logforge-partial")?)?
+    }
+}
+
+test "a backup includes what is still in the log" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = new_database(dir.path())?
+        let copy = dir.join("copy.db")?
+        provide { sql.sqlite.Open(path, trusted: false) } {
+            let again = options()
+            again.again = true
+            assert load(dir.join("a.log")?, again)?.stored == 2
+            assert std.sys.Fs.stat("$path-wal")?.len > 0
+            assert copy_open(path, copy, go)?
+        }
+        assert std.sys.Fs.stat("$copy-wal")?.len > 0
+        verify(copy)?
+        assert !std.sys.Fs.exists("$copy-wal")? && stored_at(copy)? == "1:INFO one|2:ERROR two|1:INFO one|2:ERROR two"
+    }
+}
+
+test "compacting removes deleted text from the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = new_database(dir.path())?
+        let log = dir.join("b.log")?
+        let text = ""
+        for i in 0..3_000 { text.push("INFO zebra$i passes by\n") }
+        std.sys.write_text(log, text)?
+        provide { sql.sqlite.Open(path, trusted: false) } {
+            prepare()?
+            let _ = load(log, options())?
+            let _ = build_index(go)?
+            let before = info()?.bytes
+            assert delete_session(2, go)? == 3_000
+            assert !compact({ _ => false })? && compact(go)?
+            assert check(go)?.is_empty()
+            let after = info()?
+            assert after.bytes < before && after.free_bytes == 0 && after.indexed == .Some(2)
+            assert found(Selection { index: .Always, spec: logforge.engine.filter.FilterSpec { text: logforge.engine.search.SearchSpec { all: [logforge.engine.search.Term { text: "two", kind: .Word }] } } })?.len() == 1
+        }
+        assert stored_at(path)? == "1:INFO one|2:ERROR two"
+        let bytes = std.sys.Fs.read(path)?
+        assert std.bytes.find(bytes, 0, bytes.len(), b"zebra") == bytes.len()
+        assert std.bytes.find(bytes, 0, bytes.len(), b"ERROR two") < bytes.len()
+    }
+}
+
+test "damage is noticed, whatever the damaged byte is" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = new_database(dir.path())?
+        let bytes = std.sys.Fs.read(path)?
+        match t.pick(3) {
+            0 => bytes.truncate(1 + t.pick(bytes.len() - 1))
+            1 => { for _ in 0..1 + t.pick(40) { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() } }
+            _ => {
+                let page = t.pick(bytes.len() / 4_096) * 4_096
+                for i in 0..4_096 { bytes[page + i] = 0 }
+            }
+        }
+        std.sys.Fs.write(path, bytes)?
+        // It may still work, when only text changed, but it must not trap.
+        let sound = try {
+            provide { sql.sqlite.Open(path, trusted: t.pick(2) == 0) } {
+                prepare()?
+                let _ = found(Selection {})?
+                let _ = load(dir.join("a.log")?, options())?
+                check(go)?.is_empty()
+            }
+        } catch { _ => false }
+        // Restoring a damaged file must not replace anything.
+        if !sound {
+            let good = new_database(dir.join("good")?)?
+            let _ = try { restore(path, good, true, go)?.map({ move s => s.len() }) ?? 0 } catch { _ => 0 }
+            assert stored_at(good)?.contains("INFO one") || std.sys.Fs.exists("$good.before-restore")?
+        }
+    }
+}

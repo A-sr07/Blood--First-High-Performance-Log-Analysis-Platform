@@ -1,0 +1,153 @@
+namespace logforge.store
+
+priv const DAYS: str = """
+    2026-01-01T00:00:00Z ERROR [api] user 1 failed
+    2026-01-02T00:00:00Z ERROR [api] user 2 failed
+    2026-01-03T00:00:00Z WARN [web] slow
+    INFO undated
+
+    """
+
+priv fn two_sessions() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError, std.sys.IoError } {
+    prepare()?
+    std.sys.write_text("a.log", DAYS)?
+    std.sys.write_text("b.log", "2026-01-04T00:00:00Z ERROR [db] disk full\n2026-01-04T00:00:01Z ERROR [api] user 3 failed\n")?
+    let _ = load("a.log", options())?
+    let _ = load("b.log", options())?
+}
+
+priv fn go(_p: logforge.ingest.Progress) -> bool { true }
+
+priv fn analyzed(sel: Selection) -> logforge.ingest.Analysis needs { sql.Db, std.sys.Clock } fails { StoreError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule } {
+    let (a, _) = analyze_stored(sel, logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([1; 16]) }, { _ => true })?
+    a
+}
+
+test "sessions, their files and error groups are listed" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        assert sessions(10)?.is_empty() && error_groups([], .None, .None, 10)?.is_empty()
+        two_sessions()?
+        let all = sessions(10)?
+        assert all.len() == 2 && all[0].id == 2 && all[1].stored == 4 && all[1].errors == 2 && all[1].warnings == 1 && all[1].files == 1
+        assert sessions(1)?.len() == 1
+        assert session_files(1)?[0].path == "a.log" && session_files(1)?[0].stored == 4
+        assert (try session_files(9)) is .Err(.Refused(_))
+        let groups = error_groups([], .None, .None, 10)?
+        assert groups.len() == 2 && groups[0].template == "user <n> failed" && groups[0].errors == 3 && groups[0].sessions == 2 && groups[0].first_session == 1
+        assert groups[1].category == "storage"
+        assert error_groups([1], .None, .None, 10)?.len() == 1
+        assert error_groups([], .Some(std.time.Timestamp { ns: 1_767_484_800_000_000_000 }), .None, 10)?[0].errors == 1
+    }
+}
+
+test "a report over the history equals the report over the files" {
+    provide { Desk, sql.sqlite.Memory } {
+        two_sessions()?
+        let options = logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([1; 16]) }
+        let files = logforge.ingest.analyze_files(["a.log", "b.log"], logforge.engine.parse.ParseOptions {}, everything(), move options)?
+        let stored = analyzed(Selection {})?
+        assert stored.report == files.report
+        assert stored.files.len() == 2 && stored.files[0].entries == 4 && stored.input.entries == 6
+        assert analyzed(Selection { sessions: [2] })?.report.entries == 2
+        let id = save_report("weekly", "all sessions", stored)?
+        assert saved_reports(5)?[0].name == "weekly" && saved_reports(5)?[0].errors == 4
+        assert load_report(id)? == stored
+        delete_report(id)?
+        assert (try load_report(id)) is .Err(.Refused(_)) && (try delete_report(id)) is .Err(.Refused(_))
+    }
+}
+
+test "watching goes on where it stopped" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let session = begin_session("watch", "a.log", "", false)?
+        let file = add_file(session, "a.log")?
+        assert monitor_position("a.log")? is .None
+        let at = logforge.ingest.TailPosition { file: "1:2:3", offset: 10, line: 2, before: "ab" }
+        let recorder = Recorder.new()?
+        for rec in logforge.engine.parse.parse_all("ERROR x\n", logforge.engine.parse.ParseOptions {}) { recorder.add(rec) }
+        write_watched(session, file, "a.log", mut recorder, 1, .Some(at.clone()))?
+        assert monitor_position("a.log")? == .Some(at.clone())
+        at.offset = 20
+        write_watched(session, file, "a.log", mut recorder, 0, .Some(at.clone()))?
+        assert monitor_position("a.log")? == .Some(at.clone())
+        end_session(session, "complete")?
+        assert sessions(1)?[0].stored == 1
+        // Deleting the history does not make a later watch repeat everything.
+        let _ = delete_session(session, { _ => true })?
+        assert monitor_position("a.log")? == .Some(at.clone())
+    }
+}
+
+test "deleting a session removes what only it used" {
+    provide { Desk, sql.sqlite.Memory } {
+        two_sessions()?
+        let _ = build_index(go)?
+        assert delete_session(1, go)? == 4
+        assert (try delete_session(1, go)) is .Err(.Refused(_))
+        assert stored()?.contains("disk full") && !stored()?.contains("slow")
+        assert sql"SELECT count(*) FROM services".scalar<i64>()? == 2 && sql"SELECT count(*) FROM error_groups".scalar<i64>()? == 2
+        assert check(go)?.is_empty()
+        // The next import may use services that were removed in the meantime.
+        assert load("a.log", options())?.stored == 4
+        assert check(go)?.is_empty()
+    }
+}
+
+test "a recorder notices that its services were removed" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let recorder = Recorder.new()?
+        let records = logforge.engine.parse.parse_all("ERROR [api] x\n", logforge.engine.parse.ParseOptions {})
+        let first = begin_session("watch", "a", "", false)?
+        insert_one(add_file(first, "a")?, mut recorder, records[0])?
+        let _ = delete_session(first, go)?
+        let second = begin_session("watch", "b", "", false)?
+        insert_one(add_file(second, "b")?, mut recorder, records[0])?
+        assert check(go)?.is_empty() && sql"SELECT count(*) FROM services".scalar<i64>()? == 1
+    }
+}
+
+test "retention deletes only what the rule does not keep" {
+    provide { Desk, sql.sqlite.Memory } {
+        two_sessions()?
+        assert retention()? == Retention {} && count_expired(Retention {})? == 0 && prune(Retention {}, go)? == 0
+        let rule = Retention { days: .None, entries: .Some(5) }
+        assert count_expired(rule)? == 1 && prune(rule, go)? == 1 && count_expired(rule)? == 0
+        assert !stored()?.contains("user 1") && check(go)?.is_empty()
+        // Pruned files are still known.
+        assert load("a.log", options())?.files[0].outcome is .Known
+        set_retention(rule)?
+        assert retention()? == rule && info()?.keep_entries == .Some(5)
+        assert (try prune(Retention { days: .Some(0), entries: .None }, go)) is .Err(.Refused(_))
+    }
+    // The clock says 2026-01-03T12:00:00Z, so one day keeps the undated entry of a new session.
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, sql.sqlite.Memory } {
+        two_sessions()?
+        let _ = sql"UPDATE sessions SET started_ns = ${now_ns()}".exec()?
+        let old = now_ns() - 400 * DAY
+        let _ = sql"UPDATE records SET time_ns = $old WHERE line = 1".exec()?
+        let _ = sql"UPDATE records SET time_ns = ${now_ns()} WHERE line = 2".exec()?
+        assert prune(Retention { days: .Some(365), entries: .None }, go)? >= 2
+        let _ = sql"UPDATE sessions SET started_ns = $old".exec()?
+        let _ = prune(Retention { days: .Some(365), entries: .None }, go)?
+        assert !stored()?.contains("undated") && check(go)?.is_empty()
+    }
+}
+
+test "info and check describe the database" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        assert info()?.entries == 0 && check(go)?.is_empty()
+        two_sessions()?
+        let i = info()?
+        assert i.entries == 6 && i.sessions == 2 && i.services == 3 && i.oldest_ns == .Some(1_767_225_600_000_000_000) && i.indexed is .None
+        let _ = build_index(go)?
+        assert info()?.indexed == .Some(6)
+        let _ = sql"UPDATE files SET stored = 9 WHERE id = 1".exec()?
+        assert check(go)? == ["the counts of 1 files are wrong"]
+        let _ = sql"UPDATE records SET layout = x'ff00ff' WHERE id = 1".exec()?
+        assert check(go)?.len() == 2
+    }
+}

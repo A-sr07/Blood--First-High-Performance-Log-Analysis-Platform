@@ -1,0 +1,168 @@
+/// What was stored when, and reports over it.
+namespace logforge.store
+
+/// One import, or one time of watching.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct SessionInfo {
+    pub id: i64
+    /// `import` or `watch`.
+    pub kind: str
+    pub name: str
+    /// `complete`, `interrupted`, `failed` when a file could not be read, or `running`. A session
+    /// that is still `running` although nothing runs was ended by a crash; what it stored is whole.
+    pub state: str
+    pub started_ns: i64
+    pub finished_ns: Option<i64>
+    /// How entries were read and chosen.
+    pub options: str
+    /// 1 when secrets were hidden.
+    pub redacted: i64
+    pub files: i64
+    /// Entries read, and those that are stored now.
+    pub entries: i64
+    pub stored: i64
+    pub errors: i64
+    pub warnings: i64
+}
+
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct SessionFile {
+    pub path: str
+    pub bytes: i64
+    pub entries: i64
+    pub stored: i64
+    pub errors: i64
+    pub warnings: i64
+    /// The session with the part before this one, when the file had grown.
+    pub continues_session: Option<i64>
+    pub error: Option<str>
+}
+
+/// The newest sessions, newest first.
+pub fn sessions(limit: u64) -> Vec<SessionInfo> needs { sql.Db } fails { StoreError } {
+    lift(try sql"SELECT s.id, s.kind, s.name, s.state, s.started_ns, s.finished_ns, s.options, s.redacted, count(f.id) AS files, coalesce(sum(f.entries), 0) AS entries, coalesce(sum(f.stored), 0) AS stored, coalesce(sum(f.errors), 0) AS errors, coalesce(sum(f.warnings), 0) AS warnings FROM sessions s LEFT JOIN files f ON f.session_id = s.id GROUP BY s.id ORDER BY s.id DESC LIMIT ${capped(limit)}".query_as<SessionInfo>())?
+}
+
+priv fn capped(n: u64) -> i64 { std.num.min(n, 1_000_000_000).to_i64() }
+
+pub fn session_files(id: i64) -> Vec<SessionFile> needs { sql.Db } fails { StoreError } {
+    must_exist(id)?
+    lift(try sql"SELECT f.path, f.bytes, f.entries, f.stored, f.errors, f.warnings, p.session_id AS continues_session, f.error FROM files f LEFT JOIN files p ON p.id = f.continues WHERE f.session_id = $id ORDER BY f.id".query_as<SessionFile>())?
+}
+
+fn must_exist(session: i64) needs { sql.Db } fails { StoreError } {
+    if lift(try sql"SELECT count(*) FROM sessions WHERE id = $session".scalar<i64>())? == 0 {
+        fail StoreError.Refused { reason: "there is no session $session; logforge sessions lists them" }
+    }
+}
+
+/// Errors with the same message template.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct StoredGroup {
+    pub template: str
+    pub category: str
+    pub errors: i64
+    pub sessions: i64
+    pub first_ns: Option<i64>
+    pub last_ns: Option<i64>
+    pub first_session: i64
+}
+
+/// Error groups of the given sessions, or of all when there are none, with the most errors first.
+/// They were formed when the entries were stored, so this does not read any message again.
+pub fn error_groups(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>, limit: u64) -> Vec<StoredGroup> needs { sql.Db } fails { StoreError } {
+    let where = sql"r.severity >= ${logforge.engine.Severity.Error.rank().to_i64()} AND r.group_id IS NOT NULL"
+    if !ids.is_empty() {
+        for id in ids { must_exist(id)? }
+        where = sql"$where AND f.session_id IN ${sql.list(ids)}"
+    }
+    if from is .Some(t) { where = sql"$where AND r.time_ns >= ${t.ns}" }
+    if to is .Some(t) { where = sql"$where AND r.time_ns <= ${t.ns}" }
+    lift(try sql"SELECT g.template, g.category, x.errors, x.sessions, x.first_ns, x.last_ns, x.first_session FROM (SELECT r.group_id AS gid, count(*) AS errors, count(DISTINCT f.session_id) AS sessions, min(r.time_ns) AS first_ns, max(r.time_ns) AS last_ns, min(f.session_id) AS first_session FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.group_id) x JOIN error_groups g ON g.id = x.gid ORDER BY x.errors DESC, g.template LIMIT ${capped(limit)}".query_as<StoredGroup>())?
+}
+
+/// Analyses stored entries just as [[logforge.ingest.analyze]] does with files.
+pub fn analyze_stored(sel: Selection, options: logforge.engine.analyze.AnalyzeOptions, tick: logforge.ingest.Progress -> bool) -> (logforge.ingest.Analysis, logforge.engine.analyze.Analyzer) needs { sql.Db, std.sys.Clock } fails { StoreError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule } {
+    let start = std.sys.Clock.now()
+    let analyzer = logforge.engine.analyze.Analyzer.new(options.clone())?
+    let done = scan(sel, { rec =>
+        analyzer.add(rec)
+        true
+    }, tick)?
+    let files: Vec<logforge.ingest.FileOutcome> = []
+    let places = std.Map.new<str, u64>()
+    for f in done.files {
+        // The parts of a file that grew count as one file.
+        if places.lookup(f.path) is .Some(i) {
+            files[i].entries += f.stored.to_u64()
+        } else {
+            places.insert(f.path.clone(), files.len())
+            files.push(logforge.ingest.FileOutcome { path: f.path.clone(), info: .None, entries: f.stored.to_u64(), error: .None })
+        }
+    }
+    let analysis = logforge.ingest.Analysis {
+        files: move files
+        failed_files: 0
+        workers: 1
+        interrupted: done.stopped
+        input: logforge.engine.parse.ParseStats { entries: done.records, bytes: done.bytes }
+        elapsed_ms: (std.sys.Clock.now() - start) / 1_000_000
+        report: analyzer.report()
+    }
+    (move analysis, move analyzer)
+}
+
+/// A saved report, without its content.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct SavedReport {
+    pub id: i64
+    pub name: str
+    pub created_ns: i64
+    /// What was analysed.
+    pub source: str
+    pub entries: i64
+    pub errors: i64
+}
+
+pub fn save_report(name: str, source: str, a: logforge.ingest.Analysis) -> i64 needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    let body = std.json.encode(a)
+    lift(try sql"INSERT INTO reports(name, created_ns, source, entries, errors, body) VALUES($name, ${now_ns()}, $source, ${a.report.entries.to_i64()}, ${a.report.errors.to_i64()}, $body) RETURNING id".returning_one<Id>())?.id
+}
+
+pub fn saved_reports(limit: u64) -> Vec<SavedReport> needs { sql.Db } fails { StoreError } {
+    lift(try sql"SELECT id, name, created_ns, source, entries, errors FROM reports ORDER BY id DESC LIMIT ${capped(limit)}".query_as<SavedReport>())?
+}
+
+pub fn load_report(id: i64) -> logforge.ingest.Analysis needs { sql.Db } fails { StoreError } {
+    let .Some(body) = lift(try sql"SELECT body FROM reports WHERE id = $id".scalar_opt<str>())? else { fail StoreError.Refused { reason: "there is no report $id; logforge reports lists them" } }
+    try { std.json.decode<logforge.ingest.Analysis>(body)? } catch { _ => fail StoreError.Damaged }
+}
+
+pub fn delete_report(id: i64) needs { sql.Db } fails { StoreError } {
+    if lift(try sql"DELETE FROM reports WHERE id = $id".exec())? == 0 { fail StoreError.Refused { reason: "there is no report $id; logforge reports lists them" } }
+}
+
+@derive(sql.Row)
+priv struct MonitorRow { file: str, position: i64, line: i64, before: str }
+
+/// Where watching a file stopped last time.
+pub fn monitor_position(path: str) -> Option<logforge.ingest.TailPosition> needs { sql.Db } fails { StoreError } {
+    let rows = lift(try sql"SELECT file, position, line, before FROM monitors WHERE path = $path".query_as<MonitorRow>())?
+    for m in rows { return .Some(logforge.ingest.TailPosition { file: m.file.clone(), offset: m.position.to_u64(), line: m.line.to_u64(), before: m.before.clone() }) }
+    .None
+}
+
+/// Writes entries of a watched file together with how far it was read, so that after a restart no
+/// entry is missing or stored twice.
+pub fn write_watched(session: i64, file: i64, path: str, mut recorder: Recorder, entries: u64, position: Option<logforge.ingest.TailPosition>) needs { sql.Db, std.sys.Clock } fails { StoreError } {
+    try {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                write_counted(file, mut recorder, entries)?
+                if position is .Some(p) {
+                    let _ = sql"INSERT INTO monitors(path, session_id, file, position, line, before, updated_ns) VALUES($path, $session, ${p.file}, ${p.offset.to_i64()}, ${p.line.to_i64()}, ${p.before}, ${now_ns()}) ON CONFLICT(path) DO UPDATE SET session_id = excluded.session_id, file = excluded.file, position = excluded.position, line = excluded.line, before = excluded.before, updated_ns = excluded.updated_ns".exec()?
+                }
+            }
+        }?
+    } catch { e => fail from_sql(e) }
+}

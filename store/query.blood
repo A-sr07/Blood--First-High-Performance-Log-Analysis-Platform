@@ -24,6 +24,8 @@ pub enum IndexUse {
 pub struct Scanned {
     /// Records read from the database and checked by the engine.
     pub records: u64
+    /// The size of their original text.
+    pub bytes: u64
     /// Stopped on request.
     pub stopped: bool
     /// Sources that were searched, with the number of their stored entries.
@@ -55,9 +57,7 @@ priv const MAX_NAMED: u64 = 5_000
 
 /// The files that belong to the selection.
 pub fn select_files(sel: Selection) -> Vec<StoredFile> needs { sql.Db } fails { StoreError } {
-    for id in sel.sessions {
-        if lift(try sql"SELECT count(*) FROM sessions WHERE id = $id".scalar<i64>())? == 0 { fail StoreError.Refused { reason: "there is no session $id; logforge sessions lists them" } }
-    }
+    for id in sel.sessions { must_exist(id)? }
     let all = lift(try sql"SELECT id, session_id, path, stored FROM files ORDER BY id".query_as<StoredFile>())?
     let out: Vec<StoredFile> = []
     for f in move all {
@@ -136,7 +136,7 @@ priv fn bounds(sel: Selection, files: Vec<StoredFile>) -> (i64, i64) needs { sql
 pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logforge.ingest.Progress -> bool) -> Scanned needs { sql.Db } fails { StoreError, logforge.engine.search.BadTerm } {
     let filter = sel.spec.compile()?
     let files = select_files(sel)?
-    let out = Scanned { records: 0, stopped: false, files: move files }
+    let out = Scanned { records: 0, bytes: 0, stopped: false, files: move files }
     let place = std.Map.new<i64, u64>()
     for i in 0..out.files.len() { place.insert(out.files[i].id, i) }
     let .Some(parts) = lift(try conditions(sel, out.files))? else { return out }
@@ -161,6 +161,7 @@ pub fn scan(sel: Selection, each: logforge.engine.LogRecord -> bool, tick: logfo
         for r in page {
             let .Some(i) = place.lookup(r.file_id) else { continue }
             out.records += 1
+            out.bytes += r.raw.len()
             if !decode_layout(mut rec, r.raw, r.decoded, r.layout) { fail StoreError.Damaged }
             if rec.source != out.files[i].path { rec.source = out.files[i].path.clone() }
             rec.line = r.line.to_u64()
