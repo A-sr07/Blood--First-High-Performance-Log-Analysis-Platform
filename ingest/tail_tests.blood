@@ -180,3 +180,30 @@ test "following continues after a restart, unless the file was replaced or writt
         assert anew == "2:other 3:lines 4:here 5:now [rotated]"
     }
 }
+
+test "following continues in a longer copy of the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logforge-tail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.log")?
+        for (lines, expected) in [(3u64, "1:new 0 [rotated]"), (100u64, "101:new 0")] {
+            let text: str = ""
+            for i in 0..lines { text.push("old $i\n") }
+            std.sys.write_text(path, text)?
+            let first = follow(path, .End)
+            let _ = look(mut first, 0)
+            let position = first.position()
+            Tail.close(move first)
+            let .Some(p) = position else { fail std.NotFound {} }
+            // Three short lines could also begin another file.
+            if lines < 10 { text.clear() }
+            text.push("new 0\nnew 1\n")
+            std.sys.write_text(dir.join("copy")?, text)?
+            std.sys.Fs.rename(dir.join("copy")?, path)?
+            let second = follow(path, .At(p.clone()))
+            let after = look(mut second, 0)
+            Tail.close(move second)
+            assert after == expected
+        }
+    }
+}

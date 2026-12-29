@@ -18,7 +18,7 @@ pub enum TailStart {
 /// A place in a file, for continuing after a restart.
 @derive(Eq, Show)
 pub struct TailPosition {
-    /// Identifies the file, whatever its name.
+    /// Identifies the file, whatever its name. Only used when the offset is small.
     pub file: str
     pub offset: u64
     pub line: u64
@@ -111,7 +111,10 @@ pub fn Tail.position(t: Tail) -> Option<TailPosition> needs { std.sys.Fs } {
 
 /// Continues at an earlier position if the file still has what was before it.
 priv fn Tail.resume(mut t: Tail, fd: std.os.Fd, id: FileId, p: TailPosition) -> bool needs { std.sys.Fs } {
-    if id_text(id) != p.file || mark(fd, p.offset) != .Some(p.before.clone()) { return false }
+    // Tools such as rsync put a longer copy in the place of a file. Short beginnings could be the
+    // same in different files, so those must also be the same file.
+    let same_file = id_text(id) == p.file || p.offset >= MARK_BYTES
+    if !same_file || mark(fd, p.offset) != .Some(p.before.clone()) { return false }
     if p.offset == 0 { return true }
     let head = std.bytes.Bytes.new()
     if (std.sys.Fs.read_at(fd, 0, WINDOW, mut head) ?? 0) == 0 { return false }
