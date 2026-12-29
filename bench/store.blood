@@ -1,0 +1,174 @@
+/// Measures the database: how fast entries go in, and how fast they are found again.
+namespace logforge.bench
+
+/// Makes a new database at `path`.
+priv fn fresh(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, logforge.store.StoreError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let _ = logforge.store.create(path)?
+    logforge.store.make_ready(path, false)?
+}
+
+/// Indexes to measure. The database has the first two, and the others were considered.
+priv const INDEXES: [(str, str); 6] = [
+    ("file", "CREATE INDEX IF NOT EXISTS records_file ON records(file_id)")
+    ("time", "CREATE INDEX IF NOT EXISTS records_time ON records(time_ns)")
+    ("severity", "CREATE INDEX x_severity ON records(severity)")
+    ("service", "CREATE INDEX x_service ON records(service_id)")
+    ("group", "CREATE INDEX x_group ON records(group_id)")
+    ("request", "CREATE INDEX x_request ON records(request_id)")
+]
+
+/// Gives the table of entries exactly these indexes. `None` leaves it as it is.
+priv fn use_indexes(names: Option<str>) needs { sql.Db } fails { Unknown, sql.Error } {
+    let Some(list) = names else { return }
+    let wanted: Vec<str> = []
+    for w in list.split(",") { if !w.is_empty() { wanted.push(w.clone()) } }
+    for w in wanted {
+        let known = false
+        for (name, _) in INDEXES { known = known || name == w }
+        if !known { fail Unknown { word: w.clone() } }
+    }
+    sql.exec_script("DROP INDEX records_file; DROP INDEX records_time")?
+    for (name, create) in INDEXES { if wanted.contains(name) { sql.exec_script(create)? } }
+}
+
+/// `--batch 1` writes each entry by itself, and 0 imports as `logforge import` does.
+priv fn measure_insert(db: str, file: str, batch: u64, entries: u64, indexes: Option<str>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, logforge.ingest.FileError, logforge.store.StoreError, sql.Error, Unknown, logforge.engine.redact.BadPattern } {
+    fresh(db)?
+    let parse = logforge.engine.parse.ParseOptions { redact: .Some(logforge.engine.redact.Redactor.compile([])?) }
+    let ns: u64 = 0
+    let n: u64 = 0
+    provide { sql.sqlite.Open(db, trusted: true) } {
+        use_indexes(indexes)?
+        if batch == 0 {
+            let start = std.sys.Clock.now()
+            n = logforge.store.import_files([file.clone()], .All([]), logforge.store.ImportOptions { name: "bench", parse: move parse, choices: "" }, { _ => true })?.stored
+            ns = std.sys.Clock.now() - start
+        } else {
+            // Parsed before the clock starts, so that only storing is measured.
+            let records: Vec<logforge.engine.LogRecord> = []
+            let parser = logforge.engine.parse.Parser.new(move parse)
+            let source = logforge.ingest.Source.open(file, mut parser, logforge.engine.timestamp.Context {})?
+            defer logforge.ingest.Source.close(move source)
+            let rec = logforge.engine.LogRecord.new()
+            while records.len() < entries {
+                let got = source.read(mut parser)?
+                while records.len() < entries && parser.next(mut rec) { records.push(rec.clone()) }
+                if got == 0 { break }
+            }
+            let session = logforge.store.begin_session("import", "bench", "", true)?
+            let id = logforge.store.add_file(session, file)?
+            let recorder = logforge.store.Recorder.new()?
+            let start = std.sys.Clock.now()
+            for r in records {
+                recorder.add(r)
+                if recorder.waiting().0 == batch { logforge.store.write_batch(id, mut recorder, batch)? }
+            }
+            logforge.store.write_batch(id, mut recorder, recorder.waiting().0)?
+            ns = std.sys.Clock.now() - start
+            n = records.len()
+        }
+    }
+    let ms = std.num.max(ns / 1_000_000, 1)
+    "insert: batch $batch, indexes ${indexes ?? "as in LogForge"}: $n entries, $ms ms, ${n * 1_000 / ms} entries/s, ${std.sys.Fs.stat(db)?.len / 1_000_000} MB, peak memory ${peak_memory()}\n"
+}
+
+/// The shortest of three times, in tenths of a millisecond, after a first run that is not counted.
+priv fn best(run: () -> () fails E) -> u64 needs { std.sys.Clock } fails E {
+    run()?
+    let least = std.u64.MAX
+    for _ in 0..3 {
+        let start = std.sys.Clock.now()
+        run()?
+        least = std.num.min(least, std.sys.Clock.now() - start)
+    }
+    least / 100_000
+}
+
+priv fn tenths(n: u64) -> str { "${n / 10}.${n % 10} ms" }
+
+/// Times one lookup by each column, without and with an index. Leaves the database as it was.
+priv fn measure_lookups(db: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
+    provide { sql.sqlite.Open(db, trusted: true) } {
+        let start = sql"SELECT min(time_ns) FROM records".scalar<i64>()?
+        let hour: i64 = 3_600_000_000_000
+        let file = sql"SELECT min(id) FROM files".scalar<i64>()?
+        let request = sql"SELECT request_id FROM records WHERE request_id IS NOT NULL LIMIT 1 OFFSET 5000".scalar<str>()?
+        let lookups: Vec<(str, str, str)> = [
+            ("file", "file_id", "= $file")
+            ("time", "time_ns", "BETWEEN ${start + 10 * hour} AND ${start + 11 * hour}")
+            ("severity", "severity", ">= 6")
+            ("severity", "severity", "= 7")
+            ("service", "service_id", "= 1")
+            ("group", "group_id", "= 1")
+            ("request", "request_id", "= '$request'")
+        ]
+        for (name, column, condition) in lookups {
+            let made = false
+            let count: i64 = 0
+            // `+` keeps SQLite from using an index. The sum has to read the entries themselves.
+            let without = best({ => count = sql.scalar<i64>("SELECT count(*) + 0 * sum(line) FROM records WHERE +$column $condition", [])? })?
+            let begin = std.sys.Clock.now()
+            for (n, create) in INDEXES {
+                if n == name && name != "file" && name != "time" {
+                    sql.exec_script(create)?
+                    made = true
+                }
+            }
+            let building = std.sys.Clock.now() - begin
+            let with = best({ => count = sql.scalar<i64>("SELECT count(*) + 0 * sum(line) FROM records WHERE $column $condition", [])? })?
+            if made { sql.exec_script("DROP INDEX x_$name")? }
+            std.sys.Stdio.write_out("lookup: $column $condition: $count entries, ${tenths(without)} without an index, ${tenths(with)} with one")?
+            std.sys.Stdio.write_out(if made { ", which took ${building / 1_000_000} ms to build\n" } else { "\n" })?
+        }
+    }
+}
+
+priv fn containing(text: str) -> logforge.engine.search.SearchSpec {
+    let term = logforge.engine.search.Term { text: text.clone(), kind: .Contains, case_sensitive: false }
+    logforge.engine.search.SearchSpec { all: [move term] }
+}
+
+/// Times searches as the program runs them.
+priv fn measure_searches(db: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error, logforge.store.StoreError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule } {
+    provide { sql.sqlite.Open(db, trusted: true) } {
+        let start = sql"SELECT min(time_ns) FROM records".scalar<i64>()?
+        let request = sql"SELECT request_id FROM records WHERE request_id IS NOT NULL LIMIT 1 OFFSET 5000".scalar<str>()?
+        let first = sql"SELECT min(id) FROM sessions".scalar<i64>()?
+        let hour: i64 = 3_600_000_000_000
+        let from = std.time.Timestamp { ns: start + 10 * hour }
+        let to = std.time.Timestamp { ns: start + 11 * hour }
+        let searches: Vec<(str, Vec<i64>, logforge.engine.filter.FilterSpec)> = [
+            ("every entry", [], logforge.engine.filter.FilterSpec {})
+            ("the first session", [first], logforge.engine.filter.FilterSpec {})
+            ("ERROR and above", [], logforge.engine.filter.FilterSpec { min_severity: .Some(.Error) })
+            ("one hour", [], logforge.engine.filter.FilterSpec { from: .Some(from), to: .Some(to) })
+            ("errors of one service in one hour", [], logforge.engine.filter.FilterSpec { min_severity: .Some(.Error), services: ["billing"], from: .Some(from), to: .Some(to) })
+            ("one request ID", [], logforge.engine.filter.FilterSpec { request_id: .Some(request.clone()) })
+            ("text \"timed out\"", [], logforge.engine.filter.FilterSpec { text: containing("timed out") })
+            ("text \"for order 4242\"", [], logforge.engine.filter.FilterSpec { text: containing("for order 4242") })
+            ("text that is nowhere", [], logforge.engine.filter.FilterSpec { text: containing("kernel panic") })
+        ]
+        let indexed = sql"SELECT count(*) FROM settings WHERE name = 'indexed_to'".scalar<i64>()? > 0
+        for (name, sessions, spec) in searches {
+            for index in [logforge.store.IndexUse.Never, logforge.store.IndexUse.Auto] {
+                if index is .Auto && !indexed { continue }
+                let sel = logforge.store.Selection { sessions: sessions.clone(), spec: spec.clone(), index }
+                let found: u64 = 0
+                let t = best({ =>
+                    found = 0
+                    let _ = logforge.store.scan(sel, { _ =>
+                        found += 1
+                        true
+                    }, { _ => true })?
+                })?
+                std.sys.Stdio.write_out("search: $name, ${if index is .Auto { "with the text index" } else { "without the text index" }}: $found entries, ${tenths(t)}\n")?
+            }
+        }
+        let groups: u64 = 0
+        let t = best({ => groups = logforge.store.error_groups([], .None, .None, 20)?.len() })?
+        std.sys.Stdio.write_out("error groups: $groups groups, ${tenths(t)}\n")?
+        let t = best({ => let _ = logforge.store.analyze_stored(logforge.store.Selection {}, logforge.engine.analyze.AnalyzeOptions { key: std.crypto.SipKey.from_bytes([1; 16]) }, { _ => true })? })?
+        std.sys.Stdio.write_out("analysis of everything: ${tenths(t)}, peak memory ${peak_memory()}\n")?
+    }
+}

@@ -26,6 +26,29 @@ pub enum Command {
         @cli.Command(positional: true, help: "Log files")
         files: Vec<str>
     }
+    @cli.Command(help: "Time writing the entries of a log into a new database")
+    Insert {
+        @cli.Command(help: "Database file to create; an existing one is replaced")
+        db: str
+        @cli.Command(help: "Entries in one transaction; 0 imports as logforge does", default: "0")
+        batch: u64
+        @cli.Command(help: "Most entries, unless --batch is 0", default: "1000000")
+        entries: u64
+        @cli.Command(help: "Indexes instead of the usual ones, such as file,time: file, time, severity, service, group, request")
+        indexes: Option<str>
+        @cli.Command(positional: true, help: "Log file")
+        file: str
+    }
+    @cli.Command(help: "Time searches in a database, as the program runs them")
+    Search {
+        @cli.Command(positional: true, help: "Database file")
+        db: str
+    }
+    @cli.Command(help: "Time a lookup by each column, without and with an index. Builds indexes in the file and removes them, so use a copy")
+    Lookup {
+        @cli.Command(positional: true, help: "Database file")
+        db: str
+    }
 }
 
 priv const SERVICES: [str; 6] = ["api", "billing", "auth", "search", "mailer", "gateway"]
@@ -169,6 +192,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
                     for file in files { std.sys.Stdio.write_out(measure(stage, file)?)? }
                 }
             }
+            .Search { db } => measure_searches(db)?
+            .Lookup { db } => measure_lookups(db)?
+            .Insert { db, batch, entries, indexes, file } => std.sys.Stdio.write_out(measure_insert(db, file, batch, entries, indexes)?)?
         }
         0
     } catch {
@@ -183,7 +209,14 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         logforge.ingest.FileError.Io { path, reason } => complain("$path: $reason")
         logforge.ingest.FileError.NotAFile(path) => complain("$path: not a regular file")
         logforge.ingest.FileError.Encoding(path) => complain("$path: unsupported encoding")
-        usage => cli.report(usage)
+        logforge.engine.redact.BadPattern { reason, .. } => complain(reason)
+        logforge.store.StoreError.Refused { reason } => complain(reason)
+        logforge.store.StoreError.Fault { what } => complain(what)
+        logforge.store.StoreError.Busy => complain(logforge.store.StoreError.Busy.message())
+        logforge.store.StoreError.Damaged => complain(logforge.store.StoreError.Damaged.message())
+        logforge.store.StoreError.Unreadable | logforge.store.StoreError.Newer => complain("the database cannot be used")
+        cli.Usage { message, usage, code, kind } => cli.report(cli.Usage { message: message.clone(), usage: usage.clone(), code, kind: kind.clone() })
+        e => complain(logforge.store.from_sql(e).message())
     }
 }
 
