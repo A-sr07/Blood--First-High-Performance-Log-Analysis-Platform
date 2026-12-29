@@ -1,7 +1,7 @@
 // The bar above the pages: which dataset and which period they show.
-import { h, fill, icon, ICONS } from './dom.js';
+import { h, fill } from './dom.js';
 import { get } from './api.js';
-import { count, minute } from './format.js';
+import { count, minute, tail } from './format.js';
 import { current, change, PERIODS } from './route.js';
 import { live } from './live.js';
 
@@ -12,7 +12,7 @@ const to = h('input', { id: 'scope-to', type: 'datetime-local', step: '1' });
 const label = h('span');
 const presets = h('div', { class: 'menu-list' });
 const period = h('details', { class: 'menu', id: 'scope-period' }, h('summary', { class: 'button' }, label), presets);
-const reset = h('button', { type: 'button', class: 'plain-link', on: { click: () => change({ dataset: undefined, from: undefined, to: undefined, last: undefined }) } }, 'Show everything');
+const reset = h('button', { type: 'button', class: 'plain-link', on: { click: () => change({ dataset: undefined, from: undefined, to: undefined, last: undefined }) } }, 'Show all');
 
 let known = [];
 
@@ -36,7 +36,7 @@ export function showScope(isShown) {
   if (!isShown) return;
   const { params } = current();
   const dataset = params.get('dataset') ?? '', last = params.get('last');
-  fill(datasets, h('option', { value: '' }, 'All datasets'), known.map(d => h('option', { value: String(d.id) }, `${d.name}  (#${d.id}, ${count(d.stored)})`)),
+  fill(datasets, h('option', { value: '' }, 'All datasets'), known.map(d => h('option', { value: String(d.id) }, `${tail(d.name)}  (#${d.id}, ${count(d.stored)})`)),
     dataset && !known.some(d => String(d.id) === dataset) && h('option', { value: dataset }, `Dataset ${dataset}`));
   datasets.value = dataset;
   const [a, b] = [params.get('from'), params.get('to')];
@@ -44,7 +44,7 @@ export function showScope(isShown) {
   label.textContent = preset ? preset[1] : a && b ? `${minute(a)} to ${minute(b)}` : a ? `Since ${minute(a)}` : b ? `Until ${minute(b)}` : 'All time';
   from.value = a?.slice(0, 19) ?? '';
   to.value = b?.slice(0, 19) ?? '';
-  const row = (isChosen, text, params) => h('button', { type: 'button', 'aria-pressed': String(isChosen), on: { click: () => choose(params) } }, text);
+  const row = (isChosen, text, wanted) => h('button', { type: 'button', 'aria-pressed': String(isChosen), on: { click: () => choose(wanted) } }, text);
   fill(presets, row(!preset && !a && !b, 'All time', {}), PERIODS.map(p => row(p === preset, p[1], { last: p[0] })),
     h('form', { on: { submit: apply } },
       h('label', {}, 'From (UTC)', from), h('label', {}, 'To (UTC)', to),
@@ -66,4 +66,3 @@ export async function startScope() {
 
 export const datasetName = id => known.find(d => String(d.id) === String(id))?.name ?? `dataset ${id}`;
 export const knownDatasets = () => known;
-export { icon, ICONS };

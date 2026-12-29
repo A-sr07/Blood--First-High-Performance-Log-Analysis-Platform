@@ -3,8 +3,8 @@ import { h, fill, icon, ICONS, notify, confirm } from '../dom.js';
 import { get, post, remove, address } from '../api.js';
 import { Panel, blank, reason } from '../load.js';
 import { Timeline, Pairs, bars } from '../charts.js';
-import { count, compact, plural, minute, percent, ago } from '../format.js';
-import { scope, link, go, change, current } from '../route.js';
+import { count, compact, plural, minute, percent, ago, tail } from '../format.js';
+import { scope, go, change, current } from '../route.js';
 import { datasetName, knownDatasets } from '../scope.js';
 import { heading, section, figures, severity, severityBars, serviceBars, errorBars, anomalies, keywords, covers, menu, save, trend, words, steps, CATEGORIES } from '../parts.js';
 
@@ -42,12 +42,12 @@ function openOne(main, id) {
       { label: 'Entries', value: r.entries }, { label: 'Errors', value: r.errors, kind: 'error', note: `${percent(r.error_rate)} of entries` }, { label: 'Warnings', value: r.warnings, kind: 'warn' },
       { label: 'Different errors', value: r.error_group_count }, { label: 'Services', value: r.service_count }]));
     timeline.node.hidden = !r.timeline.length;
-    if (r.timeline.length) timeline.show(r, r.anomalies.filter(a => !a.template));
+    if (r.timeline.length) timeline.show(r, r.anomalies.filter(a => !a.template && a.kind !== 'volume_burst'));
     fill(parts.errors, r.error_groups.length ? errorBars(r) : none('No errors.'));
     fill(parts.levels, severityBars(r));
     fill(parts.services, r.services.length ? serviceBars(r) : none('No entry names a service.'));
     fill(parts.unusual, anomalies(r.anomalies.slice(0, 8)));
-    fill(parts.messages, bars(r.message_groups.map(g => ({ name: g.template, title: g.example, value: g.entries, parts: [{ value: g.errors, swatch: 'error' }, { value: g.warnings, swatch: 'warn' }, { value: g.entries - g.errors - g.warnings, swatch: 'rest' }] }))));
+    fill(parts.messages, bars(r.message_groups.map(g => ({ name: g.template, title: g.example, value: g.entries, parts: [{ value: g.errors, swatch: 'error' }, { value: g.warnings, swatch: 'warn' }, { value: g.entries - g.errors - g.warnings, swatch: 'rest' }] })), { isLog: true }));
     fill(parts.common, keywords(r.keywords));
   });
   return { close() { panel.stop(); timeline.destroy(); } };
@@ -58,7 +58,7 @@ const CHANGES = { new: 'appeared', rising: 'rose', steady: 'did not change more 
 /** Two datasets side by side. */
 function openComparison(main) {
   const choice = (name, label) => h('label', {}, label, h('select', { name, on: { change: e => change({ [name]: e.target.value }) } }));
-  const before = choice('old', 'Before'), after = choice('new', 'After'), body = h('div');
+  const before = choice('old', 'Before'), after = choice('new', 'After'), body = h('div', { class: 'stacked' });
   const actions = h('button', { type: 'button', class: 'button', hidden: true, on: { click: () => save([JSON.stringify(shown, null, 2)], `logforge-compare-${current().params.get('old')}-${current().params.get('new')}.json`, 'application/json') } }, icon(ICONS.download), 'Save as JSON');
   const panel = new Panel(body);
   let shown, charts = [];
@@ -66,9 +66,9 @@ function openComparison(main) {
     h('div', { class: 'row versus' }, before, h('button', { type: 'button', class: 'button bare', 'aria-label': 'Swap the two', title: 'Swap', on: { click: () => change({ old: current().params.get('new'), new: current().params.get('old') }) } }, icon('M5 3 2 6l3 3M2 6h9M11 7l3 3-3 3M14 10H5')), after), panel.node);
 
   const groups = (title, list, total, text) => list.length > 0 && section(title, h('span', { class: 'hint' }, total > list.length ? `${list.length} of ${count(total)}` : count(total)),
-    h('div', { class: 'scroll' }, h('table', { class: 'plain changes' }, h('caption', { class: 'unseen' }, title), h('thead', {}, h('tr', {}, ['Error', 'Before', 'After', text].map(t => h('th', { scope: 'col' }, t)))),
-      h('tbody', {}, list.map(g => h('tr', {}, h('th', { scope: 'row', title: g.example }, severity(g.severity), ' ', g.template), h('td', {}, count(g.before)), h('td', {}, count(g.after)),
-        h('td', {}, trend(g.change), ` ${g.before_per_1000.toFixed(1)} to ${g.after_per_1000.toFixed(1)}`)))))));
+    h('div', { class: 'scroll' }, h('table', { class: 'plain changes stack' }, h('caption', { class: 'unseen' }, title), h('thead', {}, h('tr', {}, ['Error', 'Before', 'After', text].map((t, i) => h('th', { scope: 'col', class: i === 1 || i === 2 ? 'number' : undefined }, t)))),
+      h('tbody', {}, list.map(g => h('tr', {}, h('th', { scope: 'row', title: g.example }, severity(g.severity), ' ', g.template), h('td', { class: 'number', 'data-l': 'Before' }, count(g.before)), h('td', { class: 'number', 'data-l': 'After' }, count(g.after)),
+        h('td', { 'data-l': text }, trend(g.change), ` ${g.before_per_1000.toFixed(1)} to ${g.after_per_1000.toFixed(1)}`)))))));
 
   function show(c, names) {
     shown = c;
@@ -90,7 +90,7 @@ function openComparison(main) {
   }
 
   return {
-    async update({ params }) {
+    update({ params }) {
       const [a, b] = [params.get('old') ?? '', params.get('new') ?? ''];
       actions.hidden = true;
       panel.load(async signal => {
@@ -98,10 +98,10 @@ function openComparison(main) {
         const list = knownDatasets().length ? knownDatasets() : (await get('datasets', { limit: 200 }, signal)).datasets;
         for (const [label, value] of [[before, a], [after, b]]) {
           const select = label.querySelector('select');
-          fill(select, h('option', { value: '' }, 'Choose a dataset'), list.map(d => h('option', { value: String(d.id) }, `${d.name}  (#${d.id})`)), value && !list.some(d => String(d.id) === value) && h('option', { value }, `Dataset ${value}`));
+          fill(select, h('option', { value: '' }, 'Choose a dataset'), list.map(d => h('option', { value: String(d.id) }, `${tail(d.name)}  (#${d.id})`)), value && !list.some(d => String(d.id) === value) && h('option', { value }, `Dataset ${value}`));
           select.value = value;
         }
-        const name = id => `${list.find(d => String(d.id) === id)?.name ?? 'dataset'} #${id}`;
+        const name = id => `${tail(list.find(d => String(d.id) === id)?.name ?? 'dataset', 26)} #${id}`;
         return a && b && a !== b ? { comparison: await get('datasets/compare', { old: a, new: b, top: 12 }, signal), names: [name(a), name(b)] } : { few: list.length < 2 };
       }, ({ comparison, names, few }) => {
         if (comparison) return show(comparison, names);
@@ -126,7 +126,7 @@ export default function open(main, route) {
     h('label', {}, 'Services, separated by commas', h('input', { name: 'service', autocomplete: 'off', placeholder: 'All services' })),
     h('label', {}, 'Containing', h('input', { name: 'q', autocomplete: 'off', placeholder: 'Any text' })),
     button);
-  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['Report', 'Covers', 'Entries', 'Errors', 'Made', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
+  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['Report', 'Covers', 'Entries', 'Errors', 'Made', ''].map(t => h('th', { scope: 'col', class: ['Entries', 'Errors'].includes(t) ? 'number' : undefined }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
   const panel = new Panel(table, rest);
   main.append(heading('Reports', h('p', { class: 'about' }, 'A report keeps the numbers of today, also after its entries are deleted.'), h('a', { class: 'button', href: '#/reports/compare' }, 'Compare datasets')),
     section('New report', null, covering, form), section('Saved reports', null, panel.node));
@@ -134,11 +134,11 @@ export default function open(main, route) {
   async function make(e) {
     e.preventDefault();
     const f = form.elements, { dataset, from, to } = scope();
-    const list = v => v.split(',').map(t => t.trim()).filter(Boolean);
+    const split = v => v.split(',').map(t => t.trim()).filter(Boolean);
     button.disabled = true;
     button.textContent = 'Is being made';
     try {
-      const r = await post('reports', { name: f.name.value, datasets: dataset ? [Number(dataset)] : [], from, to, level: f.level.value || undefined, category: list(f.category.value), service: list(f.service.value), q: f.q.value.trim() ? [f.q.value.trim()] : [], steps: steps() });
+      const r = await post('reports', { name: f.name.value, datasets: dataset ? [Number(dataset)] : [], from, to, level: f.level.value || undefined, category: split(f.category.value), service: split(f.service.value), q: f.q.value.trim() ? [f.q.value.trim()] : [], steps: steps() });
       go(`#/reports/${r.id}`);
     } catch (error) { notify(reason(error), 'error'); }
     button.disabled = false;
@@ -149,8 +149,8 @@ export default function open(main, route) {
     list = cursor ? [...list, ...reports] : reports;
     fill(rest, next && h('button', { type: 'button', class: 'button', on: { click: () => read(next) } }, 'Show more'));
     if (!list.length) return blank('No reports yet', 'Name one above to keep the current numbers.');
-    fill(rows, list.map(r => h('tr', {}, h('th', { scope: 'row' }, h('a', { href: `#/reports/${r.id}` }, r.name)), h('td', { class: 'covers', 'data-l': 'Covers' }, r.source), h('td', { 'data-l': 'Entries' }, count(r.entries)), h('td', { 'data-l': 'Errors' }, count(r.errors)), h('td', { 'data-l': 'Made', title: `${minute(r.created)} UTC` }, ago(r.created)),
-      h('td', { class: 'row end' }, exportMenu(r.id), h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${r.name}`, title: 'Delete', on: { click: () => drop(r, () => read()) } }, icon(ICONS.bin))))));
+    fill(rows, list.map(r => h('tr', {}, h('th', { scope: 'row' }, h('a', { href: `#/reports/${r.id}` }, r.name)), h('td', { class: 'covers', 'data-l': 'Covers' }, r.source), h('td', { class: 'number', 'data-l': 'Entries' }, count(r.entries)), h('td', { class: 'number', 'data-l': 'Errors' }, count(r.errors)), h('td', { 'data-l': 'Made', title: `${minute(r.created)} UTC` }, ago(r.created)),
+      h('td', {}, h('div', { class: 'row end' }, exportMenu(r.id), h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${r.name}`, title: 'Delete', on: { click: () => drop(r, () => read()) } }, icon(ICONS.bin)))))));
   }
   const read = at => { cursor = at; return panel.load(signal => get('reports', { limit: 50, cursor }, signal), show); };
   read();

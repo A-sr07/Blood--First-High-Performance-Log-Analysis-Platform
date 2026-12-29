@@ -3,8 +3,9 @@ import { h, fill, icon, ICONS } from '../dom.js';
 import { get } from '../api.js';
 import { stopped, reason, Latest } from '../load.js';
 import { count, compact, plural, time } from '../format.js';
+import { legend } from '../charts.js';
 import { live } from '../live.js';
-import { heading, section, severity, SEVERITIES, figures } from '../parts.js';
+import { heading, section, severity, SEVERITIES, figures, trend } from '../parts.js';
 import { link } from '../route.js';
 
 /** Entries kept in the list. */
@@ -15,12 +16,14 @@ const MOST = 500;
 const SLOT = 5000, SLOTS = 60;
 
 export default function open(main) {
-  let paused = false, start = live.totals, seen = live.last, waiting = 0, hidden = new Set(), reading = false, tally = {};
+  let paused = false, start = live.totals, seen = live.last, waiting = 0, reading = false, tally = {};
+  const hidden = new Set();
   const request = new Latest();
+  const opened = Date.now();
   const slots = Array.from({ length: SLOTS }, () => ({ entries: 0, errors: 0 }));
   let slotAt = Math.floor(Date.now() / SLOT);
 
-  const state = h('div', { class: 'watching' }), numbers = h('div'), pulse = h('div', { class: 'pulse', role: 'img' }), notice = h('p', { class: 'hint', role: 'status' });
+  const state = h('div', { class: 'watching' }), numbers = h('div'), pulse = h('div', { class: 'pulse', role: 'img' }), busiest = h('p', { class: 'hint' }), notice = h('p', { class: 'hint', role: 'status' });
   const list = h('ul', { class: 'feed tall', 'aria-label': 'New entries, newest first' });
   const levels = h('div', { class: 'levels', role: 'group', 'aria-label': 'Severities to show' });
   const fresh = h('div');
@@ -28,8 +31,9 @@ export default function open(main) {
   const empty = h('p', { class: 'quiet' }, 'Nothing has arrived since this page was opened. New entries appear here as soon as they are stored.');
 
   main.append(heading('Live', null, h('button', { type: 'button', class: 'button', on: { click: reset } }, 'Clear'), pauseButton),
-    state, numbers, pulse,
-    h('div', { class: 'columns wide-left' }, section('New entries', null, levels, notice, empty, list), section('Latest errors', h('a', { class: 'more', href: '#/errors?sort=latest' }, 'All errors'), fresh)));
+    state, numbers,
+    h('figure', { class: 'chart arrivals' }, h('figcaption', {}, h('span', { class: 'chart-title' }, `Arrivals in the last ${SLOT * SLOTS / 60_000} minutes`), legend([{ name: 'Errors', swatch: 'error' }, { name: 'Other entries', swatch: 'rest' }])), pulse, busiest),
+    h('div', { class: 'columns wide-left arriving' }, section('New entries', null, levels, notice, empty, list), section('Latest errors', h('a', { class: 'more', href: '#/errors?sort=latest' }, 'All errors'), fresh)));
 
   function pause(on) {
     paused = on;
@@ -98,6 +102,8 @@ export default function open(main) {
       column.append(rest, errors);
       return column;
     }));
+    const high = Math.max(...slots.map(s => s.entries));
+    fill(busiest, high ? `One column is ${SLOT / 1000} seconds. The highest has ${plural(high, 'entry', 'entries')}.` : 'Nothing has arrived yet.');
     const sum = slots.reduce((n, s) => n + s.entries, 0);
     pulse.setAttribute('aria-label', `${plural(sum, 'new entry', 'new entries')} in the last ${SLOT * SLOTS / 60_000} minutes`);
   }
@@ -148,7 +154,7 @@ export default function open(main) {
     const signal = errorRequest.signal();
     try {
       const { groups } = await get('errors/groups', { sort: 'latest', limit: 8 }, signal);
-      fill(fresh, groups.length ? h('ul', { class: 'latest' }, groups.map(g => h('li', {}, h('a', { href: `#/errors?sort=latest&open=${encodeURIComponent(g.template)}` }, g.template), h('span', {}, `${plural(g.errors, 'time')}, last ${g.last ? time(g.last).slice(0, 19) : 'at an unknown time'}`)))) : h('p', { class: 'quiet' }, 'No errors are stored.'));
+      fill(fresh, groups.length ? h('ul', { class: 'latest' }, groups.map(g => h('li', {}, h('a', { href: `#/errors?sort=latest&open=${encodeURIComponent(g.template)}` }, g.template), h('span', {}, g.first && Date.parse(g.first) >= opened && [trend('new'), ' since this page was opened, '], `${plural(g.errors, 'time')}, last ${g.last ? time(g.last).slice(0, 19) : 'at an unknown time'}`)))) : h('p', { class: 'quiet' }, 'No errors are stored.'));
     } catch (error) { if (!stopped(error)) fill(fresh, h('p', { class: 'quiet' }, reason(error))); }
   }
 
@@ -170,6 +176,13 @@ export default function open(main) {
     live.on('status', () => { if (start === null) { start = live.totals; seen = live.last; lastErrors = live.totals.errors; showNumbers(); } showState(); }),
     live.on('monitor', showState), live.on('state', showState), live.on('burst', showState),
   ];
+  // The server tells when the state of a file changes, but not of each entry that it stored.
+  const statusRequest = new Latest();
+  let asking;
+  offs.push(live.on('entries', () => asking ??= setTimeout(async () => {
+    asking = undefined;
+    try { live.monitor = await get('monitor', {}, statusRequest.signal()); showState(); } catch { /* the lamp tells of a lost connection */ }
+  }, 1000)));
   let lastErrors = live.totals?.errors;
   const clock = setInterval(movePulse, SLOT);
   live.keep = true;
@@ -179,5 +192,5 @@ export default function open(main) {
   movePulse();
   readErrors();
 
-  return { close() { live.keep = false; clearInterval(clock); request.stop(); errorRequest.stop(); offs.forEach(off => off()); } };
+  return { close() { live.keep = false; clearInterval(clock); clearTimeout(asking); request.stop(); errorRequest.stop(); statusRequest.stop(); offs.forEach(off => off()); } };
 }

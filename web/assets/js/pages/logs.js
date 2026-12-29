@@ -88,18 +88,20 @@ export default function open(main) {
   const rows = h('tbody'), note = h('p', { class: 'hint', role: 'status' });
   const table = h('table', { class: 'entries' }, h('caption', { class: 'unseen' }, 'Entries. Use the arrow keys to move between them.'),
     h('thead', {}, h('tr', {}, ['Time (UTC)', 'Severity', 'Service', 'Message', 'Source'].map(t => h('th', { scope: 'col' }, t)))), rows);
-  const step = (path, text, run) => h('button', { type: 'button', class: 'button', on: { click: run } }, icon(path), text);
-  const before = step(ICONS.back, 'Previous', () => { cursors.pop(); turn(); });
-  const after = step(ICONS.next, 'Next', () => { cursors.push(page.next); turn(); });
+  const step = (run, ...content) => h('button', { type: 'button', class: 'button', on: { click: run } }, content);
+  const before = step(() => { cursors.pop(); turn(); }, icon(ICONS.back), 'Previous');
+  const after = step(() => { cursors.push(page.next); turn(); }, 'Next', icon(ICONS.next));
   const place = h('span', { class: 'place' });
+  const newer = h('button', { type: 'button', class: 'plain-link', hidden: true, on: { click: () => { newer.hidden = true; cursors = [null]; read(); offerCount(filters(current().params)); } } }, 'New entries were stored. Show them');
+  const hear = live.on('entries', () => { newer.hidden = false; });
   const results = new Panel(table, note);
   const drawer = h('aside', { class: 'drawer', hidden: true, 'aria-label': 'One entry' });
   const exports = menu('Export', ICONS.download, [['csv', 'CSV'], ['jsonl', 'JSON Lines'], ['text', 'Text']].map(([format, text]) => h('button', { type: 'button', on: { click: () => download(format) } }, text)));
 
   main.append(heading('Explorer', null, exports),
-    h('div', { class: 'filters' }, h('div', { class: 'search' }, search, mode, h('label', { class: 'check' }, sensitive, 'Match case')), severities, h('div', { class: 'row' }, serviceMenu, moreButton), more, active),
+    h('div', { class: 'filters' }, h('div', { class: 'search' }, search, mode, h('label', { class: 'check' }, sensitive, 'Match case')), h('div', { class: 'row' }, severities, h('span', { class: 'fill' }), serviceMenu, moreButton), more, active),
     summary, timeline.node,
-    h('div', { class: 'results' }, h('div', { class: 'list' }, h('div', { class: 'row pager' }, sort, size, h('span', { class: 'fill' }), place, before, after), results.node), drawer));
+    h('div', { class: 'results' }, h('div', { class: 'list' }, h('div', { class: 'row pager' }, sort, size, newer, h('span', { class: 'fill' }), place, before, after), results.node), drawer));
   timeline.node.hidden = true;
 
   // The list takes one stop of the Tab key, and the arrow keys move inside it.
@@ -151,7 +153,7 @@ export default function open(main) {
     fill(rows, p.entries.map((e, i) => h('tr', { 'data-id': e.id, 'aria-current': String(e.id) === chosen && 'true' },
       h('td', { class: 'when' }, e.timestamp ? time(e.timestamp) : h('span', { class: 'quiet' }, 'no time')), h('td', {}, severity(e.severity)), h('td', { class: 'service' }, e.service ?? ''),
       h('td', { class: 'message' }, h('button', { type: 'button', tabIndex: i ? -1 : 0, on: { click: () => change({ entry: e.id }, true), focus: focused } }, marked(e.message || '(no message)', f))),
-      h('td', { class: 'source' }, `${e.source}:${e.line}`))));
+      h('td', { class: 'source', title: `${e.source}:${e.line}` }, h('div', {}, h('span', {}, e.source), `:${e.line}`)))));
   }
 
   /** The Tab key returns to the entry that was used last. */
@@ -204,7 +206,7 @@ export default function open(main) {
     put(e.category, f.category?.[0] ?? '');
     serviceMenu.firstChild.textContent = f.service ? `Service: ${f.service.length === 1 ? f.service[0] : f.service.length}` : 'Service';
     sort.value = `${params.get('sort') ?? 'time'} ${params.get('order') ?? 'desc'}`;
-    const chip = (text, params) => h('button', { type: 'button', class: 'chip', title: 'Remove this filter', on: { click: () => set(params) } }, text, icon(ICONS.close));
+    const chip = (text, without) => h('button', { type: 'button', class: 'chip', title: 'Remove this filter', on: { click: () => set(without) } }, text, icon(ICONS.close));
     const chips = [];
     if (f.level) chips.push(chip(`${f.level} or worse`, { level: undefined }));
     if (f.group) chips.push(chip(`error group ${f.group}`, { group: undefined }));
@@ -287,6 +289,7 @@ export default function open(main) {
       const now = JSON.stringify([f, [...SCOPE, ...ORDER].map(n => params.get(n))]);
       if (now !== shownFilters) {
         shownFilters = now;
+        newer.hidden = true;
         cursors = [null];
         showFilters(params, f);
         read();
@@ -294,6 +297,6 @@ export default function open(main) {
       }
       showEntry(params.get('entry'));
     },
-    close() { typed.cancel(); results.stop(); counting.stop(); entry.stop(); exporting.stop(); timeline.destroy(); },
+    close() { hear(); typed.cancel(); results.stop(); counting.stop(); entry.stop(); exporting.stop(); timeline.destroy(); },
   };
 }

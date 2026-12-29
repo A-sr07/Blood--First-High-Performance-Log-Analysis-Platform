@@ -17,7 +17,7 @@ const chartjs = () => library ??= import('/assets/vendor/chart.umd.min.js').then
     padding: 10, cornerRadius: 4, boxWidth: 10, boxHeight: 2, boxPadding: 6, displayColors: true, caretSize: 0, multiKeyBackground: 'transparent',
   });
   return Chart;
-});
+}, error => { library = undefined; throw error; });
 
 const color = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -36,8 +36,8 @@ const axis = extra => ({ border: { color: color('--edge') }, grid: { color: colo
 /** Text for a moment on the axis, as short as the whole period allows. */
 function tick(ms, whole) {
   const text = instant(ms);
-  if (whole > 40 * 86_400_000) return text.slice(0, 10);
-  if (whole > 2 * 86_400_000) return `${text.slice(5, 10)} ${text.slice(11, 16)}`;
+  if (whole > 300 * 86_400_000) return text.slice(0, 10);
+  if (whole > 40 * 86_400_000 || ms % 86_400_000 === 0) return new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
   return whole > 600_000 ? text.slice(11, 16) : text.slice(11, 19);
 }
 
@@ -137,7 +137,7 @@ export class Timeline {
       interaction: { mode: 'index', intersect: false, axis: 'x' },
       scales: {
         x: axis({ type: 'linear', stacked: true, offset: false, grid: { display: false },
-          afterBuildTicks: scale => { scale.ticks = ticks(scale.min, scale.max, Math.max(2, scale.width / 90)).map(value => ({ value })); },
+          afterBuildTicks: scale => { scale.ticks = ticks(scale.min, scale.max, Math.max(2, scale.width / 76)).map(value => ({ value })); },
           ticks: { autoSkip: false, maxRotation: 0, padding: 6, callback: value => tick(value, this.#data.to - this.#data.from) } }),
         y: axis({ stacked: true, beginAtZero: true, border: { display: false }, ticks: { maxTicksLimit: 5, padding: 8, precision: 0, callback: value => value < 10_000 ? count(value) : compact(value) } }),
       },
@@ -256,14 +256,14 @@ export class Pairs {
 
 /**
  * A ranking with bars on one baseline. Rows have a `name`, a `value`, what to print for it, and
- * maybe `parts` that divide the bar, or a `href`.
+ * maybe `parts` that divide the bar, or a `href`. `isLog` is for names that are messages.
  */
-export function bars(rows, { most = Math.max(...rows.map(r => r.value), 1) } = {}) {
-  return h('ol', { class: 'bars' }, rows.map(r => {
+export function bars(rows, { most = Math.max(...rows.map(r => r.value), 1), isLog = false } = {}) {
+  return h('ol', { class: isLog ? 'bars log' : 'bars' }, rows.map(r => {
     const name = r.href ? h('a', { href: r.href }, r.name) : h('span', {}, r.name);
     const parts = r.parts ?? [{ value: r.value, swatch: r.swatch ?? 'rest' }];
     return h('li', { title: r.title },
-      h('span', { class: 'bar-name' }, r.lead, name),
+      h('span', { class: 'bar-name' }, name),
       h('span', { class: 'bar-value' }, r.text ?? count(r.value)),
       h('span', { class: 'bar', 'aria-hidden': 'true' }, parts.filter(p => p.value > 0).map(p => h('i', { class: `swatch ${p.swatch}`, width: `${Math.max(p.value / most * 100, 0.4)}%` }))));
   }));

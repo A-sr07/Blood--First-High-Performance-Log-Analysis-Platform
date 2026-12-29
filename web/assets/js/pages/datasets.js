@@ -12,6 +12,8 @@ const FORMATS = [['', 'Find out'], ['text', 'Text'], ['json', 'JSON'], ['csv', '
 const LINES = [['', 'Indented lines continue an entry'], ['timestamp', 'Lines without a time continue an entry'], ['off', 'Every line is an entry']];
 const OUTCOMES = { imported: 'stored', continued: 'stored what was new', known: 'was stored before', failed: 'could not be read' };
 
+const NUMBERS = new Set(['Size', 'Entries', 'Errors', 'Warnings']);
+
 const options = (name, label, list) => h('label', {}, label, h('select', { name }, list.map(([value, text]) => h('option', { value }, text))));
 
 /** Everything about how a log is read, for uploads and imports alike. */
@@ -27,7 +29,7 @@ function openOne(main, id) {
   const title = h('h1', {}, `Dataset ${id}`), about = h('p', { class: 'about' }), numbers = h('div'), levels = h('div'), services = h('div'), files = h('tbody');
   const toLogs = params => link('logs', { dataset: id, ...params });
   const panel = new Panel(numbers, timeline.node, h('div', { class: 'columns' }, section('Severity', null, levels), section('Services', null, services)),
-    section('Files', null, h('div', { class: 'scroll' }, h('table', { class: 'plain' }, h('thead', {}, h('tr', {}, ['File', 'Size', 'Entries', 'Errors', 'Warnings', ''].map(t => h('th', { scope: 'col' }, t)))), files))));
+    section('Files', null, h('div', { class: 'scroll' }, h('table', { class: 'plain' }, h('thead', {}, h('tr', {}, ['File', 'Size', 'Entries', 'Errors', 'Warnings', ''].map(t => h('th', { scope: 'col', class: NUMBERS.has(t) ? 'number' : undefined }, t || h('span', { class: 'unseen' }, 'Remark'))))), files))));
   main.append(h('a', { class: 'more', href: '#/datasets' }, 'All datasets'),
     h('header', { class: 'heading' }, h('div', {}, title, about), h('div', { class: 'row' }, h('a', { class: 'button main', href: toLogs() }, 'Open in the explorer'), h('a', { class: 'button', href: link('overview', { dataset: id }) }, 'Overview'))), panel.node);
   panel.load(signal => Promise.all([get(`datasets/${encodeURIComponent(id)}`, {}, signal), get('stats', { dataset: id, top: 8, steps: steps() }, signal)]), ([{ dataset: d, files: list }, { report: r }]) => {
@@ -38,7 +40,7 @@ function openOne(main, id) {
     if (r.timeline.length) timeline.show(r);
     fill(levels, severityBars(r, toLogs));
     fill(services, r.services.length ? serviceBars(r, toLogs) : h('p', { class: 'quiet' }, 'No entry names a service.'));
-    fill(files, list.map(f => h('tr', {}, h('th', { scope: 'row' }, f.path), h('td', {}, bytes(f.bytes)), h('td', {}, count(f.stored)), h('td', {}, count(f.errors)), h('td', {}, count(f.warnings)),
+    fill(files, list.map(f => h('tr', {}, h('th', { scope: 'row' }, f.path), h('td', { class: 'number' }, bytes(f.bytes)), h('td', { class: 'number' }, count(f.stored)), h('td', { class: 'number' }, count(f.errors)), h('td', { class: 'number' }, count(f.warnings)),
       h('td', {}, f.error ?? (f.continues_dataset ? h('a', { href: `#/datasets/${f.continues_dataset}` }, `continues dataset ${f.continues_dataset}`) : '')))));
   });
   return { close() { panel.stop(); timeline.destroy(); } };
@@ -115,8 +117,8 @@ export default function open(main, route) {
 
   // The list
   const rows = h('tbody'), rest = h('p', { class: 'hint' });
-  const compare = h('button', { type: 'button', class: 'button', disabled: true, on: { click: () => { const [a, b] = [...picked].sort((x, y) => x - y); go(link('reports/compare', { old: a, new: b })); } } }, 'Compare two');
-  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['', 'Dataset', 'State', 'Entries', 'Errors', 'Warnings', 'Stored', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
+  const compare = h('button', { type: 'button', class: 'button', disabled: true, on: { click: () => { const [a, b] = [...picked].sort((x, y) => x - y); go(link('reports/compare', { old: a, new: b })); } } }, 'Compare chosen');
+  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['', 'Dataset', 'State', 'Entries', 'Errors', 'Warnings', 'Stored', ''].map(t => h('th', { scope: 'col', class: NUMBERS.has(t) ? 'number' : undefined }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
   const panel = new Panel(table, rest);
   main.append(heading('Datasets', h('p', { class: 'about' }, 'Each upload, import or time of watching makes one dataset.')), section('Add logs', null, zone, form, importForm, list), section('Stored datasets', compare, panel.node));
 
@@ -148,9 +150,9 @@ export default function open(main, route) {
       h('td', {}, h('input', { type: 'checkbox', value: String(d.id), checked: picked.includes(d.id), 'aria-label': `Choose ${d.name} to compare`, on: { change: e => pick(d.id, e.target.checked) } })),
       h('th', { scope: 'row' }, h('a', { href: `#/datasets/${d.id}` }, d.name), h('span', {}, ` #${d.id}`)),
       h('td', { 'data-l': 'State' }, h('span', { class: 'status', 'data-state': d.id === using ? 'running' : d.state }, d.id === using ? 'receives entries' : d.state)),
-      h('td', { 'data-l': 'Entries' }, count(d.stored)), h('td', { 'data-l': 'Errors' }, count(d.errors)), h('td', { 'data-l': 'Warnings' }, count(d.warnings)), h('td', { 'data-l': 'Stored', title: `${minute(d.started)} UTC` }, ago(d.started)),
-      h('td', { class: 'row end' }, h('a', { class: 'button', href: link('overview', { dataset: d.id, from: undefined, to: undefined, last: undefined }) }, 'Show'),
-        h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${d.name}`, title: d.id === using ? 'It receives the entries of watched files' : 'Delete', disabled: d.id === using, on: { click: () => drop(d) } }, icon(ICONS.bin))))));
+      h('td', { class: 'number', 'data-l': 'Entries' }, count(d.stored)), h('td', { class: 'number', 'data-l': 'Errors' }, count(d.errors)), h('td', { class: 'number', 'data-l': 'Warnings' }, count(d.warnings)), h('td', { 'data-l': 'Stored', title: `${minute(d.started)} UTC` }, ago(d.started)),
+      h('td', {}, h('div', { class: 'row end' }, h('a', { class: 'button', href: link('overview', { dataset: d.id, from: undefined, to: undefined, last: undefined }) }, 'Show'),
+        h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${d.name}`, title: d.id === using ? 'It receives the entries of watched files' : 'Delete', disabled: d.id === using, on: { click: () => drop(d) } }, icon(ICONS.bin)))))));
   }
 
   const read = async more => { if (more !== true) cursor = undefined; await panel.load(signal => get('datasets', { limit: 50, cursor }, signal), show); };

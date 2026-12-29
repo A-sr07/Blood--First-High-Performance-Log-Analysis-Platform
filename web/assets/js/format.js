@@ -30,6 +30,9 @@ export function time(text) {
   return `${day} ${seconds}${fraction ? `.${fraction.slice(0, 3).padEnd(3, '0')}` : ''}`;
 }
 
+/** The end of a long path, where the name of the file is. */
+export const tail = (text, most = 34) => text.length > most ? `…${text.slice(1 - most)}` : text;
+
 export const minute = text => time(text).slice(0, 16);
 
 /** A moment in milliseconds as the server reads it. */

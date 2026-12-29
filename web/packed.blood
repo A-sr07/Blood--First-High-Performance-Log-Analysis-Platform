@@ -38,7 +38,7 @@ fn packed() -> Vec<Packed> {
 </header>
 
 <div class="work">
-  <div class="scope" id="scope" role="group" aria-label="Which entries the pages show"></div>
+  <section class="scope" id="scope" aria-label="Which entries the pages show"></section>
   <main id="main" tabindex="-1"></main>
 </div>
 
@@ -46,6 +46,8 @@ fn packed() -> Vec<Packed> {
 <noscript><p class="blank">The dashboard needs JavaScript. The commands and the HTTP interface of LogForge work without it.</p></noscript>
 </body>
 </html>
+"## }
+        Packed { path: "assets/chevron.svg", is_text: true, body: r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" fill="none" stroke="#a9b1b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
 "## }
         Packed { path: "assets/css/app.css", is_text: true, body: r#"/* The look of LogForge. The interface is grey like steel, so that colour can mean only one thing:
    how severe something is. Lines divide the parts of a page, not boxes. */
@@ -123,11 +125,11 @@ mark { background: #5a4510; color: #ffe9b0; border-radius: 2px; }
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; background: none; border: 0; padding: 0; }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 34px; padding: 5px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); color: var(--ink); font-size: 14px; font-weight: 500; line-height: 1.3; text-decoration: none; white-space: nowrap; cursor: pointer; transition: background-color .12s, border-color .12s; }
-.button:hover { background: var(--raised); border-color: var(--edge); }
-.button:active { background: var(--line); }
+.button:hover { background-color: var(--raised); border-color: var(--edge); }
+.button:active { background-color: var(--line); }
 .button:disabled { opacity: .42; cursor: default; background: var(--panel); border-color: var(--line); }
 .button.main { background: var(--ink); border-color: var(--ink); color: var(--ground); font-weight: 600; }
-.button.main:hover { background: #fff; }
+.button.main:hover { background-color: #fff; }
 .button.danger { background: var(--error); border-color: var(--error); color: #14090b; font-weight: 640; }
 .button.bare { border-color: transparent; background: none; padding: 5px 8px; color: var(--ink-2); }
 .button.bare:hover:not(:disabled) { background: var(--raised); color: var(--ink); }
@@ -138,7 +140,7 @@ input:not([type=checkbox], [type=file]), select { min-height: 34px; padding: 5px
 input:not([type=checkbox], [type=file]):hover, select:hover { border-color: var(--edge); }
 input::placeholder { color: var(--ink-3); opacity: 1; }
 input:user-invalid { border-color: var(--error); }
-select { appearance: none; padding-right: 28px; text-overflow: ellipsis; cursor: pointer; background-image: linear-gradient(45deg, transparent 50%, var(--ink-2) 50%), linear-gradient(-45deg, transparent 50%, var(--ink-2) 50%); background-size: 5px 5px; background-position: right 15px center, right 10px center; background-repeat: no-repeat; }
+select { appearance: none; padding-right: 28px; text-overflow: ellipsis; cursor: pointer; background: var(--panel) url("/assets/chevron.svg") right 7px center / 16px no-repeat; }
 option { background: var(--raised); }
 input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--focus); flex: none; cursor: pointer; }
 label { font-size: 13px; color: var(--ink-2); }
@@ -153,7 +155,8 @@ progress::-moz-progress-bar { background: var(--focus); }
 .menu { position: relative; }
 .menu > summary { list-style: none; }
 .menu > summary::-webkit-details-marker { display: none; }
-.menu[open] > summary { background: var(--raised); border-color: var(--edge); }
+.menu > summary { padding-right: 30px; background: var(--panel) url("/assets/chevron.svg") right 8px center / 16px no-repeat; }
+.menu[open] > summary, .menu > summary:hover { background-color: var(--raised); border-color: var(--edge); }
 .menu-list { position: absolute; z-index: 30; top: calc(100% + 5px); left: 0; min-width: 220px; max-height: min(440px, 70vh); overflow: auto; padding: 5px; background: var(--raised); border: 1px solid var(--edge); border-radius: 6px; box-shadow: 0 10px 28px rgb(0 0 0 / 45%); }
 .heading .menu-list, .end .menu-list { left: auto; right: 0; }
 .menu-list > a, .menu-list > button, .menu-list > .check { display: flex; align-items: center; width: 100%; padding: 7px 10px; border-radius: 4px; font-size: 14px; color: var(--ink); text-align: left; text-decoration: none; }
@@ -185,7 +188,8 @@ progress::-moz-progress-bar { background: var(--focus); }
 .work { min-width: 0; }
 .scope { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 8px; min-height: var(--bar); padding: 10px 32px; background: var(--ground); border-bottom: 1px solid var(--line); }
 .scope select { max-width: 340px; }
-main { max-width: 1440px; padding: 28px 32px 72px; outline: none; }
+main { max-width: 1440px; padding: 28px 32px 72px; }
+main:focus-visible { outline: none; }
 .heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px 24px; margin-bottom: 24px; }
 .heading > div:first-child { min-width: 0; flex: 1 1 320px; }
 main > .more { display: inline-block; margin-bottom: 14px; }
@@ -201,8 +205,8 @@ main > .more { display: inline-block; margin-bottom: 14px; }
 /* Parts of a page */
 
 section { min-width: 0; }
-.panel-body > *, main > section, .panel { margin-bottom: var(--gap); }
-.panel-body > :last-child, .panel:last-child { margin-bottom: 0; }
+.panel-body > *, .stacked > *, main > section, .panel { margin-bottom: var(--gap); }
+.panel-body > :last-child, .stacked > :last-child, .panel:last-child { margin-bottom: 0; }
 .panel-body { transition: opacity .15s; }
 .panel[aria-busy] .panel-body { opacity: .62; transition-delay: .25s; }
 .section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; padding-bottom: 8px; margin-bottom: 10px; border-bottom: 1px solid var(--line); }
@@ -214,9 +218,9 @@ section { min-width: 0; }
 .blank .button { margin-top: 16px; }
 .loading { padding: 36px 0; color: var(--ink-3); }
 
-.figures { display: flex; flex-wrap: wrap; border-block: 1px solid var(--line); }
+.figures { display: flex; flex-wrap: wrap; overflow: hidden; border-block: 1px solid var(--line); }
 .figures > div { flex: 1 1 150px; padding: 14px 20px 15px; border-left: 1px solid var(--line); margin-left: -1px; }
-.figures > div:first-child { padding-left: 0; }
+.figures > div:first-child { padding-left: 0; border-left: 0; margin-left: 0; }
 .figures dt { display: flex; align-items: center; gap: 7px; color: var(--ink-2); font-size: 13.5px; }
 .figures dd { display: grid; }
 .figures strong { font-size: 30px; font-weight: 600; line-height: 1.25; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
@@ -235,8 +239,8 @@ section { min-width: 0; }
 [data-sev=INFO]::before { background: var(--info) !important; }
 [data-sev=DEBUG]::before { background: var(--debug) !important; }
 li[data-sev]::before { content: none; }
-.trend { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-2); font-size: 13px; white-space: nowrap; }
-.trend svg { width: 12px; height: 12px; stroke-width: 2; }
+.trend { color: var(--ink-2); font-size: 13px; white-space: nowrap; }
+.trend svg { width: 12px; height: 12px; margin-right: 5px; stroke-width: 2; vertical-align: -1px; }
 .trend:is([data-trend=new], [data-trend=rising]) { color: var(--ink); }
 .trend:is([data-trend=new], [data-trend=rising]) svg { stroke: var(--error); }
 
@@ -275,6 +279,9 @@ li[data-sev]::before { content: none; }
 .bar-name a:hover { text-decoration: underline; }
 .bar-value { display: inline-flex; align-items: center; gap: 10px; color: var(--ink-3); font-size: 13px; font-variant-numeric: tabular-nums; white-space: pre; }
 .bar-value b { color: var(--ink); font-size: 14px; }
+.bar-value .part { min-width: 5ch; text-align: right; }
+.bar-value .part.long { min-width: 9.5ch; }
+.log .bar-name { font: 400 13px/1.6 var(--mono); }
 .bar { grid-column: 1 / -1; display: flex; gap: 2px; height: 6px; }
 .bar > i:last-child { border-radius: 1px 3px 3px 1px; }
 
@@ -292,8 +299,14 @@ tbody :is(td, th) { padding: 8px 12px; border-bottom: 1px solid var(--line); ver
 .plain tbody th a { font-weight: 560; }
 .plain tbody th span:not(.sev) { color: var(--ink-3); font-size: 13px; }
 .twin thead th { position: sticky; top: 0; background: var(--ground); }
+.plain .number { text-align: right; }
 .covers { max-width: 44ch; }
-.changes th[scope=row] { min-width: 260px; }
+.changes { table-layout: fixed; min-width: 620px; }
+.changes thead :is(:nth-child(2), :nth-child(3)) { width: 84px; }
+.changes thead :nth-child(4) { width: 210px; }
+.changes td:last-child { white-space: nowrap; }
+.changes tbody th { font: 400 13px/1.6 var(--mono); }
+.changes .sev { margin-right: 10px; }
 
 .status { display: inline-flex; align-items: center; gap: 7px; }
 .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
@@ -326,7 +339,7 @@ tbody :is(td, th) { padding: 8px 12px; border-bottom: 1px solid var(--line); ver
 
 /* The explorer */
 
-.filters { display: grid; gap: 10px; margin-bottom: 18px; }
+.filters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin-bottom: 18px; }
 .search { display: flex; align-items: center; gap: 8px; }
 .search input[type=search] { flex: 1; min-height: 42px; padding: 8px 14px; font: 400 14px/1.4 var(--mono); }
 .search select { min-height: 42px; }
@@ -356,13 +369,14 @@ tbody :is(td, th) { padding: 8px 12px; border-bottom: 1px solid var(--line); ver
 .entries th:nth-child(1) { width: 194px; }
 .entries th:nth-child(2) { width: 94px; }
 .entries th:nth-child(3) { width: 138px; }
-.entries th:nth-child(5) { width: 158px; }
+.entries th:nth-child(5) { width: 190px; }
 .entries tbody td { padding-block: 5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .entries tbody tr { position: relative; transition: background-color .08s; }
 .entries tbody tr:hover { background: var(--panel); }
 .entries tbody tr[aria-current] { background: var(--chosen); }
 .entries .service, .entries .source, .feed .service { color: var(--ink-2); font-size: 13px; }
-.entries .source { color: var(--ink-3); }
+.entries .source > div { display: flex; color: var(--ink-3); }
+.source span { overflow: hidden; text-overflow: ellipsis; }
 .entries .message button { display: block; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 400 13px/1.55 var(--mono); text-align: left; }
 .entries .message button::after { content: ""; position: absolute; inset: 0; }
 .entries .message button:focus-visible { outline: 0; }
@@ -381,7 +395,7 @@ tbody :is(td, th) { padding: 8px 12px; border-bottom: 1px solid var(--line); ver
 
 /* Errors */
 
-.groups .message { width: 48%; }
+.groups .message { width: 52%; }
 .groups .message button { font: 400 13.5px/1.5 var(--mono); text-align: left; overflow-wrap: anywhere; }
 .groups .message button::before { content: ""; display: inline-block; width: 6px; height: 6px; margin: 0 10px 2px 1px; border: solid var(--ink-3); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .12s; }
 .groups .message button[aria-expanded=true]::before { transform: rotate(45deg); }
@@ -405,12 +419,14 @@ section > .hint { margin-bottom: 8px; }
 .watching .lamp { border-color: var(--notice); background: var(--notice); }
 .watching [data-state=waiting] .lamp { border-color: var(--warn); background: none; }
 .warnings { margin-bottom: 10px; padding: 9px 14px; border-left: 3px solid var(--error); background: var(--panel); border-radius: 0 4px 4px 0; }
-.pulse { display: flex; align-items: flex-end; gap: 2px; height: 64px; margin: 18px 0 var(--gap); border-bottom: 1px solid var(--edge); }
-.pulse span { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; max-width: 24px; }
+.arrivals { margin: 20px 0 var(--gap); }
+.pulse { display: flex; align-items: flex-end; gap: 2px; height: 64px; border-bottom: 1px solid var(--edge); }
+.pulse span { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
 .pulse i { border-radius: 0; }
 .pulse i:first-child { border-radius: 2px 2px 0 0; }
 .feed.tall { margin-top: 10px; max-height: max(420px, calc(100dvh - 380px)); overflow: auto; }
-.feed.tall li { grid-template-columns: 98px 82px minmax(0, 116px) minmax(0, 1fr); }
+.columns.arriving { grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr); }
+.feed.tall li { grid-template-columns: 98px 78px minmax(0, 92px) minmax(0, 1fr); }
 .feed.tall .service { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Datasets and reports */
@@ -431,10 +447,15 @@ form > details > label { max-width: 560px; }
 .queue [data-state=failed] > span:last-child { color: var(--ink); }
 .queue [data-state] > b::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 9px; border-radius: 2px; background: var(--notice); }
 .queue [data-state=failed] > b::before { background: var(--error); }
+.make > .button { justify-self: start; }
 .make { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; align-items: end; margin-top: 12px; }
 .versus { align-items: end; margin-bottom: 24px; }
 .versus label { flex: 0 1 340px; }
 .verdict { font-size: 18px; line-height: 1.45; }
+
+@media (min-width: 1200px) {
+  .filters .menu-list { left: auto; right: 0; }
+}
 
 /* Tablets: the names of the pages give way */
 
@@ -451,10 +472,13 @@ form > details > label { max-width: 560px; }
   .results:has(.drawer:not([hidden])) .entries :is(th, td):nth-child(3) { display: table-cell; }
   .drawer { position: fixed; z-index: 40; inset: 0 0 0 auto; width: min(480px, 100vw); max-height: none; border-width: 0 0 0 1px; border-color: var(--edge); border-radius: 0; box-shadow: -14px 0 40px rgb(0 0 0 / 50%); }
   .entries :is(th, td):nth-child(5) { display: none; }
+  .entries th:nth-child(1) { width: 184px; }
+  .entries th:nth-child(2) { width: 86px; }
+  .entries th:nth-child(3) { width: 106px; }
 }
 
 @media (max-width: 860px) {
-  .columns, .columns.wide-left { grid-template-columns: minmax(0, 1fr); }
+  .columns, .columns.wide-left, .columns.arriving { grid-template-columns: minmax(0, 1fr); }
   .groups :is(th, td):nth-child(2) { display: none; }
   .groups .detail td { display: table-cell; }
 }
@@ -478,24 +502,28 @@ form > details > label { max-width: 560px; }
   main { padding: 20px 16px 40px; }
   h1 { font-size: 23px; }
   .heading { margin-bottom: 18px; }
-  .heading .menu-list { left: 0; right: auto; }
+  .heading:not(:has(.about)) > div:first-child { flex-basis: 120px; }
+  .heading:has(.about) .menu-list { left: 0; right: auto; }
   .button, input:not([type=checkbox], [type=file]), select { min-height: 40px; }
   input, select { font-size: 16px !important; }
   .figures { display: grid; grid-template-columns: 1fr 1fr; }
   .figures > div, .figures > div:first-child { padding: 11px 14px; border-top: 1px solid var(--line); margin-top: -1px; }
   .figures > div:nth-child(odd) { padding-left: 0; border-left: 0; margin-left: 0; }
+  .figures > div:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .figures strong { font-size: 24px; }
   .search { flex-wrap: wrap; }
   .search input[type=search] { flex: 1 0 100%; }
   .search select { flex: 1; }
-  .levels { flex-wrap: nowrap; overflow-x: auto; margin-inline: -16px; padding: 2px 16px; scrollbar-width: none; }
+  .filters .fill { display: none; }
+  .levels { flex: 1 0 calc(100% + 32px); min-width: 0; flex-wrap: nowrap; overflow-x: auto; margin-inline: -16px; padding: 2px 16px; scrollbar-width: none; }
   .levels button { min-height: 36px; flex: none; }
+  .matches + .chart :is(.hint, .twin) { display: none; }
   .pager .fill { flex: 1 0 100%; }
   .pager .place { flex: 1; }
   .pager select { flex: 1; }
 
   .entries, .entries tbody { display: block; }
-  .entries thead { position: absolute; clip-path: inset(50%); }
+  .entries thead { position: absolute; display: block; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .entries tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; padding: 9px 0; border-bottom: 1px solid var(--line); }
   .entries tbody td, .results:has(.drawer:not([hidden])) .entries td:nth-child(3) { display: block; padding: 0; border: 0; }
   .entries tbody td.source { display: none; }
@@ -507,21 +535,22 @@ form > details > label { max-width: 560px; }
   .feed li, .feed.tall li { grid-template-columns: auto auto 1fr; gap: 1px 12px; padding: 8px 0; }
   .feed a { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
   .groups, .groups tbody { display: block; }
-  .groups thead { position: absolute; clip-path: inset(50%); }
+  .groups thead { position: absolute; display: block; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .groups tbody tr { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 11px 0; border-bottom: 1px solid var(--line); }
   .groups tbody td, .groups tbody .detail td { display: block; width: auto; padding: 0; border: 0; }
   .groups tbody td.message, .groups tbody .detail td { flex: 1 0 100%; min-width: 0; }
   .groups tr:has([aria-expanded=true]) { border: 0; }
   .groups .amount { min-width: 96px; }
-  .plain.stack, .plain.stack tbody { display: block; }
-  .plain.stack thead { position: absolute; clip-path: inset(50%); }
-  .plain.stack tbody tr { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 14px; padding: 13px 0; border-bottom: 1px solid var(--line); }
+  .plain.stack, .plain.stack tbody { display: block; min-width: 0; }
+  .plain.stack thead { position: absolute; display: block; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .plain.stack tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 14px; padding: 13px 0; border-bottom: 1px solid var(--line); }
   .plain.stack tbody :is(td, th) { padding: 0; border: 0; }
-  .plain.stack tbody th, .plain.stack .covers, .plain.stack .end { grid-column: 1 / -1; }
+  .plain.stack tbody th, .plain.stack .covers, .plain.stack td:last-child { grid-column: 1 / -1; }
   .plain.stack td[data-l]::before { content: attr(data-l) "  "; color: var(--ink-3); font-size: 13px; }
   .plain.stack .end { justify-content: flex-start; margin-top: 6px; }
+  .plain.stack td.number { text-align: left; }
   .plain.stack .end .menu-list { left: 0; right: auto; }
-  .plain.stack tr:has(td > input) { grid-template-columns: auto 1fr 1fr; }
+  .plain.stack tr:has(td > input) { grid-template-columns: auto repeat(2, minmax(0, 1fr)); }
   .plain.stack tr:has(td > input) th { grid-column: 2 / -1; }
   .plain.stack tr:has(td > input) td[data-l=State] { grid-column: 1 / -1; }
   .plain.stack tr:has(td > input) td:is([data-l=Entries], [data-l=Warnings]) { grid-column: 1 / 3; }
@@ -647,7 +676,7 @@ const chartjs = () => library ??= import('/assets/vendor/chart.umd.min.js').then
     padding: 10, cornerRadius: 4, boxWidth: 10, boxHeight: 2, boxPadding: 6, displayColors: true, caretSize: 0, multiKeyBackground: 'transparent',
   });
   return Chart;
-});
+}, error => { library = undefined; throw error; });
 
 const color = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -666,8 +695,8 @@ const axis = extra => ({ border: { color: color('--edge') }, grid: { color: colo
 /** Text for a moment on the axis, as short as the whole period allows. */
 function tick(ms, whole) {
   const text = instant(ms);
-  if (whole > 40 * 86_400_000) return text.slice(0, 10);
-  if (whole > 2 * 86_400_000) return `${text.slice(5, 10)} ${text.slice(11, 16)}`;
+  if (whole > 300 * 86_400_000) return text.slice(0, 10);
+  if (whole > 40 * 86_400_000 || ms % 86_400_000 === 0) return new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
   return whole > 600_000 ? text.slice(11, 16) : text.slice(11, 19);
 }
 
@@ -767,7 +796,7 @@ export class Timeline {
       interaction: { mode: 'index', intersect: false, axis: 'x' },
       scales: {
         x: axis({ type: 'linear', stacked: true, offset: false, grid: { display: false },
-          afterBuildTicks: scale => { scale.ticks = ticks(scale.min, scale.max, Math.max(2, scale.width / 90)).map(value => ({ value })); },
+          afterBuildTicks: scale => { scale.ticks = ticks(scale.min, scale.max, Math.max(2, scale.width / 76)).map(value => ({ value })); },
           ticks: { autoSkip: false, maxRotation: 0, padding: 6, callback: value => tick(value, this.#data.to - this.#data.from) } }),
         y: axis({ stacked: true, beginAtZero: true, border: { display: false }, ticks: { maxTicksLimit: 5, padding: 8, precision: 0, callback: value => value < 10_000 ? count(value) : compact(value) } }),
       },
@@ -886,14 +915,14 @@ export class Pairs {
 
 /**
  * A ranking with bars on one baseline. Rows have a `name`, a `value`, what to print for it, and
- * maybe `parts` that divide the bar, or a `href`.
+ * maybe `parts` that divide the bar, or a `href`. `isLog` is for names that are messages.
  */
-export function bars(rows, { most = Math.max(...rows.map(r => r.value), 1) } = {}) {
-  return h('ol', { class: 'bars' }, rows.map(r => {
+export function bars(rows, { most = Math.max(...rows.map(r => r.value), 1), isLog = false } = {}) {
+  return h('ol', { class: isLog ? 'bars log' : 'bars' }, rows.map(r => {
     const name = r.href ? h('a', { href: r.href }, r.name) : h('span', {}, r.name);
     const parts = r.parts ?? [{ value: r.value, swatch: r.swatch ?? 'rest' }];
     return h('li', { title: r.title },
-      h('span', { class: 'bar-name' }, r.lead, name),
+      h('span', { class: 'bar-name' }, name),
       h('span', { class: 'bar-value' }, r.text ?? count(r.value)),
       h('span', { class: 'bar', 'aria-hidden': 'true' }, parts.filter(p => p.value > 0).map(p => h('i', { class: `swatch ${p.swatch}`, width: `${Math.max(p.value / most * 100, 0.4)}%` }))));
   }));
@@ -1012,6 +1041,9 @@ export function time(text) {
   const [seconds, fraction] = clock.split('.');
   return `${day} ${seconds}${fraction ? `.${fraction.slice(0, 3).padEnd(3, '0')}` : ''}`;
 }
+
+/** The end of a long path, where the name of the file is. */
+export const tail = (text, most = 34) => text.length > most ? `…${text.slice(1 - most)}` : text;
 
 export const minute = text => time(text).slice(0, 16);
 
@@ -1204,7 +1236,8 @@ export class Panel {
 }
 "# }
         Packed { path: "assets/js/main.js", is_text: true, body: r#"// Starts the dashboard: shows the page that the address names, and the state of the connection.
-import { fill, notify } from './dom.js';
+import { h, fill, notify } from './dom.js';
+import { blank } from './load.js';
 import { current, go } from './route.js';
 import { live } from './live.js';
 import { count } from './format.js';
@@ -1236,8 +1269,17 @@ async function show() {
   }
   showScope(Boolean(entry.scope) && !route.id);
   if (shown.key === key) return shown.page.update?.(route);
-  const { default: open } = await entry.load();
+  let open;
+  try { ({ default: open } = await entry.load()); } catch { /* the server is gone */ }
   if (mine !== turn) return;
+  if (!open) {
+    shown.page?.close?.();
+    shown = { key: null, page: null };
+    const failure = blank('No connection to the server', 'This page could not be loaded. Is "logforge serve" still running?', h('button', { type: 'button', class: 'button', on: { click: show } }, 'Try again'));
+    failure.setAttribute('role', 'alert');
+    fill(main, failure);
+    return;
+  }
   const isFirst = shown.key === null;
   shown.page?.close?.();
   document.title = `${entry.title} - LogForge`;
@@ -1253,14 +1295,14 @@ async function show() {
 /** The lamp in the corner: whether the page hears from the server, and what that says. */
 function lamp() {
   const place = document.getElementById('connection'), text = document.getElementById('connection-text');
-  const show = () => {
+  const tell = () => {
     const files = live.monitor?.watching ? live.monitor.files.length : 0;
     const state = live.state !== 'open' ? live.state : files ? 'watching' : 'open';
     place.dataset.state = state;
     const words = { connecting: 'Connecting', lost: 'No connection', open: 'Connected', watching: `Watching ${count(files)} file${files === 1 ? '' : 's'}` }[state];
     if (text.textContent !== words) text.textContent = words;
   };
-  for (const name of ['state', 'monitor', 'status']) live.on(name, show);
+  for (const name of ['state', 'monitor', 'status']) live.on(name, tell);
   live.on('burst', b => notify(`Many errors: ${count(b.errors)} in ${b.seconds} seconds, where ${count(Math.round(b.usual))} are usual.`, 'error'));
 }
 
@@ -1276,10 +1318,13 @@ document.addEventListener('keydown', e => {
 });
 
 addEventListener('hashchange', show);
+// A page that could not be loaded comes when the server is back.
+live.on('state', () => { if (live.state === 'open' && !shown.page) show(); });
 lamp();
 live.start();
 startScope();
-show();
+// The other pages are fetched when there is nothing else to do, so that they open at once.
+show().then(() => setTimeout(() => { for (const p of Object.values(PAGES)) p.load().catch(() => {}); }, 1000));
 "# }
         Packed { path: "assets/js/pages/datasets.js", is_text: true, body: r#"// Uploads, the datasets that are stored, and what one of them holds.
 import { h, fill, icon, ICONS, notify, confirm } from '../dom.js';
@@ -1294,6 +1339,8 @@ import { heading, section, figures, severityBars, serviceBars, covers, steps } f
 const FORMATS = [['', 'Find out'], ['text', 'Text'], ['json', 'JSON'], ['csv', 'CSV']];
 const LINES = [['', 'Indented lines continue an entry'], ['timestamp', 'Lines without a time continue an entry'], ['off', 'Every line is an entry']];
 const OUTCOMES = { imported: 'stored', continued: 'stored what was new', known: 'was stored before', failed: 'could not be read' };
+
+const NUMBERS = new Set(['Size', 'Entries', 'Errors', 'Warnings']);
 
 const options = (name, label, list) => h('label', {}, label, h('select', { name }, list.map(([value, text]) => h('option', { value }, text))));
 
@@ -1310,7 +1357,7 @@ function openOne(main, id) {
   const title = h('h1', {}, `Dataset ${id}`), about = h('p', { class: 'about' }), numbers = h('div'), levels = h('div'), services = h('div'), files = h('tbody');
   const toLogs = params => link('logs', { dataset: id, ...params });
   const panel = new Panel(numbers, timeline.node, h('div', { class: 'columns' }, section('Severity', null, levels), section('Services', null, services)),
-    section('Files', null, h('div', { class: 'scroll' }, h('table', { class: 'plain' }, h('thead', {}, h('tr', {}, ['File', 'Size', 'Entries', 'Errors', 'Warnings', ''].map(t => h('th', { scope: 'col' }, t)))), files))));
+    section('Files', null, h('div', { class: 'scroll' }, h('table', { class: 'plain' }, h('thead', {}, h('tr', {}, ['File', 'Size', 'Entries', 'Errors', 'Warnings', ''].map(t => h('th', { scope: 'col', class: NUMBERS.has(t) ? 'number' : undefined }, t || h('span', { class: 'unseen' }, 'Remark'))))), files))));
   main.append(h('a', { class: 'more', href: '#/datasets' }, 'All datasets'),
     h('header', { class: 'heading' }, h('div', {}, title, about), h('div', { class: 'row' }, h('a', { class: 'button main', href: toLogs() }, 'Open in the explorer'), h('a', { class: 'button', href: link('overview', { dataset: id }) }, 'Overview'))), panel.node);
   panel.load(signal => Promise.all([get(`datasets/${encodeURIComponent(id)}`, {}, signal), get('stats', { dataset: id, top: 8, steps: steps() }, signal)]), ([{ dataset: d, files: list }, { report: r }]) => {
@@ -1321,7 +1368,7 @@ function openOne(main, id) {
     if (r.timeline.length) timeline.show(r);
     fill(levels, severityBars(r, toLogs));
     fill(services, r.services.length ? serviceBars(r, toLogs) : h('p', { class: 'quiet' }, 'No entry names a service.'));
-    fill(files, list.map(f => h('tr', {}, h('th', { scope: 'row' }, f.path), h('td', {}, bytes(f.bytes)), h('td', {}, count(f.stored)), h('td', {}, count(f.errors)), h('td', {}, count(f.warnings)),
+    fill(files, list.map(f => h('tr', {}, h('th', { scope: 'row' }, f.path), h('td', { class: 'number' }, bytes(f.bytes)), h('td', { class: 'number' }, count(f.stored)), h('td', { class: 'number' }, count(f.errors)), h('td', { class: 'number' }, count(f.warnings)),
       h('td', {}, f.error ?? (f.continues_dataset ? h('a', { href: `#/datasets/${f.continues_dataset}` }, `continues dataset ${f.continues_dataset}`) : '')))));
   });
   return { close() { panel.stop(); timeline.destroy(); } };
@@ -1398,8 +1445,8 @@ export default function open(main, route) {
 
   // The list
   const rows = h('tbody'), rest = h('p', { class: 'hint' });
-  const compare = h('button', { type: 'button', class: 'button', disabled: true, on: { click: () => { const [a, b] = [...picked].sort((x, y) => x - y); go(link('reports/compare', { old: a, new: b })); } } }, 'Compare two');
-  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['', 'Dataset', 'State', 'Entries', 'Errors', 'Warnings', 'Stored', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
+  const compare = h('button', { type: 'button', class: 'button', disabled: true, on: { click: () => { const [a, b] = [...picked].sort((x, y) => x - y); go(link('reports/compare', { old: a, new: b })); } } }, 'Compare chosen');
+  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['', 'Dataset', 'State', 'Entries', 'Errors', 'Warnings', 'Stored', ''].map(t => h('th', { scope: 'col', class: NUMBERS.has(t) ? 'number' : undefined }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
   const panel = new Panel(table, rest);
   main.append(heading('Datasets', h('p', { class: 'about' }, 'Each upload, import or time of watching makes one dataset.')), section('Add logs', null, zone, form, importForm, list), section('Stored datasets', compare, panel.node));
 
@@ -1431,9 +1478,9 @@ export default function open(main, route) {
       h('td', {}, h('input', { type: 'checkbox', value: String(d.id), checked: picked.includes(d.id), 'aria-label': `Choose ${d.name} to compare`, on: { change: e => pick(d.id, e.target.checked) } })),
       h('th', { scope: 'row' }, h('a', { href: `#/datasets/${d.id}` }, d.name), h('span', {}, ` #${d.id}`)),
       h('td', { 'data-l': 'State' }, h('span', { class: 'status', 'data-state': d.id === using ? 'running' : d.state }, d.id === using ? 'receives entries' : d.state)),
-      h('td', { 'data-l': 'Entries' }, count(d.stored)), h('td', { 'data-l': 'Errors' }, count(d.errors)), h('td', { 'data-l': 'Warnings' }, count(d.warnings)), h('td', { 'data-l': 'Stored', title: `${minute(d.started)} UTC` }, ago(d.started)),
-      h('td', { class: 'row end' }, h('a', { class: 'button', href: link('overview', { dataset: d.id, from: undefined, to: undefined, last: undefined }) }, 'Show'),
-        h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${d.name}`, title: d.id === using ? 'It receives the entries of watched files' : 'Delete', disabled: d.id === using, on: { click: () => drop(d) } }, icon(ICONS.bin))))));
+      h('td', { class: 'number', 'data-l': 'Entries' }, count(d.stored)), h('td', { class: 'number', 'data-l': 'Errors' }, count(d.errors)), h('td', { class: 'number', 'data-l': 'Warnings' }, count(d.warnings)), h('td', { 'data-l': 'Stored', title: `${minute(d.started)} UTC` }, ago(d.started)),
+      h('td', {}, h('div', { class: 'row end' }, h('a', { class: 'button', href: link('overview', { dataset: d.id, from: undefined, to: undefined, last: undefined }) }, 'Show'),
+        h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${d.name}`, title: d.id === using ? 'It receives the entries of watched files' : 'Delete', disabled: d.id === using, on: { click: () => drop(d) } }, icon(ICONS.bin)))))));
   }
 
   const read = async more => { if (more !== true) cursor = undefined; await panel.load(signal => get('datasets', { limit: 50, cursor }, signal), show); };
@@ -1449,7 +1496,7 @@ export default function open(main, route) {
 }
 "# }
         Packed { path: "assets/js/pages/errors.js", is_text: true, body: r#"// Which errors there are, how often each occurs, and when there were unusually many.
-import { h, fill, icon } from '../dom.js';
+import { h, fill } from '../dom.js';
 import { get } from '../api.js';
 import { Panel } from '../load.js';
 import { Timeline, bars } from '../charts.js';
@@ -1464,7 +1511,7 @@ const PAGE = 50;
 export default function open(main) {
   const zoom = (from, to) => change({ from, to, last: undefined });
   const timeline = new Timeline({ title: 'Errors over time', height: 200, pick: zoom, only: 'errors' });
-  const about = h('p', { class: 'about' }), numbers = h('div'), unusual = h('div'), kinds = h('div'), services = h('div'), rows = h('tbody'), rest = h('p', { class: 'hint' });
+  const about = h('p', { class: 'about' }), numbers = h('div'), unusual = h('div'), services = h('div'), rows = h('tbody'), rest = h('p', { class: 'hint' });
   const order = h('select', { 'aria-label': 'Order', on: { change: () => change({ sort: order.value === 'errors' ? undefined : order.value }) } }, h('option', { value: 'errors' }, 'Most errors first'), h('option', { value: 'latest' }, 'Latest first'));
   const table = h('table', { class: 'groups' }, h('caption', { class: 'unseen' }, 'Groups of similar errors'),
     h('thead', {}, h('tr', {}, ['Message', 'Category', 'Errors', 'Trend', 'Last seen (UTC)'].map(t => h('th', { scope: 'col' }, t)))), rows);
@@ -1472,12 +1519,11 @@ export default function open(main) {
     h('div', { class: 'columns' }, section('Unusual periods', null, unusual), section('Errors by service', null, services)),
     section('Similar errors', order, h('p', { class: 'hint' }, 'Messages that differ only in numbers, addresses and names are counted together.'), table, rest));
   main.append(heading('Errors', about), panel.node);
-  let limit = PAGE, shownScope, detail = null;
+  let limit = PAGE, shownScope, detail = null, groups = null, known;
 
-  function show([{ totals, report: r, complete }, { groups, more }]) {
+  function show([{ totals, report: r, complete }, page]) {
     fill(about, r.entries ? covers(r) : '', !complete && h('b', {}, ' The analysis ran out of time, so this covers only a part.'));
     if (!r.entries) return nothing(totals);
-    const known = new Map(r.error_groups.map(g => [g.template, g]));
     fill(numbers, figures([
       { label: 'Errors', value: r.errors, kind: 'error', note: `${percent(r.error_rate)} of ${plural(r.entries, 'entry', 'entries')}` },
       { label: 'Fatal', value: r.severities[0].entries, kind: 'fatal' },
@@ -1487,13 +1533,19 @@ export default function open(main) {
     timeline.show(r, r.anomalies.filter(a => !a.template && a.kind === 'error_burst'));
     fill(unusual, anomalies(r.anomalies.filter(a => a.kind === 'error_burst').slice(0, 8), a => zoom(a.start, a.end)));
     const failing = r.services.filter(s => s.errors > 0).sort((a, b) => b.errors - a.errors).slice(0, 8);
-    fill(services, failing.length ? bars(failing.map(s => ({ name: s.service, value: s.errors, swatch: 'error', text: [h('b', {}, compact(s.errors)), ` ${percent(s.errors / s.entries)} of its entries`], href: logs({ service: s.service, level: 'ERROR' }) }))) : h('p', { class: 'quiet' }, 'No service has errors.'));
+    fill(services, failing.length ? bars(failing.map(s => ({ name: s.service, value: s.errors, swatch: 'error', text: [h('b', {}, compact(s.errors)), h('span', { class: 'part long' }, `${percent(s.errors / s.entries)} of its entries`)], href: logs({ service: s.service, level: 'ERROR' }) }))) : h('p', { class: 'quiet' }, 'No service has errors.'));
+    groups = page.groups;
+    known = new Map(r.error_groups.map(g => [g.template, g]));
+    showGroups();
+    fill(rest, page.more && h('button', { type: 'button', class: 'button', on: { click: () => { limit += PAGE; read(); } } }, 'Show more'));
+  }
+
+  function showGroups() {
     detail?.close();
     detail = null;
     const most = Math.max(...groups.map(g => g.errors), 1), wanted = current().params.get('open');
     fill(rows, groups.map(g => group(g, known.get(g.template), most)));
     if (!groups.length) fill(rows, h('tr', {}, h('td', { colspan: 5, class: 'quiet' }, 'No errors.')));
-    fill(rest, more && h('button', { type: 'button', class: 'button', on: { click: () => { limit += PAGE; read(); } } }, 'Show more'));
     const row = wanted && [...rows.children].find(r => r.dataset.template === wanted);
     if (row) expand(row, groups.find(g => g.template === wanted), known.get(wanted));
   }
@@ -1535,7 +1587,15 @@ export default function open(main) {
     update({ params }) {
       order.value = params.get('sort') ?? 'errors';
       const now = JSON.stringify([scope(params).dataset, params.get('from'), params.get('to'), params.get('last'), params.get('sort')]);
-      if (now !== shownScope) limit = PAGE;
+      if (now === shownScope && groups) {
+        // Only another group was opened or closed.
+        const place = document.activeElement?.closest?.('tr')?.dataset.template;
+        showGroups();
+        [...rows.children].find(r => r.dataset.template === place)?.querySelector('button').focus({ preventScroll: true });
+        return;
+      }
+      limit = PAGE;
+      groups = null;
       shownScope = now;
       return read();
     },
@@ -1548,8 +1608,9 @@ import { h, fill, icon, ICONS } from '../dom.js';
 import { get } from '../api.js';
 import { stopped, reason, Latest } from '../load.js';
 import { count, compact, plural, time } from '../format.js';
+import { legend } from '../charts.js';
 import { live } from '../live.js';
-import { heading, section, severity, SEVERITIES, figures } from '../parts.js';
+import { heading, section, severity, SEVERITIES, figures, trend } from '../parts.js';
 import { link } from '../route.js';
 
 /** Entries kept in the list. */
@@ -1560,12 +1621,14 @@ const MOST = 500;
 const SLOT = 5000, SLOTS = 60;
 
 export default function open(main) {
-  let paused = false, start = live.totals, seen = live.last, waiting = 0, hidden = new Set(), reading = false, tally = {};
+  let paused = false, start = live.totals, seen = live.last, waiting = 0, reading = false, tally = {};
+  const hidden = new Set();
   const request = new Latest();
+  const opened = Date.now();
   const slots = Array.from({ length: SLOTS }, () => ({ entries: 0, errors: 0 }));
   let slotAt = Math.floor(Date.now() / SLOT);
 
-  const state = h('div', { class: 'watching' }), numbers = h('div'), pulse = h('div', { class: 'pulse', role: 'img' }), notice = h('p', { class: 'hint', role: 'status' });
+  const state = h('div', { class: 'watching' }), numbers = h('div'), pulse = h('div', { class: 'pulse', role: 'img' }), busiest = h('p', { class: 'hint' }), notice = h('p', { class: 'hint', role: 'status' });
   const list = h('ul', { class: 'feed tall', 'aria-label': 'New entries, newest first' });
   const levels = h('div', { class: 'levels', role: 'group', 'aria-label': 'Severities to show' });
   const fresh = h('div');
@@ -1573,8 +1636,9 @@ export default function open(main) {
   const empty = h('p', { class: 'quiet' }, 'Nothing has arrived since this page was opened. New entries appear here as soon as they are stored.');
 
   main.append(heading('Live', null, h('button', { type: 'button', class: 'button', on: { click: reset } }, 'Clear'), pauseButton),
-    state, numbers, pulse,
-    h('div', { class: 'columns wide-left' }, section('New entries', null, levels, notice, empty, list), section('Latest errors', h('a', { class: 'more', href: '#/errors?sort=latest' }, 'All errors'), fresh)));
+    state, numbers,
+    h('figure', { class: 'chart arrivals' }, h('figcaption', {}, h('span', { class: 'chart-title' }, `Arrivals in the last ${SLOT * SLOTS / 60_000} minutes`), legend([{ name: 'Errors', swatch: 'error' }, { name: 'Other entries', swatch: 'rest' }])), pulse, busiest),
+    h('div', { class: 'columns wide-left arriving' }, section('New entries', null, levels, notice, empty, list), section('Latest errors', h('a', { class: 'more', href: '#/errors?sort=latest' }, 'All errors'), fresh)));
 
   function pause(on) {
     paused = on;
@@ -1643,6 +1707,8 @@ export default function open(main) {
       column.append(rest, errors);
       return column;
     }));
+    const high = Math.max(...slots.map(s => s.entries));
+    fill(busiest, high ? `One column is ${SLOT / 1000} seconds. The highest has ${plural(high, 'entry', 'entries')}.` : 'Nothing has arrived yet.');
     const sum = slots.reduce((n, s) => n + s.entries, 0);
     pulse.setAttribute('aria-label', `${plural(sum, 'new entry', 'new entries')} in the last ${SLOT * SLOTS / 60_000} minutes`);
   }
@@ -1693,7 +1759,7 @@ export default function open(main) {
     const signal = errorRequest.signal();
     try {
       const { groups } = await get('errors/groups', { sort: 'latest', limit: 8 }, signal);
-      fill(fresh, groups.length ? h('ul', { class: 'latest' }, groups.map(g => h('li', {}, h('a', { href: `#/errors?sort=latest&open=${encodeURIComponent(g.template)}` }, g.template), h('span', {}, `${plural(g.errors, 'time')}, last ${g.last ? time(g.last).slice(0, 19) : 'at an unknown time'}`)))) : h('p', { class: 'quiet' }, 'No errors are stored.'));
+      fill(fresh, groups.length ? h('ul', { class: 'latest' }, groups.map(g => h('li', {}, h('a', { href: `#/errors?sort=latest&open=${encodeURIComponent(g.template)}` }, g.template), h('span', {}, g.first && Date.parse(g.first) >= opened && [trend('new'), ' since this page was opened, '], `${plural(g.errors, 'time')}, last ${g.last ? time(g.last).slice(0, 19) : 'at an unknown time'}`)))) : h('p', { class: 'quiet' }, 'No errors are stored.'));
     } catch (error) { if (!stopped(error)) fill(fresh, h('p', { class: 'quiet' }, reason(error))); }
   }
 
@@ -1715,6 +1781,13 @@ export default function open(main) {
     live.on('status', () => { if (start === null) { start = live.totals; seen = live.last; lastErrors = live.totals.errors; showNumbers(); } showState(); }),
     live.on('monitor', showState), live.on('state', showState), live.on('burst', showState),
   ];
+  // The server tells when the state of a file changes, but not of each entry that it stored.
+  const statusRequest = new Latest();
+  let asking;
+  offs.push(live.on('entries', () => asking ??= setTimeout(async () => {
+    asking = undefined;
+    try { live.monitor = await get('monitor', {}, statusRequest.signal()); showState(); } catch { /* the lamp tells of a lost connection */ }
+  }, 1000)));
   let lastErrors = live.totals?.errors;
   const clock = setInterval(movePulse, SLOT);
   live.keep = true;
@@ -1724,7 +1797,7 @@ export default function open(main) {
   movePulse();
   readErrors();
 
-  return { close() { live.keep = false; clearInterval(clock); request.stop(); errorRequest.stop(); offs.forEach(off => off()); } };
+  return { close() { live.keep = false; clearInterval(clock); clearTimeout(asking); request.stop(); errorRequest.stop(); statusRequest.stop(); offs.forEach(off => off()); } };
 }
 "# }
         Packed { path: "assets/js/pages/logs.js", is_text: true, body: r#"// The explorer: search, filters, pages of entries, and one entry in full.
@@ -1817,18 +1890,20 @@ export default function open(main) {
   const rows = h('tbody'), note = h('p', { class: 'hint', role: 'status' });
   const table = h('table', { class: 'entries' }, h('caption', { class: 'unseen' }, 'Entries. Use the arrow keys to move between them.'),
     h('thead', {}, h('tr', {}, ['Time (UTC)', 'Severity', 'Service', 'Message', 'Source'].map(t => h('th', { scope: 'col' }, t)))), rows);
-  const step = (path, text, run) => h('button', { type: 'button', class: 'button', on: { click: run } }, icon(path), text);
-  const before = step(ICONS.back, 'Previous', () => { cursors.pop(); turn(); });
-  const after = step(ICONS.next, 'Next', () => { cursors.push(page.next); turn(); });
+  const step = (run, ...content) => h('button', { type: 'button', class: 'button', on: { click: run } }, content);
+  const before = step(() => { cursors.pop(); turn(); }, icon(ICONS.back), 'Previous');
+  const after = step(() => { cursors.push(page.next); turn(); }, 'Next', icon(ICONS.next));
   const place = h('span', { class: 'place' });
+  const newer = h('button', { type: 'button', class: 'plain-link', hidden: true, on: { click: () => { newer.hidden = true; cursors = [null]; read(); offerCount(filters(current().params)); } } }, 'New entries were stored. Show them');
+  const hear = live.on('entries', () => { newer.hidden = false; });
   const results = new Panel(table, note);
   const drawer = h('aside', { class: 'drawer', hidden: true, 'aria-label': 'One entry' });
   const exports = menu('Export', ICONS.download, [['csv', 'CSV'], ['jsonl', 'JSON Lines'], ['text', 'Text']].map(([format, text]) => h('button', { type: 'button', on: { click: () => download(format) } }, text)));
 
   main.append(heading('Explorer', null, exports),
-    h('div', { class: 'filters' }, h('div', { class: 'search' }, search, mode, h('label', { class: 'check' }, sensitive, 'Match case')), severities, h('div', { class: 'row' }, serviceMenu, moreButton), more, active),
+    h('div', { class: 'filters' }, h('div', { class: 'search' }, search, mode, h('label', { class: 'check' }, sensitive, 'Match case')), h('div', { class: 'row' }, severities, h('span', { class: 'fill' }), serviceMenu, moreButton), more, active),
     summary, timeline.node,
-    h('div', { class: 'results' }, h('div', { class: 'list' }, h('div', { class: 'row pager' }, sort, size, h('span', { class: 'fill' }), place, before, after), results.node), drawer));
+    h('div', { class: 'results' }, h('div', { class: 'list' }, h('div', { class: 'row pager' }, sort, size, newer, h('span', { class: 'fill' }), place, before, after), results.node), drawer));
   timeline.node.hidden = true;
 
   // The list takes one stop of the Tab key, and the arrow keys move inside it.
@@ -1880,7 +1955,7 @@ export default function open(main) {
     fill(rows, p.entries.map((e, i) => h('tr', { 'data-id': e.id, 'aria-current': String(e.id) === chosen && 'true' },
       h('td', { class: 'when' }, e.timestamp ? time(e.timestamp) : h('span', { class: 'quiet' }, 'no time')), h('td', {}, severity(e.severity)), h('td', { class: 'service' }, e.service ?? ''),
       h('td', { class: 'message' }, h('button', { type: 'button', tabIndex: i ? -1 : 0, on: { click: () => change({ entry: e.id }, true), focus: focused } }, marked(e.message || '(no message)', f))),
-      h('td', { class: 'source' }, `${e.source}:${e.line}`))));
+      h('td', { class: 'source', title: `${e.source}:${e.line}` }, h('div', {}, h('span', {}, e.source), `:${e.line}`)))));
   }
 
   /** The Tab key returns to the entry that was used last. */
@@ -1933,7 +2008,7 @@ export default function open(main) {
     put(e.category, f.category?.[0] ?? '');
     serviceMenu.firstChild.textContent = f.service ? `Service: ${f.service.length === 1 ? f.service[0] : f.service.length}` : 'Service';
     sort.value = `${params.get('sort') ?? 'time'} ${params.get('order') ?? 'desc'}`;
-    const chip = (text, params) => h('button', { type: 'button', class: 'chip', title: 'Remove this filter', on: { click: () => set(params) } }, text, icon(ICONS.close));
+    const chip = (text, without) => h('button', { type: 'button', class: 'chip', title: 'Remove this filter', on: { click: () => set(without) } }, text, icon(ICONS.close));
     const chips = [];
     if (f.level) chips.push(chip(`${f.level} or worse`, { level: undefined }));
     if (f.group) chips.push(chip(`error group ${f.group}`, { group: undefined }));
@@ -2016,6 +2091,7 @@ export default function open(main) {
       const now = JSON.stringify([f, [...SCOPE, ...ORDER].map(n => params.get(n))]);
       if (now !== shownFilters) {
         shownFilters = now;
+        newer.hidden = true;
         cursors = [null];
         showFilters(params, f);
         read();
@@ -2023,7 +2099,7 @@ export default function open(main) {
       }
       showEntry(params.get('entry'));
     },
-    close() { typed.cancel(); results.stop(); counting.stop(); entry.stop(); exporting.stop(); timeline.destroy(); },
+    close() { hear(); typed.cancel(); results.stop(); counting.stop(); entry.stop(); exporting.stop(); timeline.destroy(); },
   };
 }
 "# }
@@ -2032,7 +2108,7 @@ import { h, fill } from '../dom.js';
 import { get } from '../api.js';
 import { Panel, blank } from '../load.js';
 import { Timeline } from '../charts.js';
-import { count, percent, plural, ago, minute, time } from '../format.js';
+import { percent, plural, ago, minute, time } from '../format.js';
 import { scope, link, change } from '../route.js';
 import { live, follow } from '../live.js';
 import { heading, section, figures, severity, severityBars, serviceBars, errorBars, anomalies, keywords, covers, steps, logs } from '../parts.js';
@@ -2072,11 +2148,13 @@ export default function open(main) {
       { label: 'Information', value: info, note: `${percent(info / r.entries)} of entries` },
       { label: 'Datasets stored', value: totals.datasets, note: running ? '1 receives entries now' : 'none receives entries now' },
     ]));
-    timeline.show(r, r.anomalies.filter(a => !a.template));
+    timeline.show(r, r.anomalies.filter(a => !a.template && a.kind !== 'volume_burst'));
     fill(errors, r.error_groups.length ? errorBars(r, g => link('errors', { open: g.template })) : h('p', { class: 'quiet' }, 'No errors.'));
     fill(levels, severityBars(r, logs));
     fill(services, r.services.length ? serviceBars(r, logs) : h('p', { class: 'quiet' }, 'No entry names a service.'));
-    fill(unusual, anomalies(r.anomalies.slice(0, 6), a => zoom(a.start, a.end)));
+    // Errors first: that there are more entries in the morning than at night is seldom a problem.
+    const order = ['error_burst', 'volume_drop', 'volume_burst'];
+    fill(unusual, anomalies(r.anomalies.filter(a => !a.template).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind)).slice(0, 6), a => zoom(a.start, a.end)));
     fill(common, keywords(r.keywords));
   };
 
@@ -2105,8 +2183,8 @@ import { h, fill, icon, ICONS, notify, confirm } from '../dom.js';
 import { get, post, remove, address } from '../api.js';
 import { Panel, blank, reason } from '../load.js';
 import { Timeline, Pairs, bars } from '../charts.js';
-import { count, compact, plural, minute, percent, ago } from '../format.js';
-import { scope, link, go, change, current } from '../route.js';
+import { count, compact, plural, minute, percent, ago, tail } from '../format.js';
+import { scope, go, change, current } from '../route.js';
 import { datasetName, knownDatasets } from '../scope.js';
 import { heading, section, figures, severity, severityBars, serviceBars, errorBars, anomalies, keywords, covers, menu, save, trend, words, steps, CATEGORIES } from '../parts.js';
 
@@ -2144,12 +2222,12 @@ function openOne(main, id) {
       { label: 'Entries', value: r.entries }, { label: 'Errors', value: r.errors, kind: 'error', note: `${percent(r.error_rate)} of entries` }, { label: 'Warnings', value: r.warnings, kind: 'warn' },
       { label: 'Different errors', value: r.error_group_count }, { label: 'Services', value: r.service_count }]));
     timeline.node.hidden = !r.timeline.length;
-    if (r.timeline.length) timeline.show(r, r.anomalies.filter(a => !a.template));
+    if (r.timeline.length) timeline.show(r, r.anomalies.filter(a => !a.template && a.kind !== 'volume_burst'));
     fill(parts.errors, r.error_groups.length ? errorBars(r) : none('No errors.'));
     fill(parts.levels, severityBars(r));
     fill(parts.services, r.services.length ? serviceBars(r) : none('No entry names a service.'));
     fill(parts.unusual, anomalies(r.anomalies.slice(0, 8)));
-    fill(parts.messages, bars(r.message_groups.map(g => ({ name: g.template, title: g.example, value: g.entries, parts: [{ value: g.errors, swatch: 'error' }, { value: g.warnings, swatch: 'warn' }, { value: g.entries - g.errors - g.warnings, swatch: 'rest' }] }))));
+    fill(parts.messages, bars(r.message_groups.map(g => ({ name: g.template, title: g.example, value: g.entries, parts: [{ value: g.errors, swatch: 'error' }, { value: g.warnings, swatch: 'warn' }, { value: g.entries - g.errors - g.warnings, swatch: 'rest' }] })), { isLog: true }));
     fill(parts.common, keywords(r.keywords));
   });
   return { close() { panel.stop(); timeline.destroy(); } };
@@ -2160,7 +2238,7 @@ const CHANGES = { new: 'appeared', rising: 'rose', steady: 'did not change more 
 /** Two datasets side by side. */
 function openComparison(main) {
   const choice = (name, label) => h('label', {}, label, h('select', { name, on: { change: e => change({ [name]: e.target.value }) } }));
-  const before = choice('old', 'Before'), after = choice('new', 'After'), body = h('div');
+  const before = choice('old', 'Before'), after = choice('new', 'After'), body = h('div', { class: 'stacked' });
   const actions = h('button', { type: 'button', class: 'button', hidden: true, on: { click: () => save([JSON.stringify(shown, null, 2)], `logforge-compare-${current().params.get('old')}-${current().params.get('new')}.json`, 'application/json') } }, icon(ICONS.download), 'Save as JSON');
   const panel = new Panel(body);
   let shown, charts = [];
@@ -2168,9 +2246,9 @@ function openComparison(main) {
     h('div', { class: 'row versus' }, before, h('button', { type: 'button', class: 'button bare', 'aria-label': 'Swap the two', title: 'Swap', on: { click: () => change({ old: current().params.get('new'), new: current().params.get('old') }) } }, icon('M5 3 2 6l3 3M2 6h9M11 7l3 3-3 3M14 10H5')), after), panel.node);
 
   const groups = (title, list, total, text) => list.length > 0 && section(title, h('span', { class: 'hint' }, total > list.length ? `${list.length} of ${count(total)}` : count(total)),
-    h('div', { class: 'scroll' }, h('table', { class: 'plain changes' }, h('caption', { class: 'unseen' }, title), h('thead', {}, h('tr', {}, ['Error', 'Before', 'After', text].map(t => h('th', { scope: 'col' }, t)))),
-      h('tbody', {}, list.map(g => h('tr', {}, h('th', { scope: 'row', title: g.example }, severity(g.severity), ' ', g.template), h('td', {}, count(g.before)), h('td', {}, count(g.after)),
-        h('td', {}, trend(g.change), ` ${g.before_per_1000.toFixed(1)} to ${g.after_per_1000.toFixed(1)}`)))))));
+    h('div', { class: 'scroll' }, h('table', { class: 'plain changes stack' }, h('caption', { class: 'unseen' }, title), h('thead', {}, h('tr', {}, ['Error', 'Before', 'After', text].map((t, i) => h('th', { scope: 'col', class: i === 1 || i === 2 ? 'number' : undefined }, t)))),
+      h('tbody', {}, list.map(g => h('tr', {}, h('th', { scope: 'row', title: g.example }, severity(g.severity), ' ', g.template), h('td', { class: 'number', 'data-l': 'Before' }, count(g.before)), h('td', { class: 'number', 'data-l': 'After' }, count(g.after)),
+        h('td', { 'data-l': text }, trend(g.change), ` ${g.before_per_1000.toFixed(1)} to ${g.after_per_1000.toFixed(1)}`)))))));
 
   function show(c, names) {
     shown = c;
@@ -2192,7 +2270,7 @@ function openComparison(main) {
   }
 
   return {
-    async update({ params }) {
+    update({ params }) {
       const [a, b] = [params.get('old') ?? '', params.get('new') ?? ''];
       actions.hidden = true;
       panel.load(async signal => {
@@ -2200,10 +2278,10 @@ function openComparison(main) {
         const list = knownDatasets().length ? knownDatasets() : (await get('datasets', { limit: 200 }, signal)).datasets;
         for (const [label, value] of [[before, a], [after, b]]) {
           const select = label.querySelector('select');
-          fill(select, h('option', { value: '' }, 'Choose a dataset'), list.map(d => h('option', { value: String(d.id) }, `${d.name}  (#${d.id})`)), value && !list.some(d => String(d.id) === value) && h('option', { value }, `Dataset ${value}`));
+          fill(select, h('option', { value: '' }, 'Choose a dataset'), list.map(d => h('option', { value: String(d.id) }, `${tail(d.name)}  (#${d.id})`)), value && !list.some(d => String(d.id) === value) && h('option', { value }, `Dataset ${value}`));
           select.value = value;
         }
-        const name = id => `${list.find(d => String(d.id) === id)?.name ?? 'dataset'} #${id}`;
+        const name = id => `${tail(list.find(d => String(d.id) === id)?.name ?? 'dataset', 26)} #${id}`;
         return a && b && a !== b ? { comparison: await get('datasets/compare', { old: a, new: b, top: 12 }, signal), names: [name(a), name(b)] } : { few: list.length < 2 };
       }, ({ comparison, names, few }) => {
         if (comparison) return show(comparison, names);
@@ -2228,7 +2306,7 @@ export default function open(main, route) {
     h('label', {}, 'Services, separated by commas', h('input', { name: 'service', autocomplete: 'off', placeholder: 'All services' })),
     h('label', {}, 'Containing', h('input', { name: 'q', autocomplete: 'off', placeholder: 'Any text' })),
     button);
-  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['Report', 'Covers', 'Entries', 'Errors', 'Made', ''].map(t => h('th', { scope: 'col' }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
+  const table = h('table', { class: 'plain stack' }, h('thead', {}, h('tr', {}, ['Report', 'Covers', 'Entries', 'Errors', 'Made', ''].map(t => h('th', { scope: 'col', class: ['Entries', 'Errors'].includes(t) ? 'number' : undefined }, t || h('span', { class: 'unseen' }, 'Actions'))))), rows);
   const panel = new Panel(table, rest);
   main.append(heading('Reports', h('p', { class: 'about' }, 'A report keeps the numbers of today, also after its entries are deleted.'), h('a', { class: 'button', href: '#/reports/compare' }, 'Compare datasets')),
     section('New report', null, covering, form), section('Saved reports', null, panel.node));
@@ -2236,11 +2314,11 @@ export default function open(main, route) {
   async function make(e) {
     e.preventDefault();
     const f = form.elements, { dataset, from, to } = scope();
-    const list = v => v.split(',').map(t => t.trim()).filter(Boolean);
+    const split = v => v.split(',').map(t => t.trim()).filter(Boolean);
     button.disabled = true;
     button.textContent = 'Is being made';
     try {
-      const r = await post('reports', { name: f.name.value, datasets: dataset ? [Number(dataset)] : [], from, to, level: f.level.value || undefined, category: list(f.category.value), service: list(f.service.value), q: f.q.value.trim() ? [f.q.value.trim()] : [], steps: steps() });
+      const r = await post('reports', { name: f.name.value, datasets: dataset ? [Number(dataset)] : [], from, to, level: f.level.value || undefined, category: split(f.category.value), service: split(f.service.value), q: f.q.value.trim() ? [f.q.value.trim()] : [], steps: steps() });
       go(`#/reports/${r.id}`);
     } catch (error) { notify(reason(error), 'error'); }
     button.disabled = false;
@@ -2251,8 +2329,8 @@ export default function open(main, route) {
     list = cursor ? [...list, ...reports] : reports;
     fill(rest, next && h('button', { type: 'button', class: 'button', on: { click: () => read(next) } }, 'Show more'));
     if (!list.length) return blank('No reports yet', 'Name one above to keep the current numbers.');
-    fill(rows, list.map(r => h('tr', {}, h('th', { scope: 'row' }, h('a', { href: `#/reports/${r.id}` }, r.name)), h('td', { class: 'covers', 'data-l': 'Covers' }, r.source), h('td', { 'data-l': 'Entries' }, count(r.entries)), h('td', { 'data-l': 'Errors' }, count(r.errors)), h('td', { 'data-l': 'Made', title: `${minute(r.created)} UTC` }, ago(r.created)),
-      h('td', { class: 'row end' }, exportMenu(r.id), h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${r.name}`, title: 'Delete', on: { click: () => drop(r, () => read()) } }, icon(ICONS.bin))))));
+    fill(rows, list.map(r => h('tr', {}, h('th', { scope: 'row' }, h('a', { href: `#/reports/${r.id}` }, r.name)), h('td', { class: 'covers', 'data-l': 'Covers' }, r.source), h('td', { class: 'number', 'data-l': 'Entries' }, count(r.entries)), h('td', { class: 'number', 'data-l': 'Errors' }, count(r.errors)), h('td', { 'data-l': 'Made', title: `${minute(r.created)} UTC` }, ago(r.created)),
+      h('td', {}, h('div', { class: 'row end' }, exportMenu(r.id), h('button', { type: 'button', class: 'button bare', 'aria-label': `Delete ${r.name}`, title: 'Delete', on: { click: () => drop(r, () => read()) } }, icon(ICONS.bin)))))));
   }
   const read = at => { cursor = at; return panel.load(signal => get('reports', { limit: 50, cursor }, signal), show); };
   read();
@@ -2266,8 +2344,8 @@ export default function open(main, route) {
 }
 "# }
         Packed { path: "assets/js/parts.js", is_text: true, body: r#"// Pieces that several pages show.
-import { h, icon, ICONS } from './dom.js';
-import { count, compact, percent, plural, span, minute, time } from './format.js';
+import { h, icon } from './dom.js';
+import { count, compact, percent, plural, minute, time } from './format.js';
 import { bars } from './charts.js';
 import { link } from './route.js';
 
@@ -2290,14 +2368,14 @@ export const figures = items => h('dl', { class: 'figures' }, items.map(f => h('
 /** How many entries each severity has, from the worst down. */
 export function severityBars(report, toLogs) {
   return bars(report.severities.filter(s => s.entries > 0 || ['ERROR', 'WARN', 'INFO'].includes(s.severity)).map(s => ({
-    name: s.severity, value: s.entries, swatch: `sev-${s.severity.toLowerCase()}`, text: [h('b', {}, compact(s.entries)), ` ${percent(s.entries / Math.max(report.entries, 1))}`],
+    name: s.severity, value: s.entries, swatch: `sev-${s.severity.toLowerCase()}`, text: [h('b', {}, compact(s.entries)), h('span', { class: 'part' }, percent(s.entries / Math.max(report.entries, 1)))],
     href: toLogs && s.entries > 0 ? toLogs({ severity: s.severity }) : undefined,
   })));
 }
 
 export function serviceBars(report, toLogs) {
   return bars(report.services.map(s => ({
-    name: s.service, value: s.entries, text: [h('b', {}, compact(s.entries)), ` ${plural(s.errors, 'error')}`],
+    name: s.service, value: s.entries, text: [h('b', {}, compact(s.entries)), h('span', { class: 'part long' }, plural(s.errors, 'error'))],
     parts: [{ value: s.errors, swatch: 'error' }, { value: s.warnings, swatch: 'warn' }, { value: s.entries - s.errors - s.warnings, swatch: 'rest' }],
     href: toLogs?.({ service: s.service }),
   })));
@@ -2307,15 +2385,15 @@ const TRENDS = { new: 'new', rising: 'rising', steady: 'steady', falling: 'falli
 const ARROWS = { new: 'M8 3v10M3 8h10', rising: 'M4 12 12 4M6 4h6v6', steady: 'M3 8h10', falling: 'M4 4l8 8M12 6v6H6', stopped: 'M4 4h8v8H4z' };
 
 /** How the errors of a group changed from the first to the second half of the period. */
-export const trend = name => name && h('span', { class: 'trend', 'data-trend': name, title: 'From the first to the second half of the period' }, icon(ARROWS[name]), TRENDS[name]);
+export const trend = name => name && h('span', { class: 'trend', 'data-trend': name, title: name === 'new' ? 'Not in the first half of the period' : 'From the first to the second half of the period' }, icon(ARROWS[name]), TRENDS[name]);
 
 /** The most frequent errors in a report, as a ranking. */
 export function errorBars(report, toLogs) {
   return bars(report.error_groups.map(g => ({
-    name: g.template, title: g.example, value: g.errors, swatch: 'error', lead: undefined,
+    name: g.template, title: g.example, value: g.errors, swatch: 'error',
     text: [trend(g.trend), h('b', {}, compact(g.errors))],
     href: toLogs?.(g),
-  })));
+  })), { isLog: true });
 }
 
 const KINDS = { error_burst: 'Many errors', volume_burst: 'Many entries', volume_drop: 'Few entries' };
@@ -2357,9 +2435,6 @@ export function menu(label, path, items) {
   box.addEventListener('click', e => { if (e.target.closest('.menu-list a, .menu-list button')) box.open = false; });
   return box;
 }
-
-export const closing = text => h('span', { class: 'unseen' }, text);
-export { icon, ICONS };
 "# }
         Packed { path: "assets/js/route.js", is_text: true, body: r#"// The address of a page: `#/logs?level=ERROR&dataset=3`. It holds every filter, so that a view can
 // be bookmarked, sent to somebody and left with the back button.
@@ -2419,9 +2494,9 @@ export function scope(params = current().params) {
 }
 "# }
         Packed { path: "assets/js/scope.js", is_text: true, body: r#"// The bar above the pages: which dataset and which period they show.
-import { h, fill, icon, ICONS } from './dom.js';
+import { h, fill } from './dom.js';
 import { get } from './api.js';
-import { count, minute } from './format.js';
+import { count, minute, tail } from './format.js';
 import { current, change, PERIODS } from './route.js';
 import { live } from './live.js';
 
@@ -2432,7 +2507,7 @@ const to = h('input', { id: 'scope-to', type: 'datetime-local', step: '1' });
 const label = h('span');
 const presets = h('div', { class: 'menu-list' });
 const period = h('details', { class: 'menu', id: 'scope-period' }, h('summary', { class: 'button' }, label), presets);
-const reset = h('button', { type: 'button', class: 'plain-link', on: { click: () => change({ dataset: undefined, from: undefined, to: undefined, last: undefined }) } }, 'Show everything');
+const reset = h('button', { type: 'button', class: 'plain-link', on: { click: () => change({ dataset: undefined, from: undefined, to: undefined, last: undefined }) } }, 'Show all');
 
 let known = [];
 
@@ -2456,7 +2531,7 @@ export function showScope(isShown) {
   if (!isShown) return;
   const { params } = current();
   const dataset = params.get('dataset') ?? '', last = params.get('last');
-  fill(datasets, h('option', { value: '' }, 'All datasets'), known.map(d => h('option', { value: String(d.id) }, `${d.name}  (#${d.id}, ${count(d.stored)})`)),
+  fill(datasets, h('option', { value: '' }, 'All datasets'), known.map(d => h('option', { value: String(d.id) }, `${tail(d.name)}  (#${d.id}, ${count(d.stored)})`)),
     dataset && !known.some(d => String(d.id) === dataset) && h('option', { value: dataset }, `Dataset ${dataset}`));
   datasets.value = dataset;
   const [a, b] = [params.get('from'), params.get('to')];
@@ -2464,7 +2539,7 @@ export function showScope(isShown) {
   label.textContent = preset ? preset[1] : a && b ? `${minute(a)} to ${minute(b)}` : a ? `Since ${minute(a)}` : b ? `Until ${minute(b)}` : 'All time';
   from.value = a?.slice(0, 19) ?? '';
   to.value = b?.slice(0, 19) ?? '';
-  const row = (isChosen, text, params) => h('button', { type: 'button', 'aria-pressed': String(isChosen), on: { click: () => choose(params) } }, text);
+  const row = (isChosen, text, wanted) => h('button', { type: 'button', 'aria-pressed': String(isChosen), on: { click: () => choose(wanted) } }, text);
   fill(presets, row(!preset && !a && !b, 'All time', {}), PERIODS.map(p => row(p === preset, p[1], { last: p[0] })),
     h('form', { on: { submit: apply } },
       h('label', {}, 'From (UTC)', from), h('label', {}, 'To (UTC)', to),
@@ -2486,7 +2561,6 @@ export async function startScope() {
 
 export const datasetName = id => known.find(d => String(d.id) === String(id))?.name ?? `dataset ${id}`;
 export const knownDatasets = () => known;
-export { icon, ICONS };
 "# }
         Packed { path: "assets/licenses.txt", is_text: true, body: r#"The dashboard contains the following works. LogForge itself is under the MIT License.
 

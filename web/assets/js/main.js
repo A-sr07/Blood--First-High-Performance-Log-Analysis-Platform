@@ -1,5 +1,6 @@
 // Starts the dashboard: shows the page that the address names, and the state of the connection.
-import { fill, notify } from './dom.js';
+import { h, fill, notify } from './dom.js';
+import { blank } from './load.js';
 import { current, go } from './route.js';
 import { live } from './live.js';
 import { count } from './format.js';
@@ -31,8 +32,17 @@ async function show() {
   }
   showScope(Boolean(entry.scope) && !route.id);
   if (shown.key === key) return shown.page.update?.(route);
-  const { default: open } = await entry.load();
+  let open;
+  try { ({ default: open } = await entry.load()); } catch { /* the server is gone */ }
   if (mine !== turn) return;
+  if (!open) {
+    shown.page?.close?.();
+    shown = { key: null, page: null };
+    const failure = blank('No connection to the server', 'This page could not be loaded. Is "logforge serve" still running?', h('button', { type: 'button', class: 'button', on: { click: show } }, 'Try again'));
+    failure.setAttribute('role', 'alert');
+    fill(main, failure);
+    return;
+  }
   const isFirst = shown.key === null;
   shown.page?.close?.();
   document.title = `${entry.title} - LogForge`;
@@ -48,14 +58,14 @@ async function show() {
 /** The lamp in the corner: whether the page hears from the server, and what that says. */
 function lamp() {
   const place = document.getElementById('connection'), text = document.getElementById('connection-text');
-  const show = () => {
+  const tell = () => {
     const files = live.monitor?.watching ? live.monitor.files.length : 0;
     const state = live.state !== 'open' ? live.state : files ? 'watching' : 'open';
     place.dataset.state = state;
     const words = { connecting: 'Connecting', lost: 'No connection', open: 'Connected', watching: `Watching ${count(files)} file${files === 1 ? '' : 's'}` }[state];
     if (text.textContent !== words) text.textContent = words;
   };
-  for (const name of ['state', 'monitor', 'status']) live.on(name, show);
+  for (const name of ['state', 'monitor', 'status']) live.on(name, tell);
   live.on('burst', b => notify(`Many errors: ${count(b.errors)} in ${b.seconds} seconds, where ${count(Math.round(b.usual))} are usual.`, 'error'));
 }
 
@@ -71,7 +81,10 @@ document.addEventListener('keydown', e => {
 });
 
 addEventListener('hashchange', show);
+// A page that could not be loaded comes when the server is back.
+live.on('state', () => { if (live.state === 'open' && !shown.page) show(); });
 lamp();
 live.start();
 startScope();
-show();
+// The other pages are fetched when there is nothing else to do, so that they open at once.
+show().then(() => setTimeout(() => { for (const p of Object.values(PAGES)) p.load().catch(() => {}); }, 1000));

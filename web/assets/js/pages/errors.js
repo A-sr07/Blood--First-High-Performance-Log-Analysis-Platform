@@ -1,5 +1,5 @@
 // Which errors there are, how often each occurs, and when there were unusually many.
-import { h, fill, icon } from '../dom.js';
+import { h, fill } from '../dom.js';
 import { get } from '../api.js';
 import { Panel } from '../load.js';
 import { Timeline, bars } from '../charts.js';
@@ -14,7 +14,7 @@ const PAGE = 50;
 export default function open(main) {
   const zoom = (from, to) => change({ from, to, last: undefined });
   const timeline = new Timeline({ title: 'Errors over time', height: 200, pick: zoom, only: 'errors' });
-  const about = h('p', { class: 'about' }), numbers = h('div'), unusual = h('div'), kinds = h('div'), services = h('div'), rows = h('tbody'), rest = h('p', { class: 'hint' });
+  const about = h('p', { class: 'about' }), numbers = h('div'), unusual = h('div'), services = h('div'), rows = h('tbody'), rest = h('p', { class: 'hint' });
   const order = h('select', { 'aria-label': 'Order', on: { change: () => change({ sort: order.value === 'errors' ? undefined : order.value }) } }, h('option', { value: 'errors' }, 'Most errors first'), h('option', { value: 'latest' }, 'Latest first'));
   const table = h('table', { class: 'groups' }, h('caption', { class: 'unseen' }, 'Groups of similar errors'),
     h('thead', {}, h('tr', {}, ['Message', 'Category', 'Errors', 'Trend', 'Last seen (UTC)'].map(t => h('th', { scope: 'col' }, t)))), rows);
@@ -22,12 +22,11 @@ export default function open(main) {
     h('div', { class: 'columns' }, section('Unusual periods', null, unusual), section('Errors by service', null, services)),
     section('Similar errors', order, h('p', { class: 'hint' }, 'Messages that differ only in numbers, addresses and names are counted together.'), table, rest));
   main.append(heading('Errors', about), panel.node);
-  let limit = PAGE, shownScope, detail = null;
+  let limit = PAGE, shownScope, detail = null, groups = null, known;
 
-  function show([{ totals, report: r, complete }, { groups, more }]) {
+  function show([{ totals, report: r, complete }, page]) {
     fill(about, r.entries ? covers(r) : '', !complete && h('b', {}, ' The analysis ran out of time, so this covers only a part.'));
     if (!r.entries) return nothing(totals);
-    const known = new Map(r.error_groups.map(g => [g.template, g]));
     fill(numbers, figures([
       { label: 'Errors', value: r.errors, kind: 'error', note: `${percent(r.error_rate)} of ${plural(r.entries, 'entry', 'entries')}` },
       { label: 'Fatal', value: r.severities[0].entries, kind: 'fatal' },
@@ -37,13 +36,19 @@ export default function open(main) {
     timeline.show(r, r.anomalies.filter(a => !a.template && a.kind === 'error_burst'));
     fill(unusual, anomalies(r.anomalies.filter(a => a.kind === 'error_burst').slice(0, 8), a => zoom(a.start, a.end)));
     const failing = r.services.filter(s => s.errors > 0).sort((a, b) => b.errors - a.errors).slice(0, 8);
-    fill(services, failing.length ? bars(failing.map(s => ({ name: s.service, value: s.errors, swatch: 'error', text: [h('b', {}, compact(s.errors)), ` ${percent(s.errors / s.entries)} of its entries`], href: logs({ service: s.service, level: 'ERROR' }) }))) : h('p', { class: 'quiet' }, 'No service has errors.'));
+    fill(services, failing.length ? bars(failing.map(s => ({ name: s.service, value: s.errors, swatch: 'error', text: [h('b', {}, compact(s.errors)), h('span', { class: 'part long' }, `${percent(s.errors / s.entries)} of its entries`)], href: logs({ service: s.service, level: 'ERROR' }) }))) : h('p', { class: 'quiet' }, 'No service has errors.'));
+    groups = page.groups;
+    known = new Map(r.error_groups.map(g => [g.template, g]));
+    showGroups();
+    fill(rest, page.more && h('button', { type: 'button', class: 'button', on: { click: () => { limit += PAGE; read(); } } }, 'Show more'));
+  }
+
+  function showGroups() {
     detail?.close();
     detail = null;
     const most = Math.max(...groups.map(g => g.errors), 1), wanted = current().params.get('open');
     fill(rows, groups.map(g => group(g, known.get(g.template), most)));
     if (!groups.length) fill(rows, h('tr', {}, h('td', { colspan: 5, class: 'quiet' }, 'No errors.')));
-    fill(rest, more && h('button', { type: 'button', class: 'button', on: { click: () => { limit += PAGE; read(); } } }, 'Show more'));
     const row = wanted && [...rows.children].find(r => r.dataset.template === wanted);
     if (row) expand(row, groups.find(g => g.template === wanted), known.get(wanted));
   }
@@ -85,7 +90,15 @@ export default function open(main) {
     update({ params }) {
       order.value = params.get('sort') ?? 'errors';
       const now = JSON.stringify([scope(params).dataset, params.get('from'), params.get('to'), params.get('last'), params.get('sort')]);
-      if (now !== shownScope) limit = PAGE;
+      if (now === shownScope && groups) {
+        // Only another group was opened or closed.
+        const place = document.activeElement?.closest?.('tr')?.dataset.template;
+        showGroups();
+        [...rows.children].find(r => r.dataset.template === place)?.querySelector('button').focus({ preventScroll: true });
+        return;
+      }
+      limit = PAGE;
+      groups = null;
       shownScope = now;
       return read();
     },

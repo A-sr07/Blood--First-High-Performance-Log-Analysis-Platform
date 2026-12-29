@@ -1,6 +1,6 @@
 // Pieces that several pages show.
-import { h, icon, ICONS } from './dom.js';
-import { count, compact, percent, plural, span, minute, time } from './format.js';
+import { h, icon } from './dom.js';
+import { count, compact, percent, plural, minute, time } from './format.js';
 import { bars } from './charts.js';
 import { link } from './route.js';
 
@@ -23,14 +23,14 @@ export const figures = items => h('dl', { class: 'figures' }, items.map(f => h('
 /** How many entries each severity has, from the worst down. */
 export function severityBars(report, toLogs) {
   return bars(report.severities.filter(s => s.entries > 0 || ['ERROR', 'WARN', 'INFO'].includes(s.severity)).map(s => ({
-    name: s.severity, value: s.entries, swatch: `sev-${s.severity.toLowerCase()}`, text: [h('b', {}, compact(s.entries)), ` ${percent(s.entries / Math.max(report.entries, 1))}`],
+    name: s.severity, value: s.entries, swatch: `sev-${s.severity.toLowerCase()}`, text: [h('b', {}, compact(s.entries)), h('span', { class: 'part' }, percent(s.entries / Math.max(report.entries, 1)))],
     href: toLogs && s.entries > 0 ? toLogs({ severity: s.severity }) : undefined,
   })));
 }
 
 export function serviceBars(report, toLogs) {
   return bars(report.services.map(s => ({
-    name: s.service, value: s.entries, text: [h('b', {}, compact(s.entries)), ` ${plural(s.errors, 'error')}`],
+    name: s.service, value: s.entries, text: [h('b', {}, compact(s.entries)), h('span', { class: 'part long' }, plural(s.errors, 'error'))],
     parts: [{ value: s.errors, swatch: 'error' }, { value: s.warnings, swatch: 'warn' }, { value: s.entries - s.errors - s.warnings, swatch: 'rest' }],
     href: toLogs?.({ service: s.service }),
   })));
@@ -40,15 +40,15 @@ const TRENDS = { new: 'new', rising: 'rising', steady: 'steady', falling: 'falli
 const ARROWS = { new: 'M8 3v10M3 8h10', rising: 'M4 12 12 4M6 4h6v6', steady: 'M3 8h10', falling: 'M4 4l8 8M12 6v6H6', stopped: 'M4 4h8v8H4z' };
 
 /** How the errors of a group changed from the first to the second half of the period. */
-export const trend = name => name && h('span', { class: 'trend', 'data-trend': name, title: 'From the first to the second half of the period' }, icon(ARROWS[name]), TRENDS[name]);
+export const trend = name => name && h('span', { class: 'trend', 'data-trend': name, title: name === 'new' ? 'Not in the first half of the period' : 'From the first to the second half of the period' }, icon(ARROWS[name]), TRENDS[name]);
 
 /** The most frequent errors in a report, as a ranking. */
 export function errorBars(report, toLogs) {
   return bars(report.error_groups.map(g => ({
-    name: g.template, title: g.example, value: g.errors, swatch: 'error', lead: undefined,
+    name: g.template, title: g.example, value: g.errors, swatch: 'error',
     text: [trend(g.trend), h('b', {}, compact(g.errors))],
     href: toLogs?.(g),
-  })));
+  })), { isLog: true });
 }
 
 const KINDS = { error_burst: 'Many errors', volume_burst: 'Many entries', volume_drop: 'Few entries' };
@@ -90,6 +90,3 @@ export function menu(label, path, items) {
   box.addEventListener('click', e => { if (e.target.closest('.menu-list a, .menu-list button')) box.open = false; });
   return box;
 }
-
-export const closing = text => h('span', { class: 'unseen' }, text);
-export { icon, ICONS };

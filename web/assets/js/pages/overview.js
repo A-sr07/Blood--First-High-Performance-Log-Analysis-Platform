@@ -3,7 +3,7 @@ import { h, fill } from '../dom.js';
 import { get } from '../api.js';
 import { Panel, blank } from '../load.js';
 import { Timeline } from '../charts.js';
-import { count, percent, plural, ago, minute, time } from '../format.js';
+import { percent, plural, ago, minute, time } from '../format.js';
 import { scope, link, change } from '../route.js';
 import { live, follow } from '../live.js';
 import { heading, section, figures, severity, severityBars, serviceBars, errorBars, anomalies, keywords, covers, steps, logs } from '../parts.js';
@@ -43,11 +43,13 @@ export default function open(main) {
       { label: 'Information', value: info, note: `${percent(info / r.entries)} of entries` },
       { label: 'Datasets stored', value: totals.datasets, note: running ? '1 receives entries now' : 'none receives entries now' },
     ]));
-    timeline.show(r, r.anomalies.filter(a => !a.template));
+    timeline.show(r, r.anomalies.filter(a => !a.template && a.kind !== 'volume_burst'));
     fill(errors, r.error_groups.length ? errorBars(r, g => link('errors', { open: g.template })) : h('p', { class: 'quiet' }, 'No errors.'));
     fill(levels, severityBars(r, logs));
     fill(services, r.services.length ? serviceBars(r, logs) : h('p', { class: 'quiet' }, 'No entry names a service.'));
-    fill(unusual, anomalies(r.anomalies.slice(0, 6), a => zoom(a.start, a.end)));
+    // Errors first: that there are more entries in the morning than at night is seldom a problem.
+    const order = ['error_burst', 'volume_drop', 'volume_burst'];
+    fill(unusual, anomalies(r.anomalies.filter(a => !a.template).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind)).slice(0, 6), a => zoom(a.start, a.end)));
     fill(common, keywords(r.keywords));
   };
 

@@ -1,0 +1,59 @@
+namespace logforge.web
+
+/// Everything in `text` between `from` and the next `to`.
+priv fn between(text: str, from: str, to: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0
+    loop {
+        let begin = std.bytes.find(text, at, text.len(), from)
+        if begin >= text.len() { return out }
+        let end = std.bytes.find(text, begin + from.len(), text.len(), to)
+        out.push((text.get_view(begin + from.len(), end) ?? "").to_owned())
+        at = end
+    }
+}
+
+test "every file that the dashboard names is there, and has a type" {
+    let files = assets()
+    let paths: Vec<str> = []
+    for f in files {
+        assert f.content_type != "application/octet-stream" && !f.body.is_empty() && f.etag.starts_with("\"")
+        paths.push(f.path.clone())
+    }
+    assert paths[0] == "/" || paths.contains("/")
+    let named: u64 = 0
+    for f in files {
+        if f.path.contains("/vendor/") || f.content_type.starts_with("font/") { continue }
+        let text = std.bytes.Bytes.from_vec(f.body.clone()).to_str() ?? ""
+        for end in ["\"", "'"] {
+            for name in between(text, "$end/assets/", end) {
+                assert paths.contains("/assets/$name")
+                named += 1
+            }
+        }
+        // Modules name each other from where they are.
+        let folder = if f.path.contains("/pages/") { "/assets/js/pages" } else { "/assets/js" }
+        for name in between(text, "from './", "'") { assert paths.contains("$folder/$name") }
+        for name in between(text, "from '../", "'") { assert paths.contains("/assets/js/$name") }
+        for name in between(text, "import('./", "'") { assert paths.contains("$folder/$name") }
+    }
+    assert named > 5
+}
+
+test "the pages load nothing from elsewhere" {
+    for f in assets() {
+        if f.path.contains("/vendor/") || f.path.ends_with(".txt") || f.content_type.starts_with("font/") { continue }
+        let text = std.bytes.Bytes.from_vec(f.body.clone()).to_str() ?? ""
+        for name in between(text, "http://", "\"") { assert name.starts_with("www.w3.org/") }
+        assert !text.contains("https://")
+        for word in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"] { assert !text.contains(word) }
+    }
+}
+
+test "packing keeps any text and any bytes" {
+    let hard = "a \"# b \"## \\n $${x} $$x\n"
+    let files: Vec<Source> = [Source { path: "a.js", content: std.bytes.of_str(hard) }, Source { path: "b.woff2", content: [0, 255, 10, 34] }]
+    let packed = pack(files)
+    assert packed.contains("Packed { path: \"a.js\", is_text: true, body: r###\"$hard\"### }")
+    assert packed.contains("Packed { path: \"b.woff2\", is_text: false, body: r#\"AP8KIg==\"# }")
+}
