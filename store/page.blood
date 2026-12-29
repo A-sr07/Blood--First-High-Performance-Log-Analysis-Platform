@@ -1,0 +1,271 @@
+/// Reads stored records a page at a time, from either end and in either order.
+///
+/// A page goes on after a place, not after a number of records, so it costs the same however far in
+/// it is, and records that arrive in the meantime neither shift nor repeat anything.
+namespace logforge.store
+
+/// What comes first.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// The records as they were stored.
+    Stored
+    /// By their own time, and those of the same time as they were stored. Records without a time
+    /// come last, whatever the direction.
+    Time
+}
+
+/// A place among the records: just after this one. It does not have to exist (any more).
+@derive(Copy, Eq, Show)
+pub struct Place { pub id: i64, pub time_ns: Option<i64> }
+
+@derive(Copy)
+pub struct PageRequest {
+    pub order: Order = .Stored
+    pub newest_first: bool = true
+    /// Where the page before this one ended.
+    pub after: Option<Place> = .None
+    pub limit: u64 = 100
+}
+
+/// What a page went through.
+@derive(Copy, Eq, Show)
+pub struct Page {
+    /// Where the next page starts. `None` when everything was searched.
+    pub next: Option<Place>
+    /// Records read from the database and checked by the engine.
+    pub searched: u64
+    /// `tick` stopped the search before the page was full. The next page goes on from there.
+    pub stopped: bool
+}
+
+/// Which record it is, besides what the log says.
+@derive(Copy, Eq, Show)
+pub struct Stored { pub id: i64, pub session: i64 }
+
+/// Records whose times are looked at together to find the next step back or forth in time.
+priv const WINDOW: i64 = 20_000
+
+/// A page that is being filled.
+priv struct Filling {
+    checker: Checker
+    request: PageRequest
+    found: u64
+    /// The last record that was passed on, or the place up to which all was searched.
+    at: Option<Place>
+    full: bool
+    stopped: bool
+}
+
+/// Passes on the wanted records among `rows`. Returns false when the page is finished.
+priv fn Filling.take(mut f: Filling, rows: Vec<Found>, each: (Stored, logforge.engine.LogRecord) -> bool) -> bool fails { StoreError } {
+    for r in rows {
+        let wanted = f.checker.check(r)?
+        if wanted is .Some(i) {
+            // One more than asked for shows that there is a next page.
+            if f.found >= f.request.limit {
+                f.full = true
+                return false
+            }
+            f.found += 1
+            f.at = .Some(Place { id: r.id, time_ns: r.time_ns })
+            if !each(Stored { id: r.id, session: f.checker.files[i].session_id }, f.checker.rec) {
+                f.full = true
+                return false
+            }
+        } else if f.found < f.request.limit {
+            f.at = .Some(Place { id: r.id, time_ns: r.time_ns })
+        }
+    }
+    true
+}
+
+/// Notes that everything up to `place` was searched, and asks whether to go on.
+priv fn Filling.reached(mut f: Filling, place: Place, tick: logforge.ingest.Progress -> bool) -> bool {
+    if f.found < f.request.limit { f.at = .Some(place) }
+    if !tick(logforge.ingest.Progress { bytes: f.checker.records, total: 0 }) { f.stopped = true }
+    !f.stopped
+}
+
+/// Rows to read at once. The first time, just what the page needs when all of them are wanted.
+priv fn Filling.rows(f: Filling) -> i64 { std.num.min(if f.checker.records == 0 { f.request.limit.saturating_add(1) } else { PAGE }, PAGE).to_i64() }
+
+/// One stored record. Fails with [[StoreError.NoEntry]] when there is none with this id.
+pub fn entry(id: i64, redact: Option<logforge.engine.redact.Redactor>) -> (Stored, logforge.engine.LogRecord) needs { sql.Db } fails { StoreError } {
+    let rows = lift(try sql"SELECT ${found_columns()} FROM records WHERE id = $id".query_as<Found>())?
+    for r in rows {
+        let files = lift(try sql"SELECT id, session_id, path, stored FROM files WHERE id = ${r.file_id}".query_as<StoredFile>())?
+        let sel = Selection { redact: if redact is .Some(z) { .Some(z.clone()) } else { .None } }
+        let checker = Checker.of(sel, .All([]), files)
+        if checker.check(r)? is .Some(i) { return (Stored { id, session: checker.files[i].session_id }, move checker.rec) }
+    }
+    fail StoreError.NoEntry { id }
+}
+
+/// Passes at most `request.limit` selected records to `each`, which may end the page early by
+/// returning false; the record it was given then still counts.
+///
+/// `tick` runs often and stops the search when it returns false, which matters when few records are
+/// wanted: the page is then shorter, and [[Page.next]] says where to go on.
+pub fn page(sel: Selection, request: PageRequest, each: (Stored, logforge.engine.LogRecord) -> bool, tick: logforge.ingest.Progress -> bool) -> Page needs { sql.Db } fails { StoreError, logforge.engine.search.BadTerm } {
+    let f = Filling { checker: Checker.new(sel)?, request, found: 0, at: request.after, full: false, stopped: false }
+    let parts = lift(try conditions(sel, f.checker.files))?
+    if parts is .Some(p) && !f.checker.files.is_empty() && request.limit > 0 {
+        let (low, high) = lift(try bounds(sel, f.checker.files))?
+        if lift(try candidates(sel, low, high))? is .Some(ids) {
+            by_candidates(mut f, ids, p, each, tick)?
+        } else if request.order is .Stored {
+            let _ = by_id(mut f, p, low, high, request.after, each, tick)?
+        } else {
+            by_time(mut f, sel, p, low, high, each, tick)?
+        }
+    }
+    Page { next: if f.full || f.stopped { f.at } else { .None }, searched: f.checker.records, stopped: f.stopped }
+}
+
+/// The ids of all records that can match, from the text index, when it knows of few.
+priv fn candidates(sel: Selection, low: i64, high: i64) -> Option<Vec<i64>> needs { sql.Db } fails { sql.Error } {
+    if sel.index is .Never || sel.redact is .Some(_) { return .None }
+    let words = index_words(sel.spec, setting("index_has_private_use")? is .None)
+    if words.is_empty() { return .None }
+    let indexed = indexed_to()?
+    let most = INDEX_PAGE.to_i64()
+    // What the index does not know yet is looked at as well.
+    if indexed < low || high - indexed > most || high - low <= STEP && !(sel.index is .Always) { return .None }
+    let .Some(word) = rarest_word(words, if sel.index is .Auto { std.num.min(indexed / RARE, most) } else { most }, most)? else { return .None }
+    let out = records_with(word, low - 1, std.num.min(indexed, high), INDEX_PAGE)?
+    for r in sql"SELECT id FROM records WHERE id > ${std.num.max(indexed, low - 1)} AND id <= $high ORDER BY id".query_as<Id>()? { out.push(r.id) }
+    .Some(out)
+}
+
+@derive(Copy, sql.Row)
+priv struct Timed { id: i64, time_ns: Option<i64> }
+
+/// Whether `a` comes before `b`.
+priv fn precedes(a: Place, b: Place, request: PageRequest) -> bool {
+    if request.order is .Time {
+        match (a.time_ns, b.time_ns) {
+            (.Some(_), .None) => return true
+            (.None, .Some(_)) => return false
+            (.Some(x), .Some(y)) if x != y => return (x > y) == request.newest_first
+            _ => ()
+        }
+    }
+    if request.newest_first { a.id > b.id } else { a.id < b.id }
+}
+
+/// Goes through given records only.
+priv fn by_candidates(mut f: Filling, ids: Vec<i64>, parts: Vec<sql.Query>, each: (Stored, logforge.engine.LogRecord) -> bool, tick: logforge.ingest.Progress -> bool) needs { sql.Db } fails { StoreError } {
+    let places: Vec<Place> = []
+    let request = f.request
+    if request.order is .Stored {
+        for id in ids { places.push(Place { id, time_ns: .None }) }
+    } else {
+        for i in 0..(ids.len() + PAGE - 1) / PAGE {
+            let some = ids[i * PAGE..std.num.min((i + 1) * PAGE, ids.len())].to_vec()
+            for t in lift(try sql"SELECT id, time_ns FROM records WHERE id IN ${sql.list(some)}".query_as<Timed>())? { places.push(Place { id: t.id, time_ns: t.time_ns }) }
+        }
+    }
+    if request.after is .Some(after) { places = places.filter({ p => precedes(after, p, request) }) }
+    places.sort_by { x, y => if precedes(x, y, request) { .Less } else if precedes(y, x, request) { .Greater } else { .Equal } }
+    let from: u64 = 0
+    while from < places.len() {
+        let to = std.num.min(from + f.rows().to_u64(), places.len())
+        let some: Vec<i64> = []
+        for p in places[from..to] { some.push(p.id) }
+        let where = sql"id IN ${sql.list(some)}"
+        for p in parts { where = sql"$where AND $p" }
+        let rows = lift(try sql"SELECT ${found_columns()} FROM records WHERE $where".query_as<Found>())?
+        rows.sort_by { x, y =>
+            let a = Place { id: x.id, time_ns: x.time_ns }
+            let b = Place { id: y.id, time_ns: y.time_ns }
+            if precedes(a, b, request) { .Less } else { .Greater }
+        }
+        if !f.take(rows, each)? || !f.reached(places[to - 1], tick) { return }
+        from = to
+    }
+}
+
+/// Goes through the records from `low` to `high` as they were stored. Returns false when the page
+/// is finished.
+priv fn by_id(mut f: Filling, parts: Vec<sql.Query>, low: i64, high: i64, after: Option<Place>, each: (Stored, logforge.engine.LogRecord) -> bool, tick: logforge.ingest.Progress -> bool) -> bool needs { sql.Db } fails { StoreError } {
+    let down = f.request.newest_first
+    let first = low
+    let last = high
+    if after is .Some(p) { if down { last = std.num.min(last, p.id.saturating_sub(1)) } else { first = std.num.max(first, p.id.saturating_add(1)) } }
+    while first <= last {
+        let (from, to) = if down { (std.num.max(first, last - STEP + 1), last) } else { (first, std.num.min(last, first + STEP - 1)) }
+        let where = sql"id >= $from AND id <= $to"
+        for p in parts { where = sql"$where AND $p" }
+        let rows = f.rows()
+        let page = lift(try sql"SELECT ${found_columns()} FROM records WHERE $where ORDER BY ${if down { sql"id DESC" } else { sql"id" }} LIMIT $rows".query_as<Found>())?
+        if !f.take(page, each)? { return false }
+        let end = if page.len().to_i64() == rows { page[page.len() - 1].id } else if down { from } else { to }
+        if down { last = end - 1 } else { first = end + 1 }
+        if !f.reached(Place { id: end, time_ns: .None }, tick) { return false }
+    }
+    true
+}
+
+/// Goes through the records by their time, then through those that have none.
+priv fn by_time(mut f: Filling, sel: Selection, parts: Vec<sql.Query>, low: i64, high: i64, each: (Stored, logforge.engine.LogRecord) -> bool, tick: logforge.ingest.Progress -> bool) needs { sql.Db } fails { StoreError } {
+    let down = f.request.newest_first
+    let undated = f.request.after is .Some(p) && p.time_ns is .None
+    if !undated {
+        // The first and last possible moment. Everything up to `at` was passed.
+        let start = match sel.spec.from { .Some(t) => t.ns, .None => std.i64.MIN }
+        let end = match sel.spec.to { .Some(t) => t.ns, .None => std.i64.MAX }
+        let at = f.request.after ?? if down { Place { id: std.i64.MAX, time_ns: .Some(end) } } else { Place { id: 0, time_ns: .Some(start) } }
+        if !dated(mut f, parts, start, end, at, each, tick)? { return }
+        // A record without a time is in no period.
+        if sel.spec.from is .Some(_) || sel.spec.to is .Some(_) { return }
+    }
+    let rest = parts.clone()
+    rest.push(sql"+time_ns IS NULL")
+    let _ = by_id(mut f, rest, low, high, if undated { f.request.after } else { .None }, each, tick)?
+}
+
+/// Goes through the records with a time between `start` and `end`. Returns false when the page is
+/// finished.
+priv fn dated(mut f: Filling, parts: Vec<sql.Query>, start: i64, end: i64, at: Place, each: (Stored, logforge.engine.LogRecord) -> bool, tick: logforge.ingest.Progress -> bool) -> bool needs { sql.Db } fails { StoreError } {
+    let down = f.request.newest_first
+    let time = at.time_ns ?? 0
+    let id = at.id
+    // Other records may have the same time as the last one, unless they were all searched.
+    let tied = if down { id > 0 } else { id < std.i64.MAX }
+    // The end of the window that is searched now. Without windows, a search for rare records could
+    // not be stopped.
+    let edge: Option<i64> = .None
+    loop {
+        let where = sql"time_ns = $time AND +id ${if down { sql"<" } else { sql">" }} $id"
+        let far = time
+        if !tied {
+            if if down { time <= start } else { time >= end } { return true }
+            if edge is .None && !parts.is_empty() {
+                edge = lift(try (if down {
+                    sql"SELECT min(t) FROM (SELECT time_ns AS t FROM records WHERE time_ns < $time ORDER BY time_ns DESC LIMIT $WINDOW)"
+                } else {
+                    sql"SELECT max(t) FROM (SELECT time_ns AS t FROM records WHERE time_ns > $time ORDER BY time_ns LIMIT $WINDOW)"
+                }).scalar<Option<i64>>())?
+                if edge is .None { return true }
+            }
+            far = if down { std.num.max(edge ?? start, start) } else { std.num.min(edge ?? end, end) }
+            where = if down { sql"time_ns < $time AND time_ns >= $far" } else { sql"time_ns > $time AND time_ns <= $far" }
+        }
+        for p in parts { where = sql"$where AND $p" }
+        let rows = f.rows()
+        let page = lift(try sql"SELECT ${found_columns()} FROM records WHERE $where ORDER BY ${if down { sql"time_ns DESC, id DESC" } else { sql"time_ns, id" }} LIMIT $rows".query_as<Found>())?
+        if !f.take(page, each)? { return false }
+        if page.len().to_i64() == rows {
+            time = page[page.len() - 1].time_ns ?? time
+            id = page[page.len() - 1].id
+            tied = true
+        } else {
+            // All records up to `far` were read, whatever their id.
+            if !tied { edge = .None }
+            time = far
+            id = if down { 0 } else { std.i64.MAX }
+            tied = false
+        }
+        if !f.reached(Place { id, time_ns: .Some(time) }, tick) { return false }
+    }
+}

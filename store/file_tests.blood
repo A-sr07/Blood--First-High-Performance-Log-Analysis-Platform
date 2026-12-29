@@ -142,6 +142,7 @@ priv fn use_all(path: str, log: str, trusted: bool) -> bool needs { std.sys.Fs, 
         logforge.engine.search.BadTerm { reason, .. } => fail StoreError.Fault { what: reason.clone() }
         StoreError.Refused { reason } => fail StoreError.Refused { reason: reason.clone() }
         StoreError.Fault { what } => fail StoreError.Fault { what: what.clone() }
+        StoreError.NoSession(id) | StoreError.NoReport(id) | StoreError.NoEntry(id) => fail StoreError.NoEntry { id }
         StoreError.Busy | StoreError.Damaged | StoreError.Unreadable | StoreError.Newer => fail StoreError.Damaged
         e => fail from_sql(e)
     }

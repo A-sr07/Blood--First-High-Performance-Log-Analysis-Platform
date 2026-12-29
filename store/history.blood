@@ -38,9 +38,42 @@ pub struct SessionFile {
     pub error: Option<str>
 }
 
-/// The newest sessions, newest first.
-pub fn sessions(limit: u64) -> Vec<SessionInfo> needs { sql.Db } fails { StoreError } {
-    lift(try sql"SELECT s.id, s.kind, s.name, s.state, s.started_ns, s.finished_ns, s.options, s.redacted, count(f.id) AS files, coalesce(sum(f.entries), 0) AS entries, coalesce(sum(f.stored), 0) AS stored, coalesce(sum(f.errors), 0) AS errors, coalesce(sum(f.warnings), 0) AS warnings FROM sessions s LEFT JOIN files f ON f.session_id = s.id GROUP BY s.id ORDER BY s.id DESC LIMIT ${capped(limit)}".query_as<SessionInfo>())?
+/// The newest sessions, newest first. With `before`, those older than that session.
+pub fn sessions(limit: u64, before: Option<i64> = .None) -> Vec<SessionInfo> needs { sql.Db } fails { StoreError } {
+    lift(try sessions_where(sql"s.id < ${before ?? std.i64.MAX}", limit))?
+}
+
+pub fn session(id: i64) -> SessionInfo needs { sql.Db } fails { StoreError } {
+    for s in lift(try sessions_where(sql"s.id = $id", 1))? { return s.clone() }
+    fail StoreError.NoSession { id }
+}
+
+priv fn sessions_where(where: sql.Query, limit: u64) -> Vec<SessionInfo> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT s.id, s.kind, s.name, s.state, s.started_ns, s.finished_ns, s.options, s.redacted, count(f.id) AS files, coalesce(sum(f.entries), 0) AS entries, coalesce(sum(f.stored), 0) AS stored, coalesce(sum(f.errors), 0) AS errors, coalesce(sum(f.warnings), 0) AS warnings FROM sessions s LEFT JOIN files f ON f.session_id = s.id WHERE $where GROUP BY s.id ORDER BY s.id DESC LIMIT ${capped(limit)}".query_as<SessionInfo>()?
+}
+
+/// Whether anything is stored with its secrets, because somebody asked for that.
+pub fn has_secrets() -> bool needs { sql.Db } fails { StoreError } {
+    lift(try sql"SELECT count(*) FROM sessions WHERE redacted = 0".scalar<i64>())? > 0
+}
+
+/// What is stored at this moment.
+@derive(Copy, Eq, Show, sql.Row)
+pub struct Totals {
+    pub sessions: i64
+    pub entries: i64
+    pub errors: i64
+    pub warnings: i64
+    /// The entry that was stored last, or 0. It grows with each new entry, also after deletions.
+    pub last_entry: i64
+    pub last_session: i64
+    pub running: i64
+}
+
+/// Quick, whatever the number of entries, because each file knows its counts.
+pub fn totals() -> Totals needs { sql.Db } fails { StoreError } {
+    let last = lift(try last_record())?
+    lift(try sql"SELECT s.n AS sessions, f.entries, f.errors, f.warnings, $last AS last_entry, s.last AS last_session, s.running FROM (SELECT count(*) AS n, coalesce(max(id), 0) AS last, coalesce(sum(state = 'running'), 0) AS running FROM sessions) s, (SELECT coalesce(sum(stored), 0) AS entries, coalesce(sum(errors), 0) AS errors, coalesce(sum(warnings), 0) AS warnings FROM files) f".query_one<Totals>())?
 }
 
 priv fn capped(n: u64) -> i64 { std.num.min(n, 1_000_000_000).to_i64() }
@@ -52,13 +85,15 @@ pub fn session_files(id: i64) -> Vec<SessionFile> needs { sql.Db } fails { Store
 
 fn must_exist(session: i64) needs { sql.Db } fails { StoreError } {
     if lift(try sql"SELECT count(*) FROM sessions WHERE id = $session".scalar<i64>())? == 0 {
-        fail StoreError.Refused { reason: "there is no session $session; logforge sessions lists them" }
+        fail StoreError.NoSession { id: session }
     }
 }
 
 /// Errors with the same message template.
 @derive(Eq, Show, sql.Row, std.Json)
 pub struct StoredGroup {
+    /// For [[Selection.group]].
+    pub id: i64
     pub template: str
     pub category: str
     pub errors: i64
@@ -68,17 +103,40 @@ pub struct StoredGroup {
     pub first_session: i64
 }
 
-/// Error groups of the given sessions, or of all when there are none, with the most errors first.
-/// They were formed when the entries were stored, so this does not read any message again.
-pub fn error_groups(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>, limit: u64) -> Vec<StoredGroup> needs { sql.Db } fails { StoreError } {
-    let where = sql"r.severity >= ${logforge.engine.Severity.Error.rank().to_i64()} AND r.group_id IS NOT NULL"
+/// Limits `where` to the entries `r` in the files `f` of some sessions, or of all, and to a period.
+priv fn within(move where: sql.Query, ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>) -> sql.Query needs { sql.Db } fails { StoreError } {
     if !ids.is_empty() {
         for id in ids { must_exist(id)? }
         where = sql"$where AND f.session_id IN ${sql.list(ids)}"
     }
     if from is .Some(t) { where = sql"$where AND r.time_ns >= ${t.ns}" }
     if to is .Some(t) { where = sql"$where AND r.time_ns <= ${t.ns}" }
-    lift(try sql"SELECT g.template, g.category, x.errors, x.sessions, x.first_ns, x.last_ns, x.first_session FROM (SELECT r.group_id AS gid, count(*) AS errors, count(DISTINCT f.session_id) AS sessions, min(r.time_ns) AS first_ns, max(r.time_ns) AS last_ns, min(f.session_id) AS first_session FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.group_id) x JOIN error_groups g ON g.id = x.gid ORDER BY x.errors DESC, g.template LIMIT ${capped(limit)}".query_as<StoredGroup>())?
+    where
+}
+
+/// Entries of one service. `None` stands for those that name none.
+@derive(Eq, Show, sql.Row, std.Json)
+pub struct StoredService {
+    pub service: Option<str>
+    pub entries: i64
+    pub errors: i64
+    pub warnings: i64
+    pub sessions: i64
+}
+
+/// Services of the given sessions, or of all when there are none, with the most entries first.
+pub fn services(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>, limit: u64) -> Vec<StoredService> needs { sql.Db } fails { StoreError } {
+    let where = within(sql"1", ids, from, to)?
+    let error = logforge.engine.Severity.Error.rank().to_i64()
+    let warning = logforge.engine.Severity.Warn.rank().to_i64()
+    lift(try sql"SELECT s.name AS service, x.entries, x.errors, x.warnings, x.sessions FROM (SELECT r.service_id AS sid, count(*) AS entries, sum(r.severity >= $error) AS errors, sum(r.severity = $warning) AS warnings, count(DISTINCT f.session_id) AS sessions FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.service_id) x LEFT JOIN services s ON s.id = x.sid ORDER BY x.entries DESC, s.name LIMIT ${capped(limit)}".query_as<StoredService>())?
+}
+
+/// Error groups of the given sessions, or of all when there are none, with the most errors first.
+/// They were formed when the entries were stored, so this does not read any message again.
+pub fn error_groups(ids: Vec<i64>, from: Option<std.time.Timestamp>, to: Option<std.time.Timestamp>, limit: u64) -> Vec<StoredGroup> needs { sql.Db } fails { StoreError } {
+    let where = within(sql"r.severity >= ${logforge.engine.Severity.Error.rank().to_i64()} AND r.group_id IS NOT NULL", ids, from, to)?
+    lift(try sql"SELECT g.id, g.template, g.category, x.errors, x.sessions, x.first_ns, x.last_ns, x.first_session FROM (SELECT r.group_id AS gid, count(*) AS errors, count(DISTINCT f.session_id) AS sessions, min(r.time_ns) AS first_ns, max(r.time_ns) AS last_ns, min(f.session_id) AS first_session FROM records r JOIN files f ON f.id = r.file_id WHERE $where GROUP BY r.group_id) x JOIN error_groups g ON g.id = x.gid ORDER BY x.errors DESC, g.template LIMIT ${capped(limit)}".query_as<StoredGroup>())?
 }
 
 /// Analyses stored entries just as [[logforge.ingest.analyze]] does with files.
@@ -129,17 +187,23 @@ pub fn save_report(name: str, source: str, a: logforge.ingest.Analysis) -> i64 n
     lift(try sql"INSERT INTO reports(name, created_ns, source, entries, errors, body) VALUES($name, ${now_ns()}, $source, ${a.report.entries.to_i64()}, ${a.report.errors.to_i64()}, $body) RETURNING id".returning_one<Id>())?.id
 }
 
-pub fn saved_reports(limit: u64) -> Vec<SavedReport> needs { sql.Db } fails { StoreError } {
-    lift(try sql"SELECT id, name, created_ns, source, entries, errors FROM reports ORDER BY id DESC LIMIT ${capped(limit)}".query_as<SavedReport>())?
+/// The newest reports, newest first. With `before`, those older than that report.
+pub fn saved_reports(limit: u64, before: Option<i64> = .None) -> Vec<SavedReport> needs { sql.Db } fails { StoreError } {
+    lift(try sql"SELECT id, name, created_ns, source, entries, errors FROM reports WHERE id < ${before ?? std.i64.MAX} ORDER BY id DESC LIMIT ${capped(limit)}".query_as<SavedReport>())?
+}
+
+pub fn saved_report(id: i64) -> SavedReport needs { sql.Db } fails { StoreError } {
+    for r in lift(try sql"SELECT id, name, created_ns, source, entries, errors FROM reports WHERE id = $id".query_as<SavedReport>())? { return r.clone() }
+    fail StoreError.NoReport { id }
 }
 
 pub fn load_report(id: i64) -> logforge.ingest.Analysis needs { sql.Db } fails { StoreError } {
-    let .Some(body) = lift(try sql"SELECT body FROM reports WHERE id = $id".scalar_opt<str>())? else { fail StoreError.Refused { reason: "there is no report $id; logforge reports lists them" } }
+    let .Some(body) = lift(try sql"SELECT body FROM reports WHERE id = $id".scalar_opt<str>())? else { fail StoreError.NoReport { id } }
     try { std.json.decode<logforge.ingest.Analysis>(body)? } catch { _ => fail StoreError.Damaged }
 }
 
 pub fn delete_report(id: i64) needs { sql.Db } fails { StoreError } {
-    if lift(try sql"DELETE FROM reports WHERE id = $id".exec())? == 0 { fail StoreError.Refused { reason: "there is no report $id; logforge reports lists them" } }
+    if lift(try sql"DELETE FROM reports WHERE id = $id".exec())? == 0 { fail StoreError.NoReport { id } }
 }
 
 @derive(sql.Row)

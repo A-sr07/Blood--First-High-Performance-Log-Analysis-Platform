@@ -1,0 +1,96 @@
+namespace logforge.store
+
+/// The ids on all pages, reading `limit` at a time and stopping each search after `patience` calls.
+priv fn paged(sel: Selection, request: PageRequest, patience: u64) -> Vec<i64> needs { sql.Db } fails { StoreError, logforge.engine.search.BadTerm } {
+    let out: Vec<i64> = []
+    let next = request
+    for _ in 0..10_000 {
+        let n: u64 = 0
+        let calls: u64 = 0
+        let p = page(sel, next, { s, rec =>
+            assert rec.data.len() > 0 && s.session > 0
+            out.push(s.id)
+            n += 1
+            true
+        }, { _ =>
+            calls += 1
+            calls < patience
+        })?
+        assert n <= request.limit
+        if p.next is .None { return out }
+        assert n == request.limit || p.stopped
+        next.after = p.next
+    }
+    assert false
+    out
+}
+
+@derive(sql.Row)
+priv struct Key { id: i64, time_ns: Option<i64> }
+
+test "pages show every wanted entry once and in order, from both ends" (seed: u64, mut t: std.Tape) {
+    let times = ["", "2026-01-02T03:04:05Z ", "2026-01-02T03:04:06Z ", "2026-01-02T03:04:05.5Z ", "1950-01-01T00:00:00Z ", "2026-01-02T03:04:07Z "]
+    let words = ["alpha", "beta", "gamma", "delta 42", "alpha beta"]
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        for name in ["a.log", "b.log"] {
+            let text = ""
+            for _ in 0..t.pick(60) { text.push("${times[t.pick(times.len())]}${["INFO", "WARN", "ERROR"][t.pick(3)]} [${["api", "web"][t.pick(2)]}] ${words[t.pick(words.len())]}\n") }
+            std.sys.write_text(name, text)?
+            let _ = load(name, options())?
+            if t.pick(3) == 0 { let _ = build_index({ _ => true })? }
+        }
+        for _ in 0..6 {
+            let spec = logforge.engine.filter.FilterSpec {}
+            match t.pick(6) {
+                0 => spec.min_severity = .Some(.Error)
+                1 => spec.services = ["API"]
+                2 => spec.from = .Some(std.time.parse_rfc3339("2026-01-02T03:04:05.1Z")?)
+                3 => spec.to = .Some(std.time.parse_rfc3339("2026-01-02T03:04:06Z")?)
+                4 => spec.text.all.push(logforge.engine.search.Term { text: ["delta 42", "alpha", "nothing"][t.pick(3)].clone(), kind: .Word })
+                _ => ()
+            }
+            let sel = Selection { sessions: if t.pick(4) == 0 && !sessions(9)?.is_empty() { [sessions(9)?[0].id] } else { [] }, spec, index: if t.pick(2) == 0 { .Always } else { .Never } }
+            if t.pick(4) == 0 { sel.redact = .Some(logforge.engine.redact.Redactor.compile([])?) }
+            let wanted: Vec<(str, u64)> = []
+            let _ = scan(sel, { rec =>
+                wanted.push((rec.source.clone(), rec.line))
+                true
+            }, { _ => true })?
+            let expected: Vec<Key> = []
+            for (source, line) in wanted { expected.push(sql"SELECT r.id, r.time_ns FROM records r JOIN files f ON f.id = r.file_id WHERE f.path = $source AND r.line = ${line.to_i64()}".query_one<Key>()?) }
+            let request = PageRequest { order: if t.pick(2) == 0 { .Time } else { .Stored }, newest_first: t.pick(2) == 0, after: .None, limit: 1 + t.pick(7) }
+            expected.sort_by { x, y => if precedes(Place { id: x.id, time_ns: x.time_ns }, Place { id: y.id, time_ns: y.time_ns }, request) { .Less } else { .Greater } }
+            let ids: Vec<i64> = []
+            for k in expected { ids.push(k.id) }
+            assert paged(sel, request, 1 + t.pick(4))? == ids
+        }
+    }
+}
+
+/// More entries than one window of time and one step of ids. Every 9,973rd is a fatal error, and the
+/// times jump back and forth.
+test "rare entries are found through many windows, forwards and backwards" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        let text = std.bytes.Bytes.new()
+        for i in 0..110_000u64 {
+            if i % 11 != 10 { text.push_str("${std.time.format_rfc3339(std.time.Timestamp { ns: ((i * 7_919) % 110_000).to_i64() * 1_000_000_000 })} ") }
+            text.push_str(if i % 9_973 == 0 { "FATAL boom\n" } else { "INFO fine\n" })
+        }
+        std.sys.write_text("big.log", text.into_str_lossy())?
+        let _ = load("big.log", options())?
+        let sel = Selection { spec: logforge.engine.filter.FilterSpec { min_severity: .Some(.Fatal) } }
+        let expected = sql"SELECT id, time_ns FROM records WHERE severity = 7".query_as<Key>()?
+        assert expected.len() == 12
+        for order in [Order.Stored, .Time] {
+            for newest_first in [true, false] {
+                let request = PageRequest { order, newest_first, after: .None, limit: 5 }
+                expected.sort_by { x, y => if precedes(Place { id: x.id, time_ns: x.time_ns }, Place { id: y.id, time_ns: y.time_ns }, request) { .Less } else { .Greater } }
+                let ids: Vec<i64> = []
+                for k in expected { ids.push(k.id) }
+                assert paged(sel, request, 1)? == ids && paged(sel, request, 1_000)? == ids
+            }
+        }
+    }
+}

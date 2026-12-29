@@ -16,6 +16,11 @@ priv fn two_sessions() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs, std.sys.Cl
     let _ = load("b.log", options())?
 }
 
+priv fn load_text(name: str, text: str) -> ImportResult needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError, std.sys.IoError } {
+    std.sys.write_text(name, text)?
+    load(name, options())?
+}
+
 priv fn go(_p: logforge.ingest.Progress) -> bool { true }
 
 priv fn analyzed(sel: Selection) -> logforge.ingest.Analysis needs { sql.Db, std.sys.Clock } fails { StoreError, logforge.engine.search.BadTerm, logforge.engine.group.BadRule } {
@@ -32,12 +37,51 @@ test "sessions, their files and error groups are listed" {
         assert all.len() == 2 && all[0].id == 2 && all[1].stored == 4 && all[1].errors == 2 && all[1].warnings == 1 && all[1].files == 1
         assert sessions(1)?.len() == 1
         assert session_files(1)?[0].path == "a.log" && session_files(1)?[0].stored == 4
-        assert (try session_files(9)) is .Err(.Refused(_))
+        assert (try session_files(9)) is .Err(.NoSession(9))
         let groups = error_groups([], .None, .None, 10)?
         assert groups.len() == 2 && groups[0].template == "user <n> failed" && groups[0].errors == 3 && groups[0].sessions == 2 && groups[0].first_session == 1
         assert groups[1].category == "storage"
         assert error_groups([1], .None, .None, 10)?.len() == 1
         assert error_groups([], .Some(std.time.Timestamp { ns: 1_767_484_800_000_000_000 }), .None, 10)?[0].errors == 1
+        assert session(1)?.stored == 4 && (try session(3)) is .Err(.NoSession(3))
+        assert sessions(10, .Some(2))? == [session(1)?] && sessions(10, .Some(1))?.is_empty()
+    }
+}
+
+test "services and totals are counted" {
+    provide { Desk, sql.sqlite.Memory } {
+        prepare()?
+        assert totals()? == Totals { sessions: 0, entries: 0, errors: 0, warnings: 0, last_entry: 0, last_session: 0, running: 0 }
+        assert services([], .None, .None, 10)?.is_empty() && !has_secrets()?
+        two_sessions()?
+        assert totals()? == Totals { sessions: 2, entries: 6, errors: 4, warnings: 1, last_entry: 6, last_session: 2, running: 0 }
+        let all = services([], .None, .None, 10)?
+        assert all.len() == 4 && all[0] == StoredService { service: .Some("api"), entries: 3, errors: 3, warnings: 0, sessions: 2 }
+        assert all[1].service is .None && all[1].entries == 1
+        assert services([], .None, .None, 1)?.len() == 1 && services([2], .None, .None, 9)?.len() == 2
+        assert services([], .Some(std.time.Timestamp { ns: 1_767_312_000_000_000_000 }), .Some(std.time.Timestamp { ns: 1_767_398_400_000_000_000 }), 9)?.len() == 2
+        assert (try services([7], .None, .None, 9)) is .Err(.NoSession(7))
+        // `load` keeps the text as it is.
+        assert has_secrets()?
+    }
+}
+
+test "the entries of an error group, and single entries, are found by their ids" {
+    provide { Desk, sql.sqlite.Memory } {
+        two_sessions()?
+        let group = error_groups([], .None, .None, 1)?[0].id
+        let lines: Vec<str> = []
+        let _ = scan(Selection { group: .Some(group) }, { rec =>
+            lines.push(rec.message_text())
+            true
+        }, { _ => true })?
+        assert lines == ["user 1 failed", "user 2 failed", "user 3 failed"]
+        let (s, rec) = entry(6, .None)?
+        assert s == Stored { id: 6, session: 2 } && rec.source == "b.log" && rec.line == 2 && rec.message_text() == "user 3 failed"
+        assert (try entry(7, .None)) is .Err(.NoEntry(7))
+        let _ = load_text("c.log", "ERROR password=hunter2\n")?
+        assert entry(7, .None)?.1.raw_text() == "ERROR password=hunter2"
+        assert entry(7, .Some(logforge.engine.redact.Redactor.compile([])?))?.1.raw_text() == "ERROR password=[redacted]"
     }
 }
 
@@ -52,9 +96,9 @@ test "a report over the history equals the report over the files" {
         assert analyzed(Selection { sessions: [2] })?.report.entries == 2
         let id = save_report("weekly", "all sessions", stored)?
         assert saved_reports(5)?[0].name == "weekly" && saved_reports(5)?[0].errors == 4
-        assert load_report(id)? == stored
+        assert load_report(id)? == stored && saved_report(id)? == saved_reports(5)?[0] && saved_reports(5, .Some(id))?.is_empty()
         delete_report(id)?
-        assert (try load_report(id)) is .Err(.Refused(_)) && (try delete_report(id)) is .Err(.Refused(_))
+        assert (try load_report(id)) is .Err(.NoReport(_)) && (try delete_report(id)) is .Err(.NoReport(_)) && (try saved_report(id)) is .Err(.NoReport(_))
     }
 }
 
@@ -85,7 +129,7 @@ test "deleting a session removes what only it used" {
         two_sessions()?
         let _ = build_index(go)?
         assert delete_session(1, go)? == 4
-        assert (try delete_session(1, go)) is .Err(.Refused(_))
+        assert (try delete_session(1, go)) is .Err(.NoSession(1))
         assert stored()?.contains("disk full") && !stored()?.contains("slow")
         assert sql"SELECT count(*) FROM services".scalar<i64>()? == 2 && sql"SELECT count(*) FROM error_groups".scalar<i64>()? == 2
         assert check(go)?.is_empty()

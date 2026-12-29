@@ -261,6 +261,9 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             complain(reason)
             2
         }
+        logforge.store.StoreError.NoSession(id) => not_found(.NoSession { id })
+        logforge.store.StoreError.NoReport(id) => not_found(.NoReport { id })
+        logforge.store.StoreError.NoEntry(id) => not_found(.NoEntry { id })
         logforge.store.StoreError.Fault { what } => {
             complain(logforge.store.StoreError.Fault { what: what.clone() }.message())
             1
@@ -278,6 +281,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 priv fn database_failed(e: logforge.store.StoreError) -> u8 needs { std.sys.Stdio } {
     complain(e.message())
     1
+}
+
+priv fn not_found(e: logforge.store.StoreError) -> u8 needs { std.sys.Stdio } {
+    complain(e.message())
+    2
 }
 
 priv fn help(command: Option<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, BadOption } {

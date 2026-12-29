@@ -11,7 +11,11 @@ pub enum StoreError {
     Unreadable
     /// The database was made by a newer LogForge.
     Newer
-    /// Something was asked for that does not exist or cannot be done.
+    /// Something was asked for that does not exist.
+    NoSession { id: i64 }
+    NoReport { id: i64 }
+    NoEntry { id: i64 }
+    /// Something was asked for that cannot be done.
     Refused { reason: str }
     /// A mistake in LogForge itself.
     Fault { what: str }
@@ -23,6 +27,9 @@ pub fn StoreError.message(e: StoreError) -> str {
         .Damaged => "the disk is full, or the database is damaged; make some room and run logforge db check"
         .Unreadable => "the database cannot be opened, read or written; is it an SQLite file that you may change?"
         .Newer => "the database was made by a newer version of LogForge"
+        .NoSession(id) => "there is no session $id; logforge sessions lists them"
+        .NoReport(id) => "there is no report $id; logforge reports lists them"
+        .NoEntry(id) => "there is no entry $id"
         .Refused(reason) => reason.clone()
         .Fault(what) => "unexpected database error: $what"
     }
