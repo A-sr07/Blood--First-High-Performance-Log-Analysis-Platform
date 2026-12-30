@@ -20,7 +20,7 @@ Ctrl+C or SIGTERM ends it. Requests that are being answered have three seconds t
 
 **The server is for one person on one computer.** It has no accounts and no encryption, so it listens on `127.0.0.1` and has no option to change that. [Security](#security) explains what this protects and what more a remote server would need.
 
-A machine-readable description is at `/api/openapi.json` (OpenAPI 3.1). It is made from the same definitions as the server, so it has every parameter and field. It does not list the event stream.
+A machine-readable description is at `/api/openapi.json` (OpenAPI 3.1). It is made from the same definitions as the server, so it has every parameter and field, and also the event stream.
 
 ## Endpoints
 

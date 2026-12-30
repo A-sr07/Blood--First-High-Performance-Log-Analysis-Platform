@@ -17,7 +17,7 @@
 | `db COMMAND` | Look after the database: size, checks, text index, retention, backup and restore |
 | `version`, `help` | Print the version, or help |
 
-The commands that read logs accept text, JSON lines and CSV, also mixed over several files. Without a file name, or with `-`, they read standard input; `watch` and `compare` need files. With `--stored`, they read the database instead. [The database](DATABASE.md) explains it and the commands for it.
+The commands that read logs accept text, JSON lines and CSV, also mixed over several files. A file packed with gzip, such as `app.log.2.gz`, is unpacked while it is read. Without a file name, or with `-`, they read standard input; `watch` and `compare` need files. With `--stored`, they read the database instead. [The database](DATABASE.md) explains it and the commands for it.
 
 ## Examples
 
@@ -32,6 +32,7 @@ logforge export app.log --records --format csv --output entries.csv
 logforge watch app.log --level WARN
 logforge compare yesterday.log today.log
 logforge import app.log && logforge search "timed out" --stored
+logforge search "timed out" app.log app.log.1 app.log.2.gz
 journalctl -o cat | logforge stats
 ```
 
@@ -62,6 +63,8 @@ Every command that reads logs takes these. All that are given must hold.
 | `--field message=details` | Take a part of the entry from this JSON field or CSV column |
 | `--zone +05:30` | Zone of timestamps, and of `--from` and `--to`, that name none. Output is always UTC |
 | `--multiline` | Which lines continue an entry: `indented` (default), `timestamp` (all without one) or `off` |
+
+**Packed logs.** Only gzip is unpacked. Zip, bzip2, xz, zstd and tar are refused by name. Standard input is not unpacked: use `gzip -dc app.log.gz | logforge stats`. Of a damaged file, what comes before the damage counts, and the exit code is 1. `watch` and `serve --watch` refuse packed files, because these do not grow line by line.
 
 ## Output
 
@@ -120,7 +123,7 @@ Shows the database at `http://127.0.0.1:8471/`, and offers it to programs under 
 
 ## Large files
 
-Files are read in pieces, so memory does not grow with their size. `analyze`, `stats`, `export` and `compare` use one thread for each processor when there is enough to read, at least 4 MiB each; `--jobs` sets the number. The result does not depend on it. A CSV file or standard input is read by one thread, because a quoted cell may contain line breaks. [Benchmarks](BENCHMARKS.md) has measurements.
+Files are read in pieces, so memory does not grow with their size. `analyze`, `stats`, `export` and `compare` use one thread for each processor when there is enough to read, at least 4 MiB each; `--jobs` sets the number. The result does not depend on it. A CSV file, a packed file or standard input is read by one thread, because it has to be read from its beginning. [Benchmarks](BENCHMARKS.md) has measurements.
 
 Ctrl+C stops reading and prints the result so far. When only LogForge gets the signal while it waits for a silent pipe, it ends as soon as more input arrives.
 

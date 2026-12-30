@@ -21,7 +21,7 @@ How to read the evidence:
 | JSON | `@derive(std.Json)`, `std.json.encode`, `std.json.decode<T>`, `std.json.Cursor.field` | Tested |
 | CSV | `csv.Cursor.next_record`, `csv.OwnedRecord.field`, `csv.write_field` | Tested. `csv.StreamReader.feed` for chunks is documented |
 | Regex | `regex.Matcher.compile`, `regex.is_match`, `regex.find`, `regex.find_all`, `regex.Matcher.captures` | Tested, including a pattern that ruins backtracking engines |
-| Gzip | `std.compress.gzip.compress`, `decompress(input, max_out)`, `Decoder.push_bounded` | Tested, including an output limit and chunked decoding |
+| Gzip | `std.compress.gzip.compress`, `decompress(input, max_out)`, `Decoder.push_bounded` | Tested, and used for packed logs, `ingest/ingest.blood`. Unpacks a gzip file of 3 GB of text in 13 MB of memory |
 | Command line | `@derive(cli.Command)`, `cli.parse_versioned`, `cli.help`, `cli.report` | Tested, `cli/` |
 | Parallel work | `std.tasks.PoolTasks`, `run_workers`, `par_map`, `all`, `scope`, `std.sync.Channel` | Tested, `ingest/parallel.blood` |
 | Ctrl+C and termination | `std.sys.Signals.open`, `try_recv`, `wait` | Tested, `tests/end_to_end.sh`. Usable only on the thread that opened it |
@@ -63,6 +63,8 @@ How to read the evidence:
 
 ## Limits that shape the design
 
+- A value inside an `Option` cannot be changed in place: `if x is .Some(v) { v.n += 1 }` changes a copy (tested). `Contents` in `ingest/ingest.blood` keeps plain fields for that reason.
+- `blood build` has no whole-program optimisation unless `--lto thin` is given, which made LogForge 7 to 11% faster.
 - A trap in a request handler ends the whole server (documented), so input must never reach one.
 - `std.Map` has a predictable hash (documented). Use `std.SecureMap` for keys taken from logs.
 - A forked task may raise one error type.

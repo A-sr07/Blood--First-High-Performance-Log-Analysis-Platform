@@ -24,14 +24,11 @@ On Ubuntu 24.04:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y clang git curl
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh -o install-blood.sh
-less install-blood.sh          # read it before running it
-sh install-blood.sh --version 0.0.26
+tools/install_blood.sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version
 ```
 
-Expected: the last line starts with `blood 0.0.26`. The installer checks the download against the release's SHA-256 list and installs into `~/.blood`. Add the `export` line to `~/.bashrc` to keep it.
+Expected: the last line starts with `blood 0.0.26`. The script downloads Blood's own installer and the compiler, compares both with the SHA-256 checksums written in it, and installs into `~/.blood`. Nothing needs `sudo` but the first line. Add the `export` line to `~/.bashrc` to keep it.
 
 `workspace.blood` pins the compiler with `toolchain: "0.0.26"`, and `package.lock` pins every package by commit and content hash.
 
@@ -51,12 +48,14 @@ Run these in the repository root.
 | Lint | `blood lint` | `ok: 0 lint findings` |
 | Compare the history with the files on more random logs | `blood test store --seeds 0:300 -k "a search in the history"` | `failed=0` |
 | Build | `mkdir -p build && blood build logforge.main -o build/logforge` | `ok: built logforge.main` |
+| Build a release | `blood build logforge.main --lto thin -o build/logforge` | The same. Takes about 20 seconds longer, and the program is 7 to 11% faster |
 | Run | `./build/logforge analyze samples/app.log` | A report that begins `13 entries` |
 | Try the server | `./build/logforge serve --db /tmp/dev.db -v`, then `curl http://127.0.0.1:8471/api/health` | `"status":"ok"` |
 | Check the built program | `tests/end_to_end.sh` | `0 failed`. The part for the server needs `curl` |
 | Build the developer tool | `blood build logforge.bench.main -o build/logforge-bench` | `ok: built logforge.bench.main` |
 | Pack the dashboard after changing `web/` | `./build/logforge-bench pack`, then build `logforge` again | `web/packed.blood: ... bytes` |
 | Test the dashboard | [See below](#test-the-dashboard) | `20 passed, 0 failed` |
+| Compare with Python | `python3 benchmarks/run.py --sizes 10000 --other-size 10000 --runs 1 --out /tmp/results` | A table. It fails when the two programs print different results |
 | Analyse the samples | `./build/logforge-bench report samples/app.log` | JSON with `"entries": 13` |
 | Measure the engine | See [benchmarks](docs/BENCHMARKS.md) | One line with time and peak memory |
 | Microbenchmark | `blood bench` | A table; the current benchmark only shows the format |
@@ -87,8 +86,21 @@ python3 -m venv /tmp/venv
 | `-k live` | Stop after the test with this word in its name. The tests build on each other |
 | `--browser PATH` | Use a Chromium that is already there |
 | `--shots docs/images` | Take the pictures of the README again |
+| `--tour docs/images/demo.gif` | Take its moving picture again. Needs `pip install pillow` too |
 
 To try the dashboard by hand with changing data, run `python3 tests/demo_logs.py /tmp/shop --live` beside `./build/logforge serve --db /tmp/dev.db --watch /tmp/shop/shop-live.log`.
+
+## Continuous integration and releases
+
+`.github/workflows/ci.yml` runs for every pull request and every change of `main`: check, lint, all Blood tests, the build, the end-to-end check, the browser test, and the comparison with Python on a small log. It installs the compiler with `tools/install_blood.sh`, and uses no secrets.
+
+To release a version:
+
+1. Change `VERSION` in `engine/engine.blood` and `version` in the package files, and write `CHANGELOG.md` and `docs/RELEASE_NOTES.md`.
+2. Merge, then push a tag with the same version: `git tag v1.0.0-experimental && git push origin v1.0.0-experimental`.
+3. `.github/workflows/release.yml` tests again, builds, and prepares a draft with the program and its checksum. Read it and publish it.
+
+The built program needs Linux with glibc 2.38 or newer and a processor with AVX2.
 
 ## When something fails
 

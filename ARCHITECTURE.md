@@ -1,6 +1,6 @@
 # Architecture
 
-Only the parts marked **exists** are built. The rest is a plan.
+What LogForge is made of, and why. Everything described here is built.
 
 ## Packages
 
@@ -22,15 +22,15 @@ Each package is a Blood workspace member with its own list of allowed capabiliti
 
 An arrow means "uses". The engine knows nothing of the others.
 
-| Package | Responsibility | `caps` | State |
-|---|---|---|---|
-| `logforge.engine` in `engine/` | Data model, parsing, classification, search, filters, grouping, statistics, anomalies, comparison, redaction, report and export formats | none | **exists** |
-| `logforge.ingest` in `ingest/` | Opens files, streams them through the engine on one or more threads, follows growing files | `Clock`, `Fs`, `Random` | **exists** |
-| `logforge.bench` in `bench/` | Developer tool for invented logs and measurements. Not shipped | `Clock`, `Env`, `Fs`, `Random`, `Scheduler`, `Stdio` | **exists** |
-| `logforge` in `cli/` | Arguments, output, progress, signals, exit codes; starts the server | `Clock`, `Env`, `Fs`, `Net`, `Process` (signals), `Random`, `Scheduler`, `Stdio`, `Tty` | **exists** |
-| `logforge.store` in `store/` | SQLite schema, import, history, text index, retention, backup | `Clock`, `Fs`, `Random`, `Stdio` | **exists** |
-| `logforge.server` in `server/` | REST API, uploads, live events, the files of the dashboard | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` | **exists** |
-| `logforge.web` in `web/` | The dashboard: HTML, CSS and JavaScript, as constants in Blood | none | **exists** |
+| Package | Responsibility | `caps` |
+|---|---|---|
+| `logforge.engine` in `engine/` | Data model, parsing, classification, search, filters, grouping, statistics, anomalies, comparison, redaction, report and export formats | none |
+| `logforge.ingest` in `ingest/` | Opens files, unpacks gzip, streams them through the engine on one or more threads, follows growing files | `Clock`, `Fs`, `Random` |
+| `logforge.bench` in `bench/` | Developer tool for invented logs and measurements. Not shipped | `Clock`, `Env`, `Fs`, `Random`, `Scheduler`, `Stdio` |
+| `logforge` in `cli/` | Arguments, output, progress, signals, exit codes; starts the server | `Clock`, `Env`, `Fs`, `Net`, `Process` (signals), `Random`, `Scheduler`, `Stdio`, `Tty` |
+| `logforge.store` in `store/` | SQLite schema, import, history, text index, retention, backup | `Clock`, `Fs`, `Random`, `Stdio` |
+| `logforge.server` in `server/` | REST API, uploads, live events, the files of the dashboard | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `logforge.web` in `web/` | The dashboard: HTML, CSS and JavaScript, as constants in Blood | none |
 
 Inside the engine, each concern has its own namespace:
 
@@ -87,6 +87,12 @@ The server has one file for each concern:
 **Work is divided by bytes, before it starts.** The files are laid end to end and cut into one contiguous share for each worker, so there are never more tasks than workers. A cut is moved forward to a line that certainly begins an entry: one with a timestamp, or a JSON object. CSV and UTF-16 are never cut. Each worker has its own parser and analyzer, and nothing is shared but a stop flag and a byte counter. Results are merged in input order. A property test cuts logs at random places and requires the report of an uncut log.
 
 **The calling thread only waits.** While workers read, it draws progress and looks for Ctrl+C. Blood does not let signals be used from workers. A failing file is recorded and stops nothing else.
+
+**Gzip is unpacked as a stream.** A packed file goes through the same parser in small pieces, and the unpacked text is never kept. The same text is therefore recognised by an import whether it is packed or not. A packed file cannot be cut, so one thread reads it. An upload is unpacked once in advance, only to count: more text than an upload may have is refused before anything is stored.
+
+**Duplicates are looked up in groups.** The analyzer remembers a hash of each entry. In a large log nearly every look into that table waits for memory, so 64 entries are looked up together and the processor can wait for them at the same time. The result is the same as one by one.
+
+**Field names are recognised by their place.** Programs write the same JSON fields in the same order each time. The parser first compares a name with the one that was at this place in the entry before, and only then searches the list of known names.
 
 **`watch` polls.** It looks at each file four times a second, which used 28 ms of processor time in 20 seconds. The `watch` package was the alternative. It needs native-call rights, it observes whole folders, and Linux file events do not arrive for network drives or Windows drives under WSL.
 
@@ -149,7 +155,6 @@ The server has one file for each concern:
 **Signals are opened before any thread starts.** Otherwise a thread that does not expect them ends the process.
 
 ## Data flow
-
 
 ```text
 file or stdin -> chunks -> optional gzip decoding -> lines or CSV records -> parser -> record

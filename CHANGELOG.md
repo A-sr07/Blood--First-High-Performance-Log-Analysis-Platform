@@ -1,8 +1,18 @@
 # Changelog
 
+Versions follow [Semantic Versioning](https://semver.org). A version with `-experimental` makes no promise of production quality.
+
 ## Unreleased
 
+## 1.0.0-experimental
+
+The first release, built in seven phases in December 2026. An experimental portfolio release: see [the release notes](docs/RELEASE_NOTES.md).
+
 ### Added
+
+- Logs packed with gzip, in every command that reads files, in imports and in uploads. An import recognises a log that was packed after it was imported.
+- A comparison with a program in Python that does the same work, with scripts and raw measurements.
+- `SECURITY.md`, GitHub Actions with a pinned and checked compiler, templates for issues and pull requests, and an installer for the compiler.
 
 - A dashboard at the address of `logforge serve`: overview, explorer, errors, live view, datasets and reports, for desktops, tablets and phones. Its files are a part of the program.
 - `steps` in statistics and reports, which fits a timeline to a chart, and filters by text in `/api/stats`.
@@ -34,9 +44,15 @@
 
 ### Changed
 
+- Analysis is about 10% faster for text and 20% for JSON.
+- `watch` refuses a file that is named twice or packed.
 - `/api/logs/search` also accepts `exclude` alone.
 - `logforge serve` prints the address of the dashboard and no longer that of the API.
 
 ### Fixed
 
+- **An unusual `--interval`, or `interval` in a request, could end the program and the server** with an integer overflow.
+- A very long message could be cut inside a character before grouping.
+- Several exceptions and "Unexpected token" had a wrong error category or none.
+- An escaped bracket ended the structured data of a syslog entry too early.
 - The progress of `search` and `filter` was wrong for logs that are links.

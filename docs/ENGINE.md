@@ -1,6 +1,6 @@
 # Using the engine
 
-The engine turns bytes into records, selects records and summarises them. The command line, and later the HTTP server, use it through the interfaces below.
+The engine turns bytes into records, selects records and summarises them. The command line and the HTTP server use it through the interfaces below.
 
 ## Analyse files
 
