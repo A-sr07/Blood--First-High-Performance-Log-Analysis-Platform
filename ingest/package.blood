@@ -1,7 +1,7 @@
 /// Reads log files and passes them to the engine. This is the only LogForge library that opens them.
 Package {
     name: "logforge.ingest"
-    version: "0.1.0"
+    version: "1.0.0-experimental"
     caps: [.Clock, .Fs, .Random]
     test_caps: [.Env, .Scheduler] // temporary folders and real threads
     deps: [Dep { name: "logforge.engine", caps: [] }]

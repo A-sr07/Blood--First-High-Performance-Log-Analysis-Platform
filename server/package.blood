@@ -1,7 +1,7 @@
 /// Answers HTTP requests on this machine: the REST API, uploads and live events.
 Package {
     name: "logforge.server"
-    version: "0.1.0"
+    version: "1.0.0-experimental"
     // `http` asks for Net, Process and Scheduler, and `sql.sqlite` for Stdio.
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Env] // temporary folders

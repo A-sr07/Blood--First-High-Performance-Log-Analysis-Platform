@@ -192,7 +192,7 @@ priv fn operation_json(e: http.EndpointContract) -> str {
         match p.location {
             .Path => params.push("{\"name\":${quoted(p.wire_name)},\"in\":\"path\",\"required\":true,\"schema\":{\"type\":\"integer\",\"minimum\":0}}")
             .Body => body = ",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":{\"$$ref\":\"#/components/schemas/${last_name(p.type_name)}\"}}}}"
-            .RawBody => body = ",\"requestBody\":{\"required\":true,\"description\":\"The log itself, in UTF-8.\",\"content\":{\"text/plain\":{\"schema\":{\"type\":\"string\"}}}}"
+            .RawBody => body = ",\"requestBody\":{\"required\":true,\"description\":\"The log itself, in UTF-8. It may be packed with gzip.\",\"content\":{\"text/plain\":{\"schema\":{\"type\":\"string\"}}}}"
             _ => ()
         }
     }

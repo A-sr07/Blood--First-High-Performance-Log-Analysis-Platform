@@ -1,7 +1,7 @@
 /// The engine has no capabilities, so the compiler refuses any I/O in it.
 Package {
     name: "logforge.engine"
-    version: "0.1.0"
+    version: "1.0.0-experimental"
     caps: []
     deps: [
         Dep { name: "csv", source: .Blood }

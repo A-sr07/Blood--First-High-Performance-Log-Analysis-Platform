@@ -315,15 +315,17 @@ pub fn notes(r: logforge.engine.analyze.Report, run: Run) -> Vec<str> {
     if run.interrupted { out.push("Stopped early, so this covers only the part that was read.") }
     for f in run.files { if f.error is .Some(e) { out.push("Not read completely: ${one_line(e)}") } }
     if r.duplicates > 0 { out.push("${plural_entries(r.duplicates)} repeated an earlier one exactly.") }
-    if r.undated > 0 { out.push("${plural_entries(r.undated)} had no readable timestamp and are missing from activity, trends and anomalies.") }
-    if run.input.malformed > 0 { out.push("${plural_entries(run.input.malformed)} did not fit the format and were read as text.") }
+    if r.undated > 0 { out.push("${plural_entries(r.undated)} had no readable timestamp and ${if r.undated == 1 { "is" } else { "are" }} missing from activity, trends and anomalies.") }
+    if run.input.malformed > 0 { out.push("${plural_entries(run.input.malformed)} did not fit the format and ${was(run.input.malformed)} read as text.") }
     if run.input.invalid_utf8 > 0 { out.push("${plural_entries(run.input.invalid_utf8)} contained invalid UTF-8.") }
-    if run.input.truncated > 0 { out.push("${plural_entries(run.input.truncated)} exceeded the size limit and were cut.") }
+    if run.input.truncated > 0 { out.push("${plural_entries(run.input.truncated)} exceeded the size limit and ${was(run.input.truncated)} cut.") }
     if r.unrecognized_severities > 0 { out.push("${plural_entries(r.unrecognized_severities)} had a severity LogForge does not know.") }
     if !r.complete { out.push("Too many different messages or services to count them all; ${plural_entries(r.ungrouped)} not grouped.") }
     if !r.duplicates_complete { out.push("Too many different entries to remember, so some duplicates may be missed.") }
     out
 }
+
+priv fn was(n: u64) -> str { if n == 1 { "was" } else { "were" } }
 
 /// How an entry is shown as text.
 @derive(Copy)
