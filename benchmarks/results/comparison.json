@@ -1,0 +1,23 @@
+{
+  "date": "2026-12-30 23:12 UTC",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "processors": 4,
+  "memory_gb": 16,
+  "system": "Linux-6.18.44-fc-v5796-x86_64-with-glibc2.39",
+  "python": "3.13.18",
+  "blood": "blood 0.0.26 (#9278c48e, store vintage #33f2e756)",
+  "logforge": "0.1.0",
+  "commit": "30a969b",
+  "load_before": 0.89599609375,
+  "repetitions": 5,
+  "repetitions_from_10_million": 3,
+  "load_after": 1.130859375,
+  "inputs_sha256": {
+    "10000.log": "8b1c0fd924c06f29b2ca0516f7569869d226f98c78e9c4e2df56dba905c5691c",
+    "100000.log": "18058f4052b7a906031477bc15b597f9b584479ca85cea27b772e6e2a91b9757",
+    "1000000.log": "9fa2b753ebd86f12af1894a6e39e298c9db4f02c932c5aa31db8741708d34e75",
+    "10000000.log": "4a26dc43e1bda237975e149383ef9da711dbe79de2368392a7557e4c2ef21e52",
+    "1000000.ndjson": "b3b76da834e53bbe9c2060b9315318c58a2a6f9a5011587f1a7dc288cf486985",
+    "1000000.csv": "f867da4aa0964e04a920e348460e9da5a2e28954d8f929a2cf2426bd5ad38e65"
+  }
+}
