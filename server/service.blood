@@ -113,10 +113,21 @@ priv fn download(content_type: str, name: str, move body: std.bytes.Bytes) -> ht
 priv fn check_upload(data: [u8]) fails { http.Answered } {
     if data.is_empty() { fail refuse(422, "empty_upload", "the request has no content") }
     let start = data[..std.num.min(data.len(), 8_192)]
-    let is_packed = start.starts_with(b"\x1f\x8b") || start.starts_with(b"PK\x03\x04") || start.starts_with(b"BZh") || start.starts_with(b"\xfd7zXZ") || start.starts_with(b"\x28\xb5\x2f\xfd")
-    if is_packed { fail refuse(415, "unsupported_type", "the file is compressed; unpack it first") }
+    // Its text is looked at by check_packed.
+    if logforge.ingest.is_gzip(start) { return }
+    let is_packed = start.starts_with(b"PK\x03\x04") || start.starts_with(b"BZh") || start.starts_with(b"\xfd7zXZ") || start.starts_with(b"\x28\xb5\x2f\xfd")
+    if is_packed { fail refuse(415, "unsupported_type", "only gzip can be unpacked here; unpack the file first") }
     if start.starts_with(b"\xff\xfe") || start.starts_with(b"\xfe\xff") { fail refuse(415, "unsupported_type", "UTF-16 and UTF-32 are not supported; convert the file to UTF-8") }
     if std.bytes.find_byte(start, 0, start.len(), 0) < start.len() { fail refuse(415, "unsupported_type", "the file is not text") }
+}
+
+/// Unpacks an upload once without keeping the text, so that a small file cannot become an enormous
+/// dataset, and nothing is stored of one that is damaged.
+priv fn check_packed(name: str, most: u64) needs { std.sys.Fs } fails { http.Answered } {
+    let (start, size) = try { logforge.ingest.look_inside(name, most)? } catch { e => fail refuse(422, "bad_upload", e.message()) }
+    if size is .None { fail refuse(413, "too_large", "the unpacked text of an upload may have at most $most bytes") }
+    if logforge.ingest.is_gzip(start) { fail refuse(415, "unsupported_type", "the file is packed twice; unpack it first") }
+    check_upload(start)?
 }
 
 /// The folder with the slash that follows it in the paths of its files.
@@ -198,12 +209,14 @@ pub layer Api.Live(board: Board, settings: Settings): Api needs { sql.Db, std.sy
         // The upload never touches the disk outside the database: it is read from a file system in
         // memory, by the same code that imports files. So it is recognised when it is sent again,
         // and only what is new is stored when it has grown.
-        let result = answered(try {
-            provide { std.sys.MemFs } {
-                (try std.sys.Fs.write(name, data.to_vec())).ok() ?? fail logforge.store.StoreError.Fault { what: "an upload does not fit into memory" }
-                logforge.store.import_files([name.clone()], .All([]), logforge.store.ImportOptions { name: name.clone(), parse, choices, again: options.again }, { _ => !board.ending() })?
+        let result: Result<logforge.store.ImportResult, logforge.store.StoreError> = .Err(.Fault { what: "an upload does not fit into memory" })
+        provide { std.sys.MemFs } {
+            if (try std.sys.Fs.write(name, data.to_vec())).is_ok() {
+                if logforge.ingest.is_gzip(data) { check_packed(name, settings.max_upload)? }
+                result = try logforge.store.import_files([name.clone()], .All([]), logforge.store.ImportOptions { name: name.clone(), parse, choices, again: options.again }, { _ => !board.ending() })
             }
-        })?
+        }
+        let result = answered(move result)?
         if result.files.len() == 1 && result.files[0].error is .Some(e) { fail refuse(422, "bad_upload", e) }
         imported(result)?
     }

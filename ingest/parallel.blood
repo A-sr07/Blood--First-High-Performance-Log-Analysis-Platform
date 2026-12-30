@@ -62,10 +62,11 @@ priv fn analyze_piece(path: str, piece: Piece, mut parser: logforge.engine.parse
     defer Source.close(move source)
     let rec = logforge.engine.LogRecord.new()
     loop {
+        let before = source.file_offset()
         let n = source.read(mut parser)?
         while parser.next(mut rec) { if filter.matches(rec) { analyzer.add(rec) } }
         if n == 0 { break }
-        if !on_chunk(n) {
+        if !on_chunk(source.file_offset() - before) {
             stopped = true
             break
         }
@@ -196,7 +197,7 @@ priv fn cut_file(path: str, id: Option<FileId>, parse: logforge.engine.parse.Par
     if id != .Some(id_of(stat)) { return cuts }
     let head = std.bytes.Bytes.new()
     let _ = std.sys.Fs.read_at(fd, 0, WINDOW, mut head) ?? 0
-    if wide_encoding(head) || !logforge.engine.parse.can_split(head, parse) { return cuts }
+    if wide_encoding(head) || is_gzip(head) || !logforge.engine.parse.can_split(head, parse) { return cuts }
     let previous: u64 = 0
     for k in first + 1..=last {
         let at = std.num.max(k * share - base, previous)

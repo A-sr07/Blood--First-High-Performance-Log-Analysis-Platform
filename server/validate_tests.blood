@@ -79,7 +79,7 @@ test "an upload cannot name a place on this computer" {
 
 test "what is certainly no log is refused before it is stored" {
     assert outcome(try check_upload(b"")).starts_with("422 empty_upload")
-    for d in [std.bytes.of_str("a\0b"), b"\x1f\x8b\x08\x00".to_vec(), b"PK\x03\x04".to_vec(), b"\xff\xfea\x00".to_vec(), b"\xfd7zXZ\x00".to_vec()] { assert outcome(try check_upload(d)).starts_with("415 unsupported_type") }
+    for d in [std.bytes.of_str("a\0b"), b"PK\x03\x04".to_vec(), b"\xff\xfea\x00".to_vec(), b"\xfd7zXZ\x00".to_vec()] { assert outcome(try check_upload(d)).starts_with("415 unsupported_type") }
     // Broken UTF-8 and lines without meaning are up to the parser.
     assert outcome(try check_upload(b"\xc3\x28 hello")) == "ok" && outcome(try check_upload(b"\n")) == "ok"
 }

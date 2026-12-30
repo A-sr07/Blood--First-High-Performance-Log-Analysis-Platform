@@ -140,3 +140,17 @@ test "watch --store follows the retention rule" {
         assert watched("!\n", [])? == "INFO 2\nINFO 3\n"
     }
 }
+
+test "files that cannot be followed are refused" {
+    provide { Desk } {
+        std.sys.write_text("app.log", "INFO x\n")?
+        std.sys.Fs.write("old.gz", std.compress.gzip.compress("INFO x\n"))?
+        assert run(["watch", "app.log", "./app.log"]) == 2
+        assert run(["watch", "old.gz"]) == 2
+        assert run(["serve", "--watch", "app.log", "--watch", "app.log"]) == 2
+        assert run(["serve", "--watch", "old.gz"]) == 2
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("named twice") && said.contains("packed file")
+        assert run(["analyze", "old.gz", "--json"]) == 0
+    }
+}

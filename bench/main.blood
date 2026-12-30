@@ -237,6 +237,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         logforge.ingest.FileError.Io { path, reason } => complain("$path: $reason")
         logforge.ingest.FileError.NotAFile(path) => complain("$path: not a regular file")
         logforge.ingest.FileError.Encoding(path) => complain("$path: unsupported encoding")
+        logforge.ingest.FileError.Packed { path, reason } => complain("$path: $reason")
         logforge.engine.redact.BadPattern { reason, .. } => complain(reason)
         logforge.store.StoreError.Refused { reason } => complain(reason)
         logforge.store.StoreError.NoSession(id) | logforge.store.StoreError.NoReport(id) | logforge.store.StoreError.NoEntry(id) => complain("there is no $id")

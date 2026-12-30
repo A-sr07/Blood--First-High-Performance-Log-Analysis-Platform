@@ -60,8 +60,22 @@ fn full_path(path: str) -> str needs { std.sys.Fs } {
     std.path.normalize(std.path.join(std.sys.Fs.resolve(".") ?? "/", path))
 }
 
+/// The full paths of files to follow. Refuses those that cannot be followed. `option` is how the
+/// person named them.
+fn paths_to_watch(option: str, files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { BadOption } {
+    let out: Vec<str> = []
+    for f in files {
+        let path = full_path(f)
+        if out.contains(path) { fail bad(option, f, "it is named twice") }
+        if logforge.ingest.is_packed(path) { fail bad(option, f, "a packed file does not grow by lines; use logforge analyze or import") }
+        out.push(move path)
+    }
+    out
+}
+
 fn watch_command(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: ReportArgs, filters: FilterArgs, input: InputArgs) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, Terminal, std.sys.Signals } fails { BadOption, std.sys.IoError, std.os.Errno, logforge.engine.group.BadRule, logforge.store.StoreError, sql.Error } {
     if files.is_empty() { fail bad("file", "", "name at least one log file to watch") }
+    let paths = paths_to_watch("file", files)?
     if job.every_ms < 10 || job.every_ms > 60_000 { fail bad("--every", "${job.every_ms}", "use 10 to 60000") }
     let filter = filters.compile(.None, input)?
     let options = args.options()?
@@ -75,7 +89,7 @@ fn watch_command(files: Vec<str>, job: WatchJob, screen_args: ScreenArgs, args: 
     provide { sql.sqlite.Open(database, trusted: true, busy_ms: 500) } {
         let session = logforge.store.begin_session("watch", std.text.join(files, ", "), choices(filters, input), parse.redact is .Some(_))?
         let kept: Vec<logforge.store.Keeper> = []
-        for f in files { kept.push(logforge.store.Keeper.new(session, f, full_path(f))?) }
+        for i in 0..files.len() { kept.push(logforge.store.Keeper.new(session, files[i], paths[i])?) }
         let code = provide { Storage.Database } { watch_files(files, job, screen_args, args, options, filter, parse, session, move kept)? }
         logforge.store.end_watch(session)?
         code

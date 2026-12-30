@@ -58,7 +58,7 @@ export default function open(main, route) {
   const list = h('ul', { class: 'queue', 'aria-live': 'polite' });
   const form = h('form', { on: { submit: e => e.preventDefault() } }, h('details', {}, h('summary', {}, 'How to read the log'), reading()));
   const zone = h('div', { class: 'drop' }, h('label', { for: 'files', class: 'button main' }, icon(ICONS.upload), 'Choose log files'), picker,
-    h('p', {}, 'or drop them here. Text, JSON lines and CSV. ', h('span', { id: 'limit' })));
+    h('p', {}, 'or drop them here. Text, JSON lines and CSV, also packed with gzip. ', h('span', { id: 'limit' })));
   for (const name of ['dragenter', 'dragover']) zone.addEventListener(name, e => { e.preventDefault(); zone.dataset.over = ''; });
   for (const name of ['dragleave', 'drop']) zone.addEventListener(name, e => { e.preventDefault(); delete zone.dataset.over; });
   zone.addEventListener('drop', e => add(e.dataTransfer.files));

@@ -1,4 +1,5 @@
-/// Streams log files through the engine. A file is read in chunks and never held in memory.
+/// Streams log files through the engine. A file is read in chunks and never held in memory, also
+/// when it is packed with gzip.
 namespace logforge.ingest
 
 /// Bytes read at a time.
@@ -13,6 +14,8 @@ pub enum FileError {
     NotAFile { path: str }
     /// UTF-16 or UTF-32 text. Convert it to UTF-8 first.
     Encoding { path: str }
+    /// Packed in a way that is not supported, or damaged.
+    Packed { path: str, reason: str }
 }
 
 /// One line that explains the failure.
@@ -21,6 +24,7 @@ pub fn FileError.message(e: FileError) -> str {
         .Io { path, reason } => "$path: $reason"
         .NotAFile(path) => "$path: not a regular file"
         .Encoding(path) => "$path: UTF-16 and UTF-32 are not supported; convert the file to UTF-8"
+        .Packed { path, reason } => "$path: $reason"
     }
 }
 
@@ -82,11 +86,130 @@ priv fn open_file(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } f
     (move fd, stat)
 }
 
+/// The text in a file: what the file holds, or what is packed in it with gzip.
+///
+/// Offsets are those of the text, so a log and its packed copy have the same ones. Memory does not
+/// depend on how much a packed file grows, because it is unpacked step by step.
+linear struct Contents {
+    fd: std.os.Fd
+    at: u64
+    /// Whether the text is unpacked. The rest is only used then.
+    is_packed: bool
+    decoder: std.compress.gzip.Decoder
+    /// Offset in the file.
+    file_at: u64
+    packed: std.bytes.Bytes
+    step: Vec<u8>
+    /// Why the rest cannot be unpacked. Kept until the text before it has been used.
+    failure: Option<str>
+}
+
+/// Bytes of a packed file that are read at a time.
+priv const PACKED_BYTES: u64 = 65_536
+
+/// Whether a file that begins like this is packed with gzip.
+pub fn is_gzip(start: [u8]) -> bool { std.bytes.starts_with(start, b"\x1f\x8b\x08") }
+
+/// Why a file that begins like this cannot be read, if it is packed with something else.
+priv fn foreign(start: [u8]) -> Option<str> {
+    if std.bytes.starts_with(start, b"PK\x03\x04") { return .Some("a ZIP archive; unpack it first") }
+    let name = if std.bytes.starts_with(start, b"\xfd7zXZ\x00") { "xz" } else if std.bytes.starts_with(start, b"\x28\xb5\x2f\xfd") { "zstd" } else if std.bytes.starts_with(start, b"BZh") && start.len() > 10 && std.bytes.starts_with(start[4..], b"1AY&SY") { "bzip2" } else { return .None }
+    .Some("packed with $name; only gzip can be read, so unpack it first")
+}
+
+/// A tar archive says so at this place.
+priv fn is_archive(start: [u8]) -> bool { start.len() > 262 && std.bytes.starts_with(start[257..], "ustar") }
+
+fn Contents.open(path: str) -> (Contents, std.sys.Stat) needs { std.sys.Fs } fails { FileError } {
+    let (fd, stat) = open_file(path)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let start = std.bytes.Bytes.new()
+    let _ = try { std.sys.Fs.read_at(fd, 0, 16, mut start)? } catch { e => fail io_error(path, e) }
+    if foreign(start) is .Some(reason) { fail FileError.Packed { path: path.clone(), reason } }
+    (Contents {
+        fd: move fd
+        at: 0
+        is_packed: is_gzip(start)
+        decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        file_at: 0
+        packed: std.bytes.Bytes.new()
+        step: []
+        failure: .None
+    }, stat)
+}
+
+fn Contents.close(move c: Contents) needs { std.sys.Fs } {
+    let Contents { fd, .. } = move c
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Adds the next bytes of the text to `chunk`, `most` at most. Returns how many, or 0 at the end.
+fn Contents.next(mut c: Contents, path: str, most: u64, mut chunk: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { FileError } {
+    let n = if !c.is_packed {
+        try { std.sys.Fs.read_at(c.fd, c.at, most, mut chunk)? } catch { e => fail io_error(path, e) }
+    } else {
+        c.unpack(path, most, mut chunk)?
+    }
+    c.at += n
+    n
+}
+
+priv fn Contents.unpack(mut c: Contents, path: str, most: u64, mut chunk: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { FileError } {
+    let got: u64 = 0
+    while got < most && c.failure is .None {
+        c.step.clear()
+        // First what the decoder still holds, so that it never holds more than one read.
+        let made = try { c.decoder.push_bounded("", most - got, mut c.step)?.1 } catch {
+            e => {
+                c.failure = .Some(damage(e))
+                break
+            }
+        }
+        if made == 0 {
+            c.packed.clear()
+            let n = try { std.sys.Fs.read_at(c.fd, c.file_at, PACKED_BYTES, mut c.packed)? } catch { e => fail io_error(path, e) }
+            c.file_at += n
+            made = try { if n == 0 { c.decoder.finish_bounded(most - got, mut c.step)? } else { c.decoder.push_bounded(c.packed, most - got, mut c.step)?.1 } } catch {
+                e => {
+                    c.failure = .Some(damage(e))
+                    break
+                }
+            }
+            if n == 0 && made == 0 { break }
+        }
+        chunk.push_bytes(c.step)
+        got += made
+    }
+    if got == 0 && c.failure is .Some(reason) { fail FileError.Packed { path: path.clone(), reason: reason.clone() } }
+    got
+}
+
+priv fn damage(e: std.compress.gzip.Error) -> str {
+    match e {
+        .Truncated => "the packed file ends too early"
+        _ => "the packed file is damaged"
+    }
+}
+
+/// Unpacks a file without keeping its text, to know what it holds before it is used. Returns how
+/// the text begins, and its size, or `None` when that is more than `most`.
+pub fn look_inside(path: str, most: u64) -> (Vec<u8>, Option<u64>) needs { std.sys.Fs } fails { FileError } {
+    let (c, _) = Contents.open(path)?
+    defer Contents.close(move c)
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let start: Vec<u8> = []
+    loop {
+        chunk.clear()
+        if c.next(path, CHUNK_BYTES, mut chunk)? == 0 { return (move start, .Some(c.at)) }
+        if start.is_empty() { start = chunk.view_range(0, std.num.min(chunk.len(), 8_192)).to_vec() }
+        if c.at > most { return (move start, .None) }
+    }
+}
+
 /// A file, or part of one, that is read chunk by chunk into a parser. The caller takes the entries
 /// from the parser after each chunk, and once more after the last.
 pub linear struct Source {
-    fd: std.os.Fd
-    at: u64
+    contents: Contents
     to: u64
     chunk: std.bytes.Bytes
     pub info: FileInfo
@@ -102,39 +225,53 @@ pub fn Source.open(path: str, mut parser: logforge.engine.parse.Parser, time: lo
 /// Opens a file to continue at `from`, where an entry begins on line `line`. See
 /// [[logforge.engine.parse.Parser.position]].
 pub fn Source.open_at(path: str, from: u64, line: u64, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context) -> Source needs { std.sys.Fs } fails { FileError } {
-    let s = open_piece(path, Piece { file: 0, from, to: std.u64.MAX, id: .None }, mut parser, time)?
+    let s = open_piece(path, Piece { file: 0, from: 0, to: std.u64.MAX, id: .None }, mut parser, time)?
     errdefer Source.close(move s)
     if from > 0 {
         let head = std.bytes.Bytes.new()
-        let _ = try { std.sys.Fs.read_at(s.fd, 0, WINDOW, mut head)? } catch { e => fail io_error(path, e) }
+        if !s.contents.is_packed {
+            let _ = try { std.sys.Fs.read_at(s.contents.fd, 0, WINDOW, mut head)? } catch { e => fail io_error(path, e) }
+            s.contents.at = from
+        } else {
+            // Packed text can only be reached through all that comes before it.
+            while s.contents.at < from {
+                s.chunk.clear()
+                if s.contents.next(path, std.num.min(CHUNK_BYTES, from - s.contents.at), mut s.chunk)? == 0 { break }
+                if head.len() < WINDOW { head.push_bytes(s.chunk) }
+            }
+        }
         parser.begin_at(path, head, line)
     }
     s
 }
 
 priv fn open_piece(path: str, piece: Piece, mut parser: logforge.engine.parse.Parser, time: logforge.engine.timestamp.Context) -> Source needs { std.sys.Fs } fails { FileError } {
-    let (fd, stat) = open_file(path)?
-    errdefer std.sys.Fs.close_quiet(move fd)
+    let (contents, stat) = Contents.open(path)?
+    errdefer Contents.close(move contents)
     if piece.id is .Some(id) && id != id_of(stat) {
         fail FileError.Io { path: path.clone(), reason: "the file was replaced while it was being read" }
     }
+    contents.at = piece.from
     let info = FileInfo { path: path.clone(), bytes: stat.len, modified: std.time.format_rfc3339(stat.modified) }
     if piece.from == 0 { parser.begin(path) } else { parser.begin_at(path, "", 1) }
     parser.set_time_context(logforge.engine.timestamp.Context { offset_seconds: time.offset_seconds, reference: .Some(time.reference ?? stat.modified) })
-    Source { fd: move fd, at: piece.from, to: piece.to, chunk: std.bytes.Bytes.with_capacity(CHUNK_BYTES), info: move info }
+    Source { contents: move contents, to: piece.to, chunk: std.bytes.Bytes.with_capacity(CHUNK_BYTES), info: move info }
 }
 
 /// Reads the next chunk into the parser and returns its size, or 0 at the end.
 pub fn Source.read(mut s: Source, mut parser: logforge.engine.parse.Parser) -> u64 needs { std.sys.Fs } fails { FileError } {
     s.chunk.clear()
-    let want = std.num.min(CHUNK_BYTES, s.to - s.at)
-    let n = if want == 0 { 0 } else { try { std.sys.Fs.read_at(s.fd, s.at, want, mut s.chunk)? } catch { e => fail io_error(s.info.path, e) } }
+    let at = s.contents.at
+    let want = std.num.min(CHUNK_BYTES, s.to - at)
+    let n = if want == 0 { 0 } else { s.contents.next(s.info.path, want, mut s.chunk)? }
     if n == 0 {
         parser.finish()
         return 0
     }
-    if s.at == 0 && wide_encoding(s.chunk) { fail FileError.Encoding { path: s.info.path.clone() } }
-    s.at += n
+    if at == 0 {
+        if wide_encoding(s.chunk) { fail FileError.Encoding { path: s.info.path.clone() } }
+        if is_archive(s.chunk) { fail FileError.Packed { path: s.info.path.clone(), reason: "an archive of several files; unpack it first" } }
+    }
     parser.feed(s.chunk)
     n
 }
@@ -142,12 +279,15 @@ pub fn Source.read(mut s: Source, mut parser: logforge.engine.parse.Parser) -> u
 /// What the last call of [[Source.read]] read.
 pub fn Source.chunk(s: Source) -> [u8] from { s } { s.chunk }
 
-/// The offset after the last chunk.
-pub fn Source.offset(s: Source) -> u64 { s.at }
+/// The offset in the text after the last chunk.
+pub fn Source.offset(s: Source) -> u64 { s.contents.at }
+
+/// How much of the file itself has been read, for progress. Less than the text when it is packed.
+pub fn Source.file_offset(s: Source) -> u64 { if s.contents.is_packed { s.contents.file_at } else { s.contents.at } }
 
 pub fn Source.close(move s: Source) needs { std.sys.Fs } {
-    let Source { fd, .. } = move s
-    std.sys.Fs.close_quiet(move fd)
+    let Source { contents, .. } = move s
+    Contents.close(move contents)
 }
 
 /// Input that is not a file, such as standard input, whose chunks the caller reads.
@@ -165,7 +305,11 @@ pub fn Stream.add(mut s: Stream, mut parser: logforge.engine.parse.Parser, chunk
         parser.finish()
         return
     }
-    if !s.started && wide_encoding(chunk) { fail FileError.Encoding { path: s.name.clone() } }
+    if !s.started {
+        if wide_encoding(chunk) { fail FileError.Encoding { path: s.name.clone() } }
+        if is_gzip(chunk) { fail FileError.Packed { path: s.name.clone(), reason: "packed with gzip, which is only read from files; use gzip -dc in front" } }
+        if foreign(chunk) is .Some(reason) { fail FileError.Packed { path: s.name.clone(), reason } }
+    }
     s.started = true
     parser.feed(chunk)
 }
@@ -175,27 +319,50 @@ priv fn wide_encoding(d: [u8]) -> bool {
     std.bytes.starts_with(d, b"\xff\xfe") || std.bytes.starts_with(d, b"\xfe\xff") || std.bytes.starts_with(d, b"\x00\x00\xfe\xff")
 }
 
-/// Hashes of the beginning of a file, one for each length in `lengths`, which must ascend. A length
-/// past the end of the file gets no hash. Also returns the state after the last one, so that hashing
-/// can go on from there. Two files whose hashes agree begin with the same bytes.
-pub fn hash_prefixes(path: str, lengths: [u64]) -> (Vec<Vec<u8>>, std.hash.Blake3) needs { std.sys.Fs } fails { FileError } {
-    let (fd, _) = open_file(path)?
+/// Whether there is a file at `path` that is packed with gzip.
+pub fn is_packed(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(open) = (try open_file(path)).ok() else { return false }
+    let (fd, _) = move open
     defer std.sys.Fs.close_quiet(move fd)
-    let state = std.hash.Blake3.new()
-    let out: Vec<Vec<u8>> = []
+    let start = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 16, mut start) ?? 0
+    is_gzip(start)
+}
+
+/// The most text that the file can hold. Gzip makes text at most 1,032 times smaller.
+pub fn most_text(path: str) -> u64 needs { std.sys.Fs } {
+    let size = file_size(path)
+    if is_packed(path) { std.num.min(size.saturating_mul(1_032), std.i64.MAX.to_u64()) } else { size }
+}
+
+/// What [[hash_prefixes]] found out.
+pub struct Prefixes {
+    /// One for each length that the text reaches.
+    pub hashes: Vec<Vec<u8>>
+    /// The state after the last one, so that hashing can go on from there.
+    pub state: std.hash.Blake3
+    /// Whether the text ends exactly at the last length.
+    pub ended: bool
+}
+
+/// Hashes of the beginning of a file's text, one for each length in `lengths`, which must ascend. A
+/// length past the end gets no hash. Two files whose hashes agree begin with the same text.
+pub fn hash_prefixes(path: str, lengths: [u64]) -> Prefixes needs { std.sys.Fs } fails { FileError } {
+    let (c, _) = Contents.open(path)?
+    defer Contents.close(move c)
+    let out = Prefixes { hashes: [], state: std.hash.Blake3.new(), ended: false }
     let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
-    let at: u64 = 0
     for length in lengths {
-        while at < length {
+        while c.at < length {
             chunk.clear()
-            let n = try { std.sys.Fs.read_at(fd, at, std.num.min(CHUNK_BYTES, length - at), mut chunk)? } catch { e => fail io_error(path, e) }
-            if n == 0 { return (move out, move state) }
-            state.update(chunk)
-            at += n
+            if c.next(path, std.num.min(CHUNK_BYTES, length - c.at), mut chunk)? == 0 { return out }
+            out.state.update(chunk)
         }
-        out.push(state.finish().to_vec())
+        out.hashes.push(out.state.finish().to_vec())
     }
-    (move out, move state)
+    chunk.clear()
+    out.ended = c.next(path, 1, mut chunk)? == 0
+    out
 }
 
 /// The outcome for one of the files given to [[analyze]].

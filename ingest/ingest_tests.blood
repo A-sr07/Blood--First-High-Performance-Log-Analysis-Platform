@@ -83,10 +83,99 @@ test "a file can be read in two parts, and hashes tell whether its beginning is 
         assert parser.next(mut rec) && rec.line == 4 && rec.message_text() == "two" && rec.severity is .Info
         assert !parser.next(mut rec) && parser.position() == .Some((0, 5))
 
-        let (hashes, state) = hash_prefixes("a.csv", [0, 5, 35, 1_000])?
-        assert hashes.len() == 3 && hashes[1] == std.hash.blake3(b"level").to_vec() && hashes[2] == std.hash.blake3(text).to_vec()
-        state.update(b"x")
-        assert state.finish() == std.hash.blake3("${text}x")
+        let p = hash_prefixes("a.csv", [0, 5, 35, 1_000])?
+        assert p.hashes.len() == 3 && p.hashes[1] == std.hash.blake3(b"level").to_vec() && p.hashes[2] == std.hash.blake3(text).to_vec()
+        p.state.update(b"x")
+        assert p.state.finish() == std.hash.blake3("${text}x")
+        assert hash_prefixes("a.csv", [35])?.ended && !hash_prefixes("a.csv", [34])?.ended
         assert (try hash_prefixes("gone", [])).is_err()
+    }
+}
+
+priv fn entries_of(path: str) -> Analysis needs { std.sys.Fs, std.sys.Clock } fails { logforge.engine.group.BadRule } {
+    analyze_files([path.clone()], logforge.engine.parse.ParseOptions {}, everything(), options())?
+}
+
+test "a file packed with gzip reads like its text" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let text = mixed(t.pick(1_500), seed)
+        // Tools that add to a packed file write another member after the first.
+        let cut = std.text.floor_char_boundary(text, t.pick(text.len() + 1))
+        let packed = std.compress.gzip.compress(text[..cut])
+        std.compress.gzip.compress_into(text[cut..], mut packed)
+        std.sys.write_text("a.log", text)?
+        std.sys.Fs.write("a.log.gz", packed)?
+        let plain = entries_of("a.log")?
+        let other = entries_of("a.log.gz")?
+        assert other.files[0].error == .None && plain.input == other.input
+        assert plain.report.timeline == other.report.timeline && plain.report.error_rate == other.report.error_rate
+
+        // Continuing in the middle, and the hashes, do not depend on the packing.
+        let at = t.pick(text.len() + 1)
+        let a = hash_prefixes("a.log", [at])?
+        let b = hash_prefixes("a.log.gz", [at])?
+        assert a.hashes == b.hashes && a.ended == b.ended && a.ended == (at == text.len())
+        let parser = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+        let s = Source.open_at("a.log.gz", at, 1, mut parser, logforge.engine.timestamp.Context {})?
+        defer Source.close(move s)
+        let rest = std.bytes.Bytes.new()
+        while s.read(mut parser)? > 0 { rest.push_bytes(s.chunk()) }
+        assert rest.view_of() == std.bytes.of_str(text)[at..] && s.offset() == text.len() && s.file_offset() == packed.len()
+        assert most_text("a.log.gz") >= text.len() && most_text("a.log") == text.len()
+    }
+}
+
+test "of a damaged gzip file, what comes before the damage counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let packed = std.compress.gzip.compress(mixed(9_000, 3))
+        std.sys.Fs.write("short.gz", packed[..packed.len() / 2].to_vec())?
+        let r = entries_of("short.gz")?
+        assert (r.files[0].error.clone() ?? "").ends_with("the packed file ends too early") && r.report.entries > 1_000
+        packed[packed.len() - 6] ^= 1
+        std.sys.Fs.write("sum.gz", packed)?
+        assert (entries_of("sum.gz")?.files[0].error.clone() ?? "").ends_with("the packed file is damaged")
+        std.sys.Fs.write("head.gz", b"\x1f\x8b\x08")?
+        assert entries_of("head.gz")?.failed_files == 1
+    }
+}
+
+test "other packed files are refused with a reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let archive = Vec.filled<u8>(1_024, 0)
+        for i in 0u64..5 { archive[257 + i] = std.bytes.of_str("ustar")[i] }
+        let cases: Vec<(Vec<u8>, str)> = [
+            (b"PK\x03\x04 and more".to_vec(), "ZIP")
+            (b"BZh91AY&SY\x00\x00".to_vec(), "bzip2")
+            (b"\xfd7zXZ\x00\x00".to_vec(), "xz")
+            (b"\x28\xb5\x2f\xfd\x00".to_vec(), "zstd")
+            (archive.clone(), "archive")
+            (std.compress.gzip.compress(archive), "archive")
+        ]
+        for (content, reason) in cases {
+            std.sys.Fs.write("x", content)?
+            let r = entries_of("x")?
+            assert r.failed_files == 1 && (r.files[0].error.clone() ?? "").contains(reason)
+        }
+        let parser = logforge.engine.parse.Parser.new(logforge.engine.parse.ParseOptions {})
+        let s = Stream.new("-", mut parser)
+        assert (try s.add(mut parser, std.bytes.Bytes.from_vec(std.compress.gzip.compress("x")))).is_err()
+    }
+}
+
+test "a file that grows enormously is unpacked in small steps, and can be refused" {
+    provide { std.sys.MemFs } {
+        // 20 MB in about 20 KB.
+        let bomb = std.compress.gzip.compress(Vec.filled<u8>(20_000_000, 'a'))
+        std.sys.Fs.write("bomb.gz", bomb)?
+        assert bomb.len() < 30_000 && look_inside("bomb.gz", 1_000_000)?.1 == .None
+        assert look_inside("bomb.gz", 20_000_000)?.1 == .Some(20_000_000)
+        let (c, _) = Contents.open("bomb.gz")?
+        defer Contents.close(move c)
+        let chunk = std.bytes.Bytes.new()
+        while c.next("bomb.gz", 5_000, mut chunk)? > 0 {
+            assert chunk.len() <= 5_000
+            chunk.clear()
+        }
+        assert c.at == 20_000_000
     }
 }

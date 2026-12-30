@@ -81,7 +81,7 @@ Every error has one form, `application/problem+json` (RFC 9457). `code` is a fix
 | 409 | `in_use` | The dataset receives the entries of watched files |
 | 409 | `refused` | The database cannot do this, and `detail` says why |
 | 413 | `too_large` | The body is larger than allowed |
-| 415 | `unsupported_type` | The upload is compressed, UTF-16, not text, or a form |
+| 415 | `unsupported_type` | The upload is packed with something other than gzip, UTF-16, not text, or a form |
 | 422 | `bad_body` | The JSON body has a mistake or a wrong value |
 | 422 | `empty_upload`, `bad_upload` | The upload has no content, or cannot be read |
 | 422 | `no_file` | The import folder has no such file |
@@ -197,7 +197,7 @@ curl --data-binary @app.log 'http://127.0.0.1:8471/api/logs/upload?name=app.log'
 - The status is 201 with a `Location` for a new dataset, and 200 with `"dataset": null` when everything was known.
 - A log is recognised by its content. `outcome` is `imported`; `continued`, when it had grown and only the end was new; or `known`. So a broken upload can be sent again, and goes on where it stopped.
 - Passwords, tokens and keys are replaced with `[redacted]` before anything is stored, and this cannot be turned off here. `redacted` counts the entries where that happened. The rules [can miss some](DATABASE.md#secrets).
-- Unpack compressed logs first. For a log over the limit, use `logforge import` or the import folder.
+- A log may be packed with gzip. The limit then counts for the unpacked text too. For a log over the limit, use `logforge import` or the import folder.
 
 ## Error groups and services
 

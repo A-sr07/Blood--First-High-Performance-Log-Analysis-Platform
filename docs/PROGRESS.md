@@ -25,16 +25,16 @@ The branch starts from the head of Phase 6 (`5ddd1f5`). Nothing is released, and
 
 | # | Finding | State |
 |---|---|---|
-| F1 | **Critical.** An `--interval` such as 11 or 3601 ended the program with an integer overflow in `engine/analyze.blood` when an error group had errors in more than 1,000 different seconds. One request, `GET /api/stats?interval=11`, ended the whole server | Fixed in the engine, with a property test. The repeated request to a running server is still to be done, and a test for the API is missing |
+| F1 | **Critical.** An `--interval` such as 11 or 3601 ended the program with an integer overflow in `engine/analyze.blood` when an error group had errors in more than 1,000 different seconds. One request, `GET /api/stats?interval=11`, ended the whole server | Fixed, with a property test and a test of the API |
 | F1b | The same overflow with `steps=1` and times before and after 1970, found by the new property test | Fixed in the engine, with a test |
 | F2 | "Unexpected token" counted as an authentication error, and `StackOverflowError`, `FileNotFoundException` and `IllegalArgumentException` had no category | Fixed, with tests |
 | F3 | A very long message could be cut inside a character before grouping, which could give two groups with one name when threads were merged | Fixed, with a test |
-| F4 | Gzip logs are not read, although the owner's directive lists them. `std.compress` works, as `tests/capabilities/gzip_tests.blood` shows | **Open.** Needs limits against files that grow enormously when unpacked |
-| F5 | `watch a.log a.log` follows one file twice; `serve` refuses this | Open, minor |
-| F6 | A killed process leaves its session marked `running` | Open, minor |
-| F7 | In RFC 5424 structured data an escaped `\]` ends the data early | Open, minor |
+| F4 | Gzip logs are not read, although the owner's directive lists them. `std.compress` works, as `tests/capabilities/gzip_tests.blood` shows | Done for analysis, import and uploads, with tests. An upload may not unpack to more than the upload limit |
+| F5 | `watch a.log a.log` follows one file twice; `serve` refuses this | Fixed, with a test. Packed files are refused there too |
+| F6 | A killed process leaves its session marked `running` | Kept as a known issue: nothing tells a killed process from a slow one |
+| F7 | In RFC 5424 structured data an escaped `\]` ends the data early | Fixed, with a test |
 
-After these changes only the tests of the engine ran (115 passed). The full run is still to be repeated.
+On 30 December, 8,600 damaged logs through five commands each and 3,500 odd requests with damaged uploads caused no crash, lost connection or status 500.
 
 ### What comes next
 
@@ -323,7 +323,7 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 - `watch --store` misses the last lines of a log that was rotated while it was not running.
 - A killed process leaves its session marked `running`.
 - SQLite's Blood package has slow or limited cases, listed under "SQLite in practice" in the compatibility report.
-- Compressed logs are not read. `gzip -dc app.log.gz | logforge analyze` works.
+- Only gzip is unpacked, and only from files and uploads. Standard input needs `gzip -dc` in front. A packed file is read on one thread.
 - Entries exported as `--format json` are one array, which LogForge does not read back. Use `jsonl`.
 - When a file is emptied in place, lines written since the last look are lost to `watch`.
 

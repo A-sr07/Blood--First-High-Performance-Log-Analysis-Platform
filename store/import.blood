@@ -155,29 +155,22 @@ priv fn whole(all: Vec<Earlier>, e: Earlier) -> bool {
     true
 }
 
-/// The hash of the first `bytes` of a file, if it can be read that far.
-priv fn hash_to(path: str, bytes: u64) -> (Option<Vec<u8>>, std.hash.Blake3) needs { std.sys.Fs } {
-    match try logforge.ingest.hash_prefixes(path, [bytes]) {
-        .Ok((hashes, state)) => (if hashes.is_empty() { .None } else { .Some(hashes[0].clone()) }, state)
-        .Err(_) => (.None, std.hash.Blake3.new())
-    }
-}
-
 /// The longest earlier import that `path` begins with, and the hash up to its end.
-priv fn find_earlier(path: str, choices: str, size: u64) -> Option<(Earlier, std.hash.Blake3)> needs { sql.Db, std.sys.Fs } fails { StoreError } {
-    let all = lift(try earlier_files(choices, size))?
+priv fn find_earlier(path: str, choices: str) -> Option<(Earlier, logforge.ingest.Prefixes)> needs { sql.Db, std.sys.Fs } fails { StoreError } {
+    let all = lift(try earlier_files(choices, logforge.ingest.most_text(path)))?
     let lengths: Vec<u64> = []
     for e in all { if !lengths.contains(e.head_bytes.to_u64()) { lengths.push(e.head_bytes.to_u64()) } }
     if lengths.is_empty() { return .None }
     lengths.sort()
     // A file that cannot be read is reported when it is opened for the import.
-    let .Some((heads, _)) = (try logforge.ingest.hash_prefixes(path, lengths)).ok() else { return .None }
+    let .Some(p) = (try logforge.ingest.hash_prefixes(path, lengths)).ok() else { return .None }
+    let heads = move p.hashes
     for e in all {
         let same = false
         for i in 0..heads.len() { if lengths[i] == e.head_bytes.to_u64() && heads[i] == e.head { same = true } }
         if same && whole(all, e) {
-            let (hash, state) = hash_to(path, e.bytes.to_u64())
-            if hash == .Some(e.digest.clone()) { return .Some((e.clone(), move state)) }
+            // A packed file that is damaged further on fails here, and is then read as a new one.
+            if (try logforge.ingest.hash_prefixes(path, [e.bytes.to_u64()])).ok() is .Some(known) && known.hashes.len() == 1 && known.hashes[0] == e.digest { return .Some((e.clone(), move known)) }
         }
     }
     .None
@@ -278,7 +271,7 @@ priv fn read_batch(mut l: Loader, mut source: logforge.ingest.Source, mut parser
         }
         let _ = l.take(mut parser, source.offset(), filter, mut rec, mut recorder)?
         place = parser.position()
-        if !on_chunk(n) {
+        if !on_chunk(source.file_offset()) {
             ending = .Some(.Stopped)
             break
         }
@@ -330,22 +323,22 @@ pub fn import_files(paths: [str], filter: logforge.engine.filter.Condition, opti
 }
 
 priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options: ImportOptions, mut parser: logforge.engine.parse.Parser, mut recorder: Recorder, mut result: ImportResult, mut f: FileImport, mut progress: logforge.ingest.Progress, tick: logforge.ingest.Progress -> bool) needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let size = logforge.ingest.file_size(path)
+    let before = progress.bytes
     let hashing = Hashing { state: std.hash.Blake3.new(), at: 0, head: std.hash.Blake3.new(), head_bytes: 0 }
     let from: u64 = 0
     let line: u64 = 1
     let l = Loader { file: 0, entries: 0, pending: .None, after_known: .None }
-    if !options.again && find_earlier(path, options.choices, size)? is .Some((e, state)) {
+    if !options.again && find_earlier(path, options.choices)? is .Some((e, known)) {
         f.earlier_session = .Some(e.session_id)
-        progress.bytes += e.bytes.to_u64()
-        if e.bytes.to_u64() == size {
+        if known.ended {
+            progress.bytes += logforge.ingest.file_size(path)
             f.outcome = .Known
             return
         }
         f.outcome = .Continued
         from = e.resume_at.to_u64()
         line = e.resume_line.to_u64()
-        hashing = Hashing { state, at: e.bytes.to_u64(), head: std.hash.Blake3.new(), head_bytes: 0 }
+        hashing = Hashing { state: known.state, at: e.bytes.to_u64(), head: std.hash.Blake3.new(), head_bytes: 0 }
         l.pending = .Some(e.clone())
     }
     let source = try { logforge.ingest.Source.open_at(path, from, line, mut parser, options.parse.time)? } catch {
@@ -362,7 +355,7 @@ priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options
         let _ = lift(try sql"UPDATE files SET continues = ${e.id}, start_at = ${from.to_i64()} WHERE id = ${l.file}".exec())?
         // Its head may have been shorter than usual, so it is hashed again.
         let head_bytes = std.num.min(e.bytes.to_u64(), HEAD_BYTES)
-        hashing.head = hash_to(path, head_bytes).1
+        if (try logforge.ingest.hash_prefixes(path, [head_bytes])).ok() is .Some(p) { hashing.head = p.state }
         hashing.head_bytes = head_bytes
         if e.tail_entries == 0 { l.pending = .None }
     }
@@ -372,8 +365,8 @@ priv fn import_file(path: str, filter: logforge.engine.filter.Condition, options
         ending = try {
             bulk_tx { tx =>
                 provide { sql.InTx(tx) } {
-                    read_batch(mut l, mut source, mut parser, filter, mut rec, mut recorder, mut hashing, mut f.error, { n =>
-                        progress.bytes += n
+                    read_batch(mut l, mut source, mut parser, filter, mut rec, mut recorder, mut hashing, mut f.error, { at =>
+                        progress.bytes = before + at
                         tick(progress)
                     })?
                 }

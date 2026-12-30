@@ -30,11 +30,8 @@ fn serve_command(job: ServeJob, screen_args: ScreenArgs) -> u8 needs { std.sys.S
     }
     let screen = Screen.new(screen_args, false)
     let watch: Vec<logforge.server.Watched> = []
-    for f in job.watch {
-        let path = full_path(f)
-        for w in watch { if w.path == path { fail bad("--watch", f, "it is named twice") } }
-        watch.push(logforge.server.Watched { name: f.clone(), path: move path })
-    }
+    let paths = paths_to_watch("--watch", job.watch)?
+    for i in 0..paths.len() { watch.push(logforge.server.Watched { name: job.watch[i].clone(), path: paths[i].clone() }) }
     let database = open_database(job.db, .Create)?
     let settings = logforge.server.Settings { port: job.port.to_u16(), max_upload: job.max_upload * 1_048_576, import_dir: move import_dir, watch: move watch, verbose: screen.verbose }
     Serving.start(database, settings, { port =>

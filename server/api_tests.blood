@@ -78,6 +78,40 @@ test "an upload is stored once and goes on where it stopped" {
     }
 }
 
+priv fn packed(text: str) -> http.TestReq { http.TestReq.post("/api/logs/upload?name=app.log.gz").body_bytes(std.compress.gzip.compress(text)) }
+
+test "an upload may be packed with gzip, but not grow beyond the limit" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        let r = call(board, Settings {}, packed(APP))
+        assert r.status == 201 && r.json<ImportAnswer>()?.stored == 5
+        assert upload(board, "/api/logs/upload?name=app.log", APP).json<ImportAnswer>()?.files[0].outcome == "known"
+        assert refused(call(board, Settings { max_upload: 100_000 }, packed("INFO x\n".repeat(20_000))))? == "413 too_large"
+        assert refused(call(board, Settings {}, packed("a\0b")))? == "415 unsupported_type"
+        assert refused(call(board, Settings {}, packed("")))? == "422 empty_upload"
+        assert refused(call(board, Settings {}, http.TestReq.post("/api/logs/upload").body_bytes(b"\x1f\x8b\x08broken")))? == "422 bad_upload"
+        assert refused(call(board, Settings {}, http.TestReq.post("/api/logs/upload").body_bytes(std.compress.gzip.compress(std.compress.gzip.compress("x")))))? == "415 unsupported_type"
+        assert logforge.store.totals()?.entries == 5
+    }
+}
+
+test "any interval of the timeline is answered" {
+    provide { Lab } {
+        logforge.store.prepare()?
+        let board = Board.new()
+        defer board.release()
+        // Errors in more than 1,000 different seconds make the group's own steps longer.
+        let log = std.bytes.Bytes.new()
+        for i in 0..1_200i64 { log.push_str("${std.time.format_rfc3339(std.time.Timestamp { ns: (1_767_322_800 + i * 3) * 1_000_000_000 })} ERROR [api] it broke\n") }
+        assert upload(board, "/api/logs/upload", log.into_str_lossy()).status == 201
+        for n in [1u64, 7, 11, 3_601, 31_535_999] {
+            assert call(board, Settings {}, http.TestReq.get("/api/stats?interval=$n&steps=1")).json<Stats>()?.report is .Some(r) && r.errors == 1_200
+        }
+    }
+}
+
 test "secrets in an upload are hidden before they are stored" {
     provide { Lab } {
         logforge.store.prepare()?

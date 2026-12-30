@@ -47,6 +47,18 @@ check "a reader may stop early" 1 "$(wc -l < out | xargs)"
 check "a full disk exits 1" 1 $?
 contains "a full disk is reported" "No space left on device" err
 
+# Packed logs. The enormous one is 1 GB of text in 1 MB, and may not take more memory than others.
+gzip -c app.log > app.log.gz
+"$bin" analyze app.log --json | grep -v '"elapsed_ms"\|"path"\|"bytes"\|"modified"\|"source"' > out
+"$bin" analyze app.log.gz --json | grep -v '"elapsed_ms"\|"path"\|"bytes"\|"modified"\|"source"' > out2
+check "a packed log gives the report of its text" yes "$(cmp -s out out2 && echo yes)"
+head -c 1000000000 /dev/zero | tr '\0' 'a' | gzip -1 > huge.gz
+(ulimit -v 400000; "$bin" analyze huge.gz -q > out 2> err)
+check "an enormous packed log does not fill the memory" 0 $?
+head -c 60 app.log.gz > cut.gz; "$bin" analyze cut.gz -q > out 2> err
+check "a cut packed log exits 1" 1 $?
+contains "a cut packed log is named" "ends too early" err
+
 if [ "$(id -u)" = 0 ]; then as_user="setpriv --reuid 65534 --regid 65534 --clear-groups"; else as_user=""; fi
 cp "$bin" program; cp app.log secret.log; chmod 000 secret.log; mkdir locked; chmod 555 locked
 $as_user ./program analyze secret.log app.log > out 2> err
@@ -111,6 +123,8 @@ check "a full disk during import exits 1" 1 "$(cat code)"
 check "the import finishes once there is room" 0 $?
 "$bin" db check --db small.db > out
 check "a full disk does no damage" 0 $?
+gzip -1c part.log > part.log.1.gz; "$bin" import part.log.1.gz --db small.db > out 2> err
+check "a log that was imported is known after rotation and packing" "0 300000" "$? $("$bin" db info --json --db small.db | sed -n 's/^ *"entries": \([0-9]*\).*/\1/p')"
 "$bin" db prune --entries 120000 --db small.db > out
 check "db prune keeps the newest entries" yes "$(tail -n 120000 part.log > back.log; "$bin" filter --stored --db small.db | cmp -s - back.log && "$bin" db check --db small.db > out && echo yes)"
 "$bin" db backup /dev/full > out 2> err

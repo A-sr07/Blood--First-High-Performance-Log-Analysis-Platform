@@ -34,6 +34,7 @@ test "text: syslog and access logs" {
     let a = parse_all("Jan  2 03:04:05 web1 sshd[812]: Failed password", move old)
     assert show(a[0]) == "2026-01-02T03:04:05Z|UNKNOWN|sshd|812||Failed password|host=web1;"
     assert_line("<11>1 2026-01-02T03:04:05Z web1 app 77 ID47 - it broke", "2026-01-02T03:04:05Z|ERROR|app|77||it broke|host=web1;")
+    assert_line(r#"<11>1 2026-01-02T03:04:05Z web1 app 77 ID47 [a@1 x="1\] \"2\\" y="]"][b@1] it broke"#, "2026-01-02T03:04:05Z|ERROR|app|77||it broke|host=web1;")
     assert_line(r#"10.0.0.1 - - [02/Jan/2026:03:04:05 +0000] "GET /cart HTTP/1.1" 503 12 "-" "curl""#, r#"2026-01-02T03:04:05Z|ERROR||||"GET /cart HTTP/1.1" 503|client=10.0.0.1;status=503;method=GET;path=/cart;bytes=12;"#)
 }
 

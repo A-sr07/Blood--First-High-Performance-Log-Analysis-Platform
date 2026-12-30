@@ -150,7 +150,6 @@ The server has one file for each concern:
 
 ## Data flow
 
-Everything here exists except gzip.
 
 ```text
 file or stdin -> chunks -> optional gzip decoding -> lines or CSV records -> parser -> record
