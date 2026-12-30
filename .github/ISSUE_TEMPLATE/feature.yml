@@ -1,0 +1,16 @@
+name: An idea
+description: Something that LogForge should be able to do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to find out or get done?
+      description: The task first, and not the solution. An invented example of a log helps
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could LogForge help?
+      description: The roadmap in the README lists what is planned already

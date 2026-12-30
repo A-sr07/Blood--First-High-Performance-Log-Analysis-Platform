@@ -1,0 +1,62 @@
+# Compiles LogForge with the pinned Blood compiler and runs every test.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Check, test and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.26, checked against its checksum
+        run: |
+          command -v clang || { sudo apt-get update && sudo apt-get install -y clang; }
+          tools/install_blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch the locked packages
+        run: blood pkg fetch
+
+      - name: Check types and ownership
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Blood tests
+        run: blood test
+
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build logforge.main -o build/logforge
+          blood build logforge.bench.main -o build/logforge-bench
+
+      - name: Check the built program from start to end
+        run: tests/end_to_end.sh
+
+      - name: Use the dashboard in Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet playwright==1.56.0
+          "$RUNNER_TEMP/venv/bin/playwright" install --with-deps chromium
+          "$RUNNER_TEMP/venv/bin/python" tests/browser_test.py
+
+      # Only shows that both programs run and print the same. Shared machines are no place to measure.
+      - name: Compare with Python on a small log
+        run: python3 benchmarks/run.py --sizes 10000 --other-size 10000 --runs 1 --out "$RUNNER_TEMP/results"

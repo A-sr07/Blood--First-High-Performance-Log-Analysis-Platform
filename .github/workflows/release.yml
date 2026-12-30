@@ -1,0 +1,56 @@
+# Builds a release when a tag such as v1.0.0-experimental is pushed, and offers it as a draft.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood 0.0.26, checked against its checksum
+        run: |
+          command -v clang || { sudo apt-get update && sudo apt-get install -y clang; }
+          tools/install_blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+
+      - name: Build
+        run: |
+          mkdir -p build
+          blood build logforge.main --lto thin -o build/logforge
+          tests/end_to_end.sh
+
+      - name: Pack
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          test "$(build/logforge version)" = "LogForge ${TAG#v}"
+          name="logforge-${TAG#v}-linux-x86_64"
+          mkdir "$name"
+          cp build/logforge LICENSE README.md CHANGELOG.md SECURITY.md "$name/"
+          cp web/assets/licenses.txt "$name/THIRD-PARTY-LICENSES.txt"
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      # A person reads the draft and publishes it.
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --title "LogForge ${TAG#v}" --notes-file docs/RELEASE_NOTES.md logforge-*.tar.gz logforge-*.tar.gz.sha256

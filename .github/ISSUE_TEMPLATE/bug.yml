@@ -1,0 +1,31 @@
+name: Something is wrong
+description: LogForge ends, prints something false, or is much too slow
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never paste a real log, a password or a token here.** Change the names and values, or run `logforge filter app.log --redact --limit 5` and read the result before you post it.
+        Do not report a security problem here. [SECURITY.md](../blob/main/SECURITY.md) says how.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: how
+    attributes:
+      label: How to see it again
+      description: The command or the steps in the dashboard, and a few invented lines of a log that show it
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Version and system
+      description: What `logforge version` prints, and your operating system. For the dashboard also the browser
+      render: text
+    validations:
+      required: true
