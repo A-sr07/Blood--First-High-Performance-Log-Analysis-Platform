@@ -36,14 +36,36 @@ The branch starts from the head of Phase 6 (`5ddd1f5`). Nothing is released, and
 
 On 30 December, 8,600 damaged logs through five commands each and 3,500 odd requests with damaged uploads caused no crash, lost connection or status 500.
 
+### Paused on 30 December 2026, 20:00 UTC
+
+The owner asked for a pause until the weekly limit resets on 31 December at 09:00 UTC. Everything is on the branch of this phase. The optimisation below is finished. The comparison with Python is written, but its full measurement has not run, so there are no results in the repository yet.
+
+**Checked at this point:** `blood check`, `blood lint` and the 115 tests of the engine passed on the committed code. The complete Blood tests (331) and the end-to-end checks (63) last passed before the optimisation, and the browser tests before the gzip work. All of them have to run again.
+
+**Optimisation done.** One million entries, one thread, median of nine runs, old and new program in turns:
+
+| Command | Before | After |
+|---|---|---|
+| `analyze`, text | 777 ms | 699 ms |
+| `analyze`, JSON | 1,395 ms | 1,112 ms |
+| `filter --level ERROR`, JSON | 889 ms | 713 ms |
+| `filter --level ERROR`, text | 325 ms | 333 ms, not faster |
+
+- Duplicates are looked up 64 at a time, so the processor can fetch their places in memory ahead (`Analyzer.settle` in `engine/analyze.blood`).
+- The meaning of a field name is remembered by its position in the entry (`Names` in `engine/fields.blood`).
+- `--lto thin` makes the program 7 to 11% faster again (text `analyze` 647 ms, `filter` 296 ms, JSON `analyze` 1,031 ms; median of seven runs). The build takes about 105 seconds. It is meant for releases and for the comparison, and is not in any document yet.
+- A table of bits for the characters of names brought nothing and was taken out.
+- The results are the same as before, except for the elapsed time: compared on three files of a million entries, the samples and 1,500 damaged logs.
+- Searches in the database spend their time in the SQLite package, so nothing was changed there. The server answered `/api/stats` for a million entries in 1.6 seconds, and in 1.4 ms when asked again.
+
 ### What comes next
 
-1. Finish reading, repeat F1 against a running server, add its API test, then fix F4 to F7 with tests.
-2. Write the comparison program in Python, and compare it with Blood for 10,000, 100,000, 1 million and 10 million entries: time, entries per second, peak memory, processor time, parsing, filtering, search and aggregation. Several repetitions, raw results and scripts go into the repository.
-3. Profile, then optimise with numbers before and after. Candidates: the linear search in `FieldMap.find` for JSON and logfmt, searches without letter case that go through the regular expression engine, and the work per entry for templates, duplicates and timestamps.
+1. Build both programs with `--lto thin` (`logforge.main` and `logforge.bench.main`) into `build/`.
+2. On an otherwise idle machine and with `blood` on the `PATH`, run `benchmarks/run.py` for 10,000, 100,000, 1 million and 10 million text entries, and for JSON and CSV. Commit the raw results in `benchmarks/results/` and describe them in `docs/BENCHMARKS.md`, with warm-up, caching and what makes the comparison fair. Rust was not added.
+3. Finish reading: `server/openapi.blood`, the end of `cli/database.blood`, of `store/query.blood` and of `store/index.blood`, `app.css`, the test scripts, and the documents in `docs/` compared with the program.
 4. Review security and reliability: uploads, paths, malformed and oversized input, interrupted imports, database failures, concurrent requests, rotation, restarts.
 5. Write `SECURITY.md`, the missing parts of `README.md` (features, configuration, supported formats, stack, benchmark results, testing, limitations, roadmap), GitHub Actions with a pinned and checked Blood 0.0.26, templates for issues and pull requests, a demo GIF, the changelog, release notes, test report and the acceptance checklist.
-6. Run everything, open the pull request, and report to the owner.
+6. Run everything, open the pull request against the branch of Phase 6, and report to the owner.
 
 ## Phase 6 deliverables
 
