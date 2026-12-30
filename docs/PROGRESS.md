@@ -2,8 +2,8 @@
 
 Update this file at the end of every work session. Git holds the authoritative version of every file.
 
-**Current phase:** 7 of 7, audit, testing, benchmarks and release. **Paused on 29 December 2026 at the owner's request**, until the weekly usage limit resets on 31 December. Phases 1 to 6 are complete and await the owner's review.
-**Next:** go on with the section "Phase 7, where it stopped" below.
+**Current phase:** 7 of 7, audit, testing, benchmarks and release. Its work is done and verified. All phases await the owner's review.
+**Next:** the owner reviews and merges the pull requests in order, then pushes the tag `v1.0.0-experimental`; see [releases](../DEVELOPMENT.md#continuous-integration-and-releases).
 
 The pull requests build on each other: each phase starts from the branch of the one before.
 
@@ -13,13 +13,21 @@ The owner's directive of 29 December 2026 moved development into Claude Projects
 
 Label every result as **verified** (it ran), **statically reviewed** (it was read) or **unverified**.
 
-## Phase 7, where it stopped
+## Phase 7 deliverables
 
-The branch starts from the head of Phase 6 (`5ddd1f5`). Nothing is released, and no pull request for this phase exists yet. It belongs on top of the branch of Phase 6.
+| Deliverable | Location | State |
+|---|---|---|
+| Audit of the whole repository | Findings below, `docs/RELEASE_REPORT.md` | Done |
+| Gzip logs in commands, imports and uploads | `ingest/ingest.blood`, `store/import.blood`, `server/service.blood` | Verified |
+| Comparison with Python, up to 10 million entries | `benchmarks/`, `docs/BENCHMARKS.md` | Verified. Both print the same results |
+| Optimisation, measured before and after | `engine/analyze.blood`, `engine/fields.blood` | Verified |
+| Security and reliability review | `SECURITY.md`, `docs/RELEASE_REPORT.md` | Done by the author's assistant, not by an independent expert |
+| Pinned installer of the compiler | `tools/install_blood.sh` | Verified |
+| GitHub Actions, templates | `.github/` | `actionlint` finds nothing. The result of the first run is on the pull request. The workflow for releases has not run, because it needs a tag |
+| README, guides, changelog, release notes, demo | The documents, `docs/images/demo.gif` | Every option and link in them was compared with the program |
+| Release 1.0.0-experimental | `engine/engine.blood`, the package files | Prepared, not published |
 
-**Baseline, before any change (verified):** check and lint clean, 319 Blood tests, the 58 end-to-end checks and 20 browser tests in Chromium passed.
-
-**Read so far:** the engine, ingest, most of the store, the CLI except the end of `cli/database.blood`, the server except `server/openapi.blood`, the benchmark tool and all scripts of the dashboard. **Not read yet:** those two files, the end of `store/query.blood` and of `store/index.blood`, `app.css`, the test scripts in Python, and the documents in `docs/` compared with the program.
+**Final run (verified on 30 December 2026, in a fresh copy of the repository that followed the quick start):** check and lint clean, 331 Blood tests, 66 end-to-end checks and 20 browser tests passed, and the comparison with Python gave the same results.
 
 ### Findings
 
@@ -36,36 +44,12 @@ The branch starts from the head of Phase 6 (`5ddd1f5`). Nothing is released, and
 
 On 30 December, 8,600 damaged logs through five commands each and 3,500 odd requests with damaged uploads caused no crash, lost connection or status 500.
 
-### Paused on 30 December 2026, 20:00 UTC
+### Notes on the optimisation
 
-The owner asked for a pause until the weekly limit resets on 31 December at 09:00 UTC. Everything is on the branch of this phase. The optimisation below is finished. The comparison with Python is written, but its full measurement has not run, so there are no results in the repository yet.
-
-**Checked at this point:** `blood check`, `blood lint` and the 115 tests of the engine passed on the committed code. The complete Blood tests (331) and the end-to-end checks (63) last passed before the optimisation, and the browser tests before the gzip work. All of them have to run again.
-
-**Optimisation done.** One million entries, one thread, median of nine runs, old and new program in turns:
-
-| Command | Before | After |
-|---|---|---|
-| `analyze`, text | 777 ms | 699 ms |
-| `analyze`, JSON | 1,395 ms | 1,112 ms |
-| `filter --level ERROR`, JSON | 889 ms | 713 ms |
-| `filter --level ERROR`, text | 325 ms | 333 ms, not faster |
-
-- Duplicates are looked up 64 at a time, so the processor can fetch their places in memory ahead (`Analyzer.settle` in `engine/analyze.blood`).
-- The meaning of a field name is remembered by its position in the entry (`Names` in `engine/fields.blood`).
-- `--lto thin` makes the program 7 to 11% faster again (text `analyze` 647 ms, `filter` 296 ms, JSON `analyze` 1,031 ms; median of seven runs). The build takes about 105 seconds. It is meant for releases and for the comparison, and is not in any document yet.
+- Duplicates are looked up 64 at a time (`Analyzer.settle` in `engine/analyze.blood`), and the meaning of a field name is remembered by its place in the entry (`Names` in `engine/fields.blood`).
+- `--lto thin` is for releases. Development uses the plain build, which takes less time.
 - A table of bits for the characters of names brought nothing and was taken out.
-- The results are the same as before, except for the elapsed time: compared on three files of a million entries, the samples and 1,500 damaged logs.
-- Searches in the database spend their time in the SQLite package, so nothing was changed there. The server answered `/api/stats` for a million entries in 1.6 seconds, and in 1.4 ms when asked again.
-
-### What comes next
-
-1. Build both programs with `--lto thin` (`logforge.main` and `logforge.bench.main`) into `build/`.
-2. On an otherwise idle machine and with `blood` on the `PATH`, run `benchmarks/run.py` for 10,000, 100,000, 1 million and 10 million text entries, and for JSON and CSV. Commit the raw results in `benchmarks/results/` and describe them in `docs/BENCHMARKS.md`, with warm-up, caching and what makes the comparison fair. Rust was not added.
-3. Finish reading: `server/openapi.blood`, the end of `cli/database.blood`, of `store/query.blood` and of `store/index.blood`, `app.css`, the test scripts, and the documents in `docs/` compared with the program.
-4. Review security and reliability: uploads, paths, malformed and oversized input, interrupted imports, database failures, concurrent requests, rotation, restarts.
-5. Write `SECURITY.md`, the missing parts of `README.md` (features, configuration, supported formats, stack, benchmark results, testing, limitations, roadmap), GitHub Actions with a pinned and checked Blood 0.0.26, templates for issues and pull requests, a demo GIF, the changelog, release notes, test report and the acceptance checklist.
-6. Run everything, open the pull request against the branch of Phase 6, and report to the owner.
+- Searches in the database spend their time in Blood's SQLite package, so nothing was changed there.
 
 ## Phase 6 deliverables
 
@@ -100,7 +84,7 @@ New: everything in `web/`, `docs/images/`, `docs/DASHBOARD.md`, `tests/browser_t
 | Live events with reconnection; watched files; retention while serving | `server/live.blood`, `board.blood` | Verified |
 | Access rules, rate limit, security headers | `server/access.blood` | Verified |
 | Queues between the HTTP workers and the database | `server/desk.blood`, `serve.blood` | Verified |
-| OpenAPI document | `server/openapi.blood`, `/api/openapi.json` | Verified against the routes. Not checked with an outside validator |
+| OpenAPI document | `server/openapi.blood`, `/api/openapi.json` | Verified against the routes, and in Phase 7 with `openapi-spec-validator` |
 | Command `serve` | `cli/serve.blood` | Verified |
 | Paging, storing of followed files, burst alarm, shared by the commands and the server | `store/page.blood`, `store/follow.blood`, `engine/anomaly.blood` | Verified |
 | API guide | `docs/API.md` | Done. Its examples were run |
@@ -315,7 +299,6 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 - The dashboard open for days, and its memory over time.
 - That a listener which reads too slowly is disconnected. The limits are set, and were only reviewed.
 - The server over days, and on systems with few threads allowed. It uses about 60.
-- The OpenAPI document with other tools.
 - A real power failure. Killed processes and full disks were tested.
 - The database on network drives, and with more than 10 million entries.
 - Whether the redaction rules find the secrets of real logs. They were tested with invented ones.
@@ -351,4 +334,4 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Remaining
 
-Phase 7, as listed at the top, and the owner's review of Phases 1 to 6.
+The owner's review, the merges in order, and the release. The [roadmap](../README.md#roadmap) has what could follow.
