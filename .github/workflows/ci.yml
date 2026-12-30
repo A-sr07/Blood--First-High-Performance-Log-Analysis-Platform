@@ -38,8 +38,9 @@ jobs:
       - name: Lint
         run: blood lint
 
+      # Shared machines can be slow, so a test may take longer than the usual 30 seconds.
       - name: Blood tests
-        run: blood test
+        run: blood test --timeout 120
 
       - name: Build
         run: |

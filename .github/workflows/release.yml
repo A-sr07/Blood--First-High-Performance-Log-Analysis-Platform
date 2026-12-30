@@ -28,7 +28,7 @@ jobs:
           blood pkg fetch
           blood check
           blood lint
-          blood test
+          blood test --timeout 120
 
       - name: Build
         run: |

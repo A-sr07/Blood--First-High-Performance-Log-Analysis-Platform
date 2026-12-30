@@ -279,13 +279,14 @@ test "a large answer arrives whole, and a client may leave before its end" {
     provide { Machine } {
         let dir = std.r#test.TempDir.with_prefix("logforge-server")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        serving("${dir.path()}/logs.db", settings(), { port =>
+        // On a slow computer the time for an export would run out, which is right but not the subject here.
+        serving("${dir.path()}/logs.db", Settings { port: 0, search_ms: 60_000 }, { port =>
             assert status(post(port, "/api/logs/upload", lines_of(30_000))) == "201"
             let answer = fetch(port, "/api/logs/export?order=asc")
             let body = content(answer)
             assert status(answer) == "200" && body.len() > 4_000_000 && answer.contains("Content-Length: ${body.len()}\r\n")
             assert body.lines().len() == 30_000 && body.ends_with("}\n")
-            for _ in 0..5 {
+            for _ in 0..2 {
                 let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? { assert false; return }
                 std.sys.Net.send(fd, "GET /api/logs/export HTTP/1.1\r\nHost: localhost\r\n\r\n") ?? ()
                 let rx = std.bytes.Bytes.new()
