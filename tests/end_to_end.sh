@@ -152,6 +152,9 @@ if command -v curl > /dev/null; then
     say "$site/" > page
     contains "the dashboard is at the address that serve prints" "<title>LogForge</title>" page
     check "the files that the page names are there" "200 200 200 200" "$(grep -o '"/assets/[^"]*"' page | tr -d '"' | while read -r file; do say -o /dev/null -w '%{http_code}\n' "$site$file"; done | xargs)"
+    check "no address leads out of the dashboard" "404 404 404 400" "$(for path in /../../../../etc/passwd /assets/../../../../etc/passwd /assets/%2e%2e/%2e%2e/etc/passwd /%2fetc%2fpasswd; do say --path-as-is -o /dev/null -w '%{http_code}\n' "$site$path"; done | xargs)"
+    check "a request that names another host is refused" 403 "$(say -o /dev/null -w '%{http_code}' -H 'Host: logs.example.com' "$api/logs")"
+    check "a request from another page is refused" "403 403" "$(for header in 'Origin: http://example.com' 'Sec-Fetch-Site: cross-site'; do say -o /dev/null -w '%{http_code}\n' -H "$header" --data-binary @app.log "$api/logs/upload?name=evil.log"; done | xargs)"
     curl -sN --noproxy 127.0.0.1 "$api/stream" > events & listener=$!
     sleep 0.5; echo "2026-01-02T10:00:01Z ERROR [api] while watching password=hunter2" >> served.log
     check "an upload is stored" 201 "$(say -o uploaded -w '%{http_code}' --data-binary @app.log "$api/logs/upload?name=app.log")"

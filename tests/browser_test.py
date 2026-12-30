@@ -3,12 +3,12 @@
 
     python3 -m venv /tmp/venv && /tmp/venv/bin/pip install playwright && /tmp/venv/bin/playwright install chromium
     /tmp/venv/bin/python tests/browser_test.py [--program build/logforge] [--browser PATH]
-                                               [--disk] [--shots FOLDER] [-k WORD]
+                                               [--disk] [--shots FOLDER | --tour FILE] [-k WORD]
 
 What the pages show is compared with counts that this script makes itself from the same logs, so
 that a mistake in LogForge cannot hide. `--disk` takes the files of the dashboard from web/ and not
 from the program, so that they can be changed without building. `--shots` tests nothing and takes the
-pictures of the README. This is a development tool. LogForge itself does not use Python.
+pictures of the README, and `--tour` its moving picture, which needs Pillow. This is a development tool. LogForge itself does not use Python.
 """
 import argparse
 import collections
@@ -491,8 +491,6 @@ class Test:
 def pictures(browser, server, folder, serve):
     """The pictures of the README, twice as fine as the screen."""
     folder.mkdir(parents=True, exist_ok=True)
-    for name in ("shop-release-41.log", "shop-release-42.log"):
-        subprocess.run([server.program, "import", name, "--db", str(server.folder / "test.db"), "--quiet"], cwd=server.folder / "logs", check=True, stdout=subprocess.DEVNULL)
 
     def take(width, height, shots):
         context = browser.new_context(viewport={"width": width, "height": height}, device_scale_factor=2)
@@ -526,12 +524,71 @@ def pictures(browser, server, folder, serve):
     take(390, 844, [("phone-overview", "overview?dataset=3", None), ("phone-explorer", "logs?level=ERROR&dataset=3&q=order", None)])
 
 
+def tour(browser, server, file, serve):
+    """The moving picture of the README: one walk through the dashboard, small enough for a web page."""
+    from PIL import Image
+
+    context = browser.new_context(viewport={"width": 1100, "height": 680})
+    serve(context)
+    page = context.new_page()
+    frames = []
+
+    def show(milliseconds):
+        frames.append((Image.open(io.BytesIO(page.screenshot())).convert("RGB"), milliseconds))
+
+    def visit(address):
+        page.goto(f"http://127.0.0.1:{server.port}/#/{address}")
+        wait(page, SETTLED)
+        page.wait_for_timeout(500)
+
+    visit("overview?dataset=3")
+    show(3000)
+    visit("logs?dataset=3")
+    show(1200)
+    page.locator("#search").focus()
+    for part in ("tim", "ed ", "out"):
+        page.keyboard.type(part)
+        show(250)
+    page.wait_for_timeout(900)
+    wait(page, SETTLED)
+    show(1800)
+    page.locator(".entries button").nth(3).click()
+    page.locator(".drawer pre").wait_for()
+    page.wait_for_timeout(400)
+    show(2600)
+    visit("errors?dataset=3&open=Database%20pool%20is%20empty%3A%20%3Cn%3E%20of%20%3Cn%3E%20connections%20in%20use%2C%20waited%20%3Cn%3E%20ms")
+    show(1800)
+    page.locator(".groups").evaluate("e => scrollTo(0, e.getBoundingClientRect().top - 90)")
+    page.wait_for_timeout(300)
+    show(2800)
+    visit("live")
+    for i in range(3):
+        for level, service, message in (("INFO", "gateway", "GET /products/{n} 200 in 14 ms"), ("ERROR", "payments", "Connection to the card provider timed out after 50{n} ms"),
+                                        ("INFO", "checkout", "Order 41{n} was placed, 3 items"), ("WARN", "gateway", "Slow answer: GET /search took 1{n} ms")):
+            server.add(message.format(n=101 + i * 7), level=level, service=service)
+            page.wait_for_timeout(550)
+            show(350)
+    page.wait_for_timeout(600)
+    show(1500)
+    visit("reports/compare?old=2&new=3")
+    show(3000)
+    context.close()
+    # One palette for all, so that areas that stay the same need no space.
+    palette = Image.new("RGB", (1100, 680 * len(frames)))
+    for i, (picture, _) in enumerate(frames):
+        palette.paste(picture, (0, 680 * i))
+    palette = palette.quantize(128, method=Image.Quantize.MEDIANCUT)
+    small = [picture.quantize(palette=palette, dither=Image.Dither.NONE) for picture, _ in frames]
+    small[0].save(file, save_all=True, append_images=small[1:], duration=[t for _, t in frames], loop=0, optimize=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--program", default="build/logforge")
     parser.add_argument("--browser", help="the program of a Chromium, instead of Playwright's own")
     parser.add_argument("--disk", action="store_true")
     parser.add_argument("--shots", type=pathlib.Path)
+    parser.add_argument("--tour", type=pathlib.Path)
     parser.add_argument("-k", default="", help="run the tests up to the first one with this word in its name, and none after it")
     args = parser.parse_args()
 
@@ -547,13 +604,19 @@ def main():
     with tempfile.TemporaryDirectory() as name, sync_playwright() as playwright:
         folder = pathlib.Path(name)
         (folder / "logs").mkdir()
-        old, new = demo_logs.days(12_000 if args.shots else 3_000)
+        old, new = demo_logs.days(12_000 if args.shots or args.tour else 3_000)
         for log, entries in (("41", old), ("42", new)):
             demo_logs.write(folder / "logs" / f"shop-release-{log}.log", entries)
-        server = Server(str(pathlib.Path(args.program).resolve()), folder, 100 if args.shots else 4)
+        server = Server(str(pathlib.Path(args.program).resolve()), folder, 100 if args.shots or args.tour else 4)
         server.start()
         browser = playwright.chromium.launch(executable_path=args.browser)
         try:
+            if args.shots or args.tour:
+                for log in ("shop-release-41.log", "shop-release-42.log"):
+                    subprocess.run([server.program, "import", log, "--db", str(folder / "test.db"), "--quiet"], cwd=folder / "logs", check=True, stdout=subprocess.DEVNULL)
+            if args.tour:
+                tour(browser, server, args.tour, serve)
+                return 0
             if args.shots:
                 pictures(browser, server, args.shots, serve)
                 return 0
