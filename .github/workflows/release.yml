@@ -45,6 +45,8 @@ jobs:
           mkdir "$name"
           cp build/logforge LICENSE README.md CHANGELOG.md SECURITY.md "$name/"
           cp web/assets/licenses.txt "$name/THIRD-PARTY-LICENSES.txt"
+          cp "$HOME/.blood/default/LICENSE" "$name/BLOOD-LICENSE.txt"
+          cp "$HOME/.blood/default/THIRD-PARTY-NOTICES.md" "$name/BLOOD-THIRD-PARTY-NOTICES.md"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 

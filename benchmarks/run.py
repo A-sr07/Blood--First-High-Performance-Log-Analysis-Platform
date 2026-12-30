@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares LogForge with the same log processing in Python, and keeps every measurement.
 
-    python3 benchmarks/run.py                      all of it, about half an hour and 4 GB of disk
+    python3 benchmarks/run.py                      all of it, about 12 minutes and 1.2 GB of disk
     python3 benchmarks/run.py --sizes 10000        only small logs, for a first look
     python3 benchmarks/run.py --report             print the tables from the kept measurements
 

@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         **Never paste a real log, a password or a token here.** Change the names and values, or run `logforge filter app.log --redact --limit 5` and read the result before you post it.
-        Do not report a security problem here. [SECURITY.md](../blob/main/SECURITY.md) says how.
+        Do not report a security problem here. [SECURITY.md](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform/blob/main/SECURITY.md) says how.
   - type: textarea
     id: what
     attributes:
