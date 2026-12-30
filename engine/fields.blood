@@ -62,6 +62,39 @@ pub fn FieldMap.find(m: FieldMap, key: [u8]) -> Option<Match> {
     .None
 }
 
+/// The roles of the names in the last entry. Most programs write the same fields in the same order
+/// every time, so a name is first compared with the one that was at its place before.
+///
+/// Only for use with one [[FieldMap]] that does not change.
+pub struct Names { priv known: Vec<Known>, priv next: u64 }
+
+priv struct Known { key: std.bytes.Bytes, found: Option<Match> }
+
+/// Names remembered, and the longest one.
+priv const MOST_KNOWN: u64 = 64
+priv const LONGEST_KNOWN: u64 = 64
+
+pub fn Names.new() -> Names { Names { known: [], next: 0 } }
+
+/// Tells that the next name is the first one of an entry.
+pub fn Names.begin(mut n: Names) { n.next = 0 }
+
+/// What [[FieldMap.find]] returns for `key`.
+pub fn Names.find(mut n: Names, m: FieldMap, key: [u8]) -> Option<Match> {
+    let i = n.next
+    n.next = i + 1
+    if i < n.known.len() && n.known[i].key.view_of() == key { return n.known[i].found }
+    let found = m.find(key)
+    if key.len() > LONGEST_KNOWN || i >= MOST_KNOWN { return found }
+    if i == n.known.len() { n.known.push(Known { key: std.bytes.Bytes.new(), found }) }
+    if i < n.known.len() {
+        n.known[i].key.clear()
+        n.known[i].key.push_bytes(key)
+        n.known[i].found = found
+    }
+    found
+}
+
 /// One candidate for a part of the record.
 @derive(Copy)
 pub struct Slot {

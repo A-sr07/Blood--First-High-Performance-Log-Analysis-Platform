@@ -38,13 +38,13 @@ priv fn name_end(d: [u8], from: u64, to: u64) -> u64 {
 
 /// Reads `entry` into `rec`, which already holds it as raw text. Never fails: an entry without
 /// any known piece becomes a message.
-pub fn read_text(entry: [u8], opts: ParseOptions, mut rec: logforge.engine.LogRecord) {
+pub fn read_text(entry: [u8], opts: ParseOptions, mut names: logforge.engine.fields.Names, mut rec: logforge.engine.LogRecord) {
     let end = entry.len()
     let head = std.bytes.find_byte(entry, 0, end, '\n') // the first line
     let i = skip_spaces(entry, 0, head)
     if letter(at(entry, i)) || at(entry, i) == '@' {
         let e = name_end(entry, i, head)
-        if at(entry, e) == '=' && read_pairs_line(entry, i, head, opts, mut rec) { return }
+        if at(entry, e) == '=' && read_pairs_line(entry, i, head, opts, mut names, mut rec) { return }
     }
     let p = Pieces { i, head }
     p.syslog_priority(entry, mut rec)
@@ -53,7 +53,7 @@ pub fn read_text(entry: [u8], opts: ParseOptions, mut rec: logforge.engine.LogRe
     if p.syslog { p.syslog_origin(entry, mut rec) }
     p.pieces(entry, opts, mut rec)
     rec.message = span(p.i, end)
-    read_pairs(entry, p.i, head, opts, mut rec)
+    read_pairs(entry, p.i, head, opts, mut names, mut rec)
 }
 
 /// Position while reading the start of an entry.
@@ -399,7 +399,8 @@ priv fn unquote(d: [u8], value: logforge.engine.Span, mut rec: logforge.engine.L
 
 /// Reads a line made only of `key=value` pairs. Returns false, changing nothing, when it is not one
 /// or when it has no message, timestamp or severity.
-priv fn read_pairs_line(d: [u8], from: u64, head: u64, opts: ParseOptions, mut rec: logforge.engine.LogRecord) -> bool {
+priv fn read_pairs_line(d: [u8], from: u64, head: u64, opts: ParseOptions, mut names: logforge.engine.fields.Names, mut rec: logforge.engine.LogRecord) -> bool {
+    names.begin()
     let slots = logforge.engine.fields.Slots.new()
     let kept = rec.data.len()
     let i = from
@@ -413,7 +414,7 @@ priv fn read_pairs_line(d: [u8], from: u64, head: u64, opts: ParseOptions, mut r
         }
         let (value, next, quoted) = pair_value(d, e + 1, head)
         let v = if quoted { unquote(d, value, mut rec) } else { value }
-        slots.offer(opts.fields.find(d[i..e]), logforge.engine.Field { key: span(i, e), value: v, kind: .Text }, mut rec)
+        slots.offer(names.find(opts.fields, d[i..e]), logforge.engine.Field { key: span(i, e), value: v, kind: .Text }, mut rec)
         i = skip_spaces(d, next, head)
     }
     if !(slots.items[0].used || slots.items[1].used) && !slots.items[2].used {
@@ -427,7 +428,8 @@ priv fn read_pairs_line(d: [u8], from: u64, head: u64, opts: ParseOptions, mut r
 
 /// Finds `key=value` pairs inside a message. The message keeps them; they also become metadata,
 /// and fill the service, thread and request when those are still unknown.
-priv fn read_pairs(d: [u8], from: u64, head: u64, opts: ParseOptions, mut rec: logforge.engine.LogRecord) {
+priv fn read_pairs(d: [u8], from: u64, head: u64, opts: ParseOptions, mut names: logforge.engine.fields.Names, mut rec: logforge.engine.LogRecord) {
+    names.begin()
     let i = from
     while i < head && rec.fields.len() < MAX_FIELDS {
         let eq = std.bytes.find_byte(d, i, head, '=')
@@ -444,7 +446,7 @@ priv fn read_pairs(d: [u8], from: u64, head: u64, opts: ParseOptions, mut rec: l
             let value = if quoted { unquote(d, raw, mut rec) } else { span(raw.from, stop) }
             i = next
             if !value.is_empty() {
-                let role = opts.fields.find(d[k..eq])
+                let role = names.find(opts.fields, d[k..eq])
                 let taken = if role is .Some(m) {
                     match m.role {
                         .Service if rec.service is .None => { rec.service = .Some(value); true }

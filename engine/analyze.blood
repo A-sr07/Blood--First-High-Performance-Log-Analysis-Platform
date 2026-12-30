@@ -89,7 +89,11 @@ priv fn place(places: Vec<u64>, h: u64) -> u64 {
 
 priv fn HashSet.contains(s: HashSet, h: u64) -> bool { s.places[place(s.places, h)] == h }
 
-priv fn HashSet.insert(mut s: HashSet, h: u64) {
+/// Adds `h` when it is new and there are fewer than `most`.
+priv fn HashSet.add(mut s: HashSet, h: u64, most: u64) -> Added {
+    let i = place(s.places, h)
+    if s.places[i] != 0 { return .Known }
+    if s.count >= most { return .Full }
     if s.count * 2 >= s.places.len() {
         let bigger = Vec.filled<u64>(s.places.len() * 2, 0)
         for old in s.places {
@@ -99,13 +103,19 @@ priv fn HashSet.insert(mut s: HashSet, h: u64) {
             }
         }
         s.places = move bigger
+        i = place(s.places, h)
     }
-    let i = place(s.places, h)
-    if s.places[i] == 0 {
-        s.places[i] = h
-        s.count += 1
-    }
+    s.places[i] = h
+    s.count += 1
+    .New
 }
+
+@derive(Copy, Eq)
+priv enum Added { New, Known, Full }
+
+/// Hashes that are looked up together. The table does not fit into the processor's cache, and a
+/// processor waits for several places of the memory at once if they are asked for one after another.
+priv const TOGETHER: u64 = 64
 
 /// Collects statistics one record at a time.
 pub struct Analyzer {
@@ -129,6 +139,8 @@ pub struct Analyzer {
     priv steps: std.SecureMap<i64, Counts>
     priv last_step: (i64, u64)
     priv seen: HashSet
+    /// Hashes of the last entries, which are not in `seen` yet.
+    priv waiting: Vec<u64>
     priv duplicates: u64
     priv seen_full: bool
     priv template: std.bytes.Bytes
@@ -159,6 +171,7 @@ pub fn Analyzer.new(move opts: AnalyzeOptions) -> Analyzer fails { logforge.engi
         steps: std.SecureMap.with_key<i64, Counts>(key)
         last_step: (0, std.u64.MAX)
         seen: HashSet.new()
+        waiting: Vec.with_capacity<u64>(TOGETHER)
         duplicates: 0
         seen_full: false
         template: std.bytes.Bytes.new()
@@ -211,14 +224,40 @@ priv fn Analyzer.add_service(mut a: Analyzer, name: [u8], severity: logforge.eng
 /// Two entries are duplicates when their original text is the same.
 priv fn Analyzer.add_duplicate(mut a: Analyzer, raw: [u8]) {
     let hash = a.opts.key.hash13(raw)
-    let h = if hash == 0 { 1 } else { hash }
-    if a.seen.contains(h) {
-        a.duplicates += 1
-    } else if a.seen.count < a.opts.max_distinct {
-        a.seen.insert(h)
-    } else {
-        a.seen_full = true
+    a.waiting.push(if hash == 0 { 1 } else { hash })
+    if a.waiting.len() >= TOGETHER { a.settle() }
+}
+
+/// Looks up the hashes that wait.
+priv fn Analyzer.settle(mut a: Analyzer) {
+    for h in a.waiting { a.remember(h) }
+    a.waiting.clear()
+}
+
+@inline
+priv fn Analyzer.remember(mut a: Analyzer, h: u64) {
+    match a.seen.add(h, a.opts.max_distinct) {
+        .New => ()
+        .Known => a.duplicates += 1
+        .Full => a.seen_full = true
     }
+}
+
+/// The number of duplicates, with the entries that wait, and whether it is complete.
+priv fn Analyzer.count_duplicates(a: Analyzer) -> (u64, bool) {
+    let n = a.duplicates
+    let complete = !a.seen_full
+    let fresh: Vec<u64> = []
+    for h in a.waiting {
+        if a.seen.contains(h) || fresh.contains(h) {
+            n += 1
+        } else if a.seen.count + fresh.len() < a.opts.max_distinct {
+            fresh.push(h)
+        } else {
+            complete = false
+        }
+    }
+    (n, complete)
 }
 
 priv fn floor_div(a: i64, b: i64) -> i64 {
@@ -444,19 +483,11 @@ pub fn Analyzer.merge(mut a: Analyzer, move b: Analyzer, lines_before: u64) {
     a.last_step = (0, std.u64.MAX)
     while a.steps.len() > std.num.max(a.opts.max_steps, 1) && a.interval < ALL_TIME { a.coarsen(longer(a.interval)) }
 
+    a.settle()
+    b.settle()
     a.duplicates += b.duplicates
     a.seen_full = a.seen_full || b.seen_full
-    for h in b.seen.places {
-        if h != 0 {
-            if a.seen.contains(h) {
-                a.duplicates += 1
-            } else if a.seen.count < a.opts.max_distinct {
-                a.seen.insert(h)
-            } else {
-                a.seen_full = true
-            }
-        }
-    }
+    for h in b.seen.places { if h != 0 { a.remember(h) } }
 
     let detail = std.num.max(a.series_interval, b.series_interval)
     a.coarsen_series(detail)
@@ -685,6 +716,7 @@ pub fn Analyzer.report(a: Analyzer) -> Report {
     by_entries.truncate(top)
     let middle = a.middle()
     let interval = a.report_interval()
+    let (duplicates, duplicates_complete) = a.count_duplicates()
     let error_groups: Vec<MessageGroup> = []
     for i in by_errors { error_groups.push(groups[i].export(middle)) }
     let message_groups: Vec<MessageGroup> = []
@@ -712,8 +744,8 @@ pub fn Analyzer.report(a: Analyzer) -> Report {
         timeline: if interval == a.interval { timeline(a.steps) } else { timeline(a.merged(interval)) }
         anomaly_interval_seconds: anomaly_interval.to_u64()
         anomalies: move anomalies
-        duplicates: a.duplicates
-        duplicates_complete: !a.seen_full
+        duplicates
+        duplicates_complete
         complete: a.ungrouped == 0 && !a.services_full
         ungrouped: a.ungrouped
     }
@@ -937,21 +969,27 @@ priv fn stop_word(w: str) -> bool {
 // These two reach private methods, so they stay in this file.
 
 test "duplicate detection agrees with a simple count" (seed: u64, mut t: std.Tape) {
-    let a = Analyzer.new(AnalyzeOptions { key: std.crypto.SipKey.from_bytes([0; 16]) })?
+    let most = t.pick(40)
+    let a = Analyzer.new(AnalyzeOptions { key: std.crypto.SipKey.from_bytes([0; 16]), max_distinct: most })?
     let known: Vec<u64> = []
     let want: u64 = 0
-    for _ in 0..t.pick(60) {
-        let n = t.pick(30)
-        if known.contains(n) { want += 1 } else { known.push(n) }
+    let complete = true
+    for _ in 0..t.pick(200) {
+        let n = t.pick(45)
+        if known.contains(n) { want += 1 } else if known.len() < most { known.push(n) } else { complete = false }
         a.add_duplicate("$n")
+        // Asking changes nothing, however many entries wait.
+        if t.pick(20) == 0 { assert a.count_duplicates() == (want, complete) }
     }
-    assert a.duplicates == want
+    assert a.count_duplicates() == (want, complete)
+    a.settle()
+    assert a.count_duplicates() == (want, complete)
 }
 
 test "the hash set grows without losing entries" {
     let s = HashSet.new()
-    for i in 1u64..5_000 { s.insert(i * 7) }
-    assert s.count == 4_999
+    for i in 1u64..5_000 { assert s.add(i * 7, 10_000) is .New }
+    assert s.count == 4_999 && s.add(3, 4_999) is .Full && s.add(7, 4_999) is .Known
     for i in 1u64..5_000 { assert s.contains(i * 7) }
     assert !s.contains(3)
 }

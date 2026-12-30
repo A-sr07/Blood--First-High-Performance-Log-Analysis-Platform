@@ -82,6 +82,7 @@ pub fn ParseStats.add(mut a: ParseStats, b: ParseStats) {
 pub struct Scratch {
     pub bytes: std.bytes.Bytes
     pub spans: Vec<csv.FieldSpan>
+    pub names: logforge.engine.fields.Names
 }
 
 @derive(Copy, Eq)
@@ -124,7 +125,7 @@ pub fn Parser.new(move opts: ParseOptions) -> Parser {
         skip: .Nothing
         csv: .None
         timed: false
-        scratch: Scratch { bytes: std.bytes.Bytes.new(), spans: [] }
+        scratch: Scratch { bytes: std.bytes.Bytes.new(), spans: [], names: logforge.engine.fields.Names.new() }
         redactor: move redactor
         stats: ParseStats {}
     }
@@ -492,13 +493,13 @@ priv fn read_entry(entry: [u8], layout: Option<CsvLayout>, opts: ParseOptions, p
             let required = opts.format is .Only(f) && f is .Json
             let allowed = required || opts.format is .Auto
             if allowed && (braced || required) {
-                if braced && read_json(entry, opts, mut rec) { return }
+                if braced && read_json(entry, opts, mut scratch.names, mut rec) { return }
                 failed = .Some(.InvalidJson)
             }
         }
     }
     if failed is .Some(_) { rec.reset(entry) }
-    read_text(entry, opts, mut rec)
+    read_text(entry, opts, mut scratch.names, mut rec)
     rec.problem = failed
 }
 
