@@ -2,10 +2,10 @@
 
 Update this file at the end of every work session. Git holds the authoritative version of every file.
 
-**Current phase:** 7 of 7, audit, testing, benchmarks and release. Its work is done and verified. All phases await the owner's review.
-**Next:** the owner reviews and merges the pull requests in order, then pushes the tag `v1.0.0-experimental`; see [releases](../DEVELOPMENT.md#continuous-integration-and-releases).
+**Current phase:** 7 of 7, audit, testing, benchmarks and release. Its work is done and verified. The owner has merged all phases.
+**Next:** the owner pushes the tag `v1.0.0-experimental`; see [releases](../DEVELOPMENT.md#continuous-integration-and-releases).
 
-The pull requests build on each other: each phase starts from the branch of the one before.
+The phases were pull requests in an earlier private repository. This one has the same files and commits, without its merge commits and without a personal email address.
 
 ## How work is done
 
@@ -23,7 +23,7 @@ Label every result as **verified** (it ran), **statically reviewed** (it was rea
 | Optimisation, measured before and after | `engine/analyze.blood`, `engine/fields.blood` | Verified |
 | Security and reliability review | `SECURITY.md`, `docs/RELEASE_REPORT.md` | Done by the author's assistant, not by an independent expert |
 | Pinned installer of the compiler | `tools/install_blood.sh` | Verified |
-| GitHub Actions, templates | `.github/` | `actionlint` finds nothing. The result of the first run is on the pull request. The workflow for releases has not run, because it needs a tag |
+| GitHub Actions, templates | `.github/` | `actionlint` finds nothing. The first run on GitHub found a test that was too strict for a slow computer. It was corrected, and every run since has passed. The workflow for releases has not run, because it needs a tag |
 | README, guides, changelog, release notes, demo | The documents, `docs/images/demo.gif` | Every option and link in them was compared with the program |
 | Release 1.0.0-experimental | `engine/engine.blood`, the package files | Prepared, not published |
 
@@ -334,4 +334,4 @@ Phase 1, 29 December 2026, Blood 0.0.26, Ubuntu 24.04.5, Clang 18.1.3:
 
 ## Remaining
 
-The owner's review, the merges in order, and the release. The [roadmap](../README.md#roadmap) has what could follow.
+The release. The [roadmap](../README.md#roadmap) has what could follow.

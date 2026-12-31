@@ -9,7 +9,7 @@ The first release of LogForge, a log analysis program written in Blood. **It is 
 - Keeps a history in one SQLite file, without passwords and tokens.
 - Shows all of it in a dashboard in the browser, and offers it to programs over HTTP, on this computer only.
 
-On four processors it analysed 10 million entries (827 MB) in 2.0 seconds. On one thread it was 4 to 9 times as fast as an optimised Python program with the same results, for a million entries or more; see [the benchmarks](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform/blob/main/docs/BENCHMARKS.md).
+On four processors it analysed 10 million entries (827 MB) in 2.0 seconds. On one thread it was 4 to 9 times as fast as an optimised Python program with the same results, for a million entries or more; see [the benchmarks](https://github.com/A-sr07/logforge/blob/main/docs/BENCHMARKS.md).
 
 ## Install
 
@@ -22,7 +22,7 @@ install -Dm755 logforge-1.0.0-experimental-linux-x86_64/logforge ~/.local/bin/lo
 logforge analyze app.log
 ```
 
-To build it yourself, see the [quick start](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform#quick-start).
+To build it yourself, see the [quick start](https://github.com/A-sr07/logforge#quick-start).
 
 ## Before you rely on it
 
@@ -31,4 +31,4 @@ To build it yourself, see the [quick start](https://github.com/a-sr07/blood-firs
 - Redaction can miss a secret. Check a report before you share it.
 - Only Linux on x86-64 and only Chromium were tested.
 
-[SECURITY.md](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform/blob/main/SECURITY.md) and the [release report](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform/blob/main/docs/RELEASE_REPORT.md) have the details.
+[SECURITY.md](https://github.com/A-sr07/logforge/blob/main/SECURITY.md) and the [release report](https://github.com/A-sr07/logforge/blob/main/docs/RELEASE_REPORT.md) have the details.

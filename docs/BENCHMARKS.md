@@ -10,7 +10,7 @@ How fast is a program in Blood beside one in Python that does the same work? `be
 
 | | |
 |---|---|
-| When | 30 December 2026, commit `30a969b` |
+| When | 30 December 2026, commit `b2eccc0` (`30a969b` in the raw data, from before the history was cleaned) |
 | Where | Intel Xeon at 2.10 GHz, 4 virtual processors, 16 GB of memory, Ubuntu 24.04, Linux 6.18 |
 | Blood | 0.0.26, built with `--lto thin`, which is how a release is built |
 | Python | 3.13.18, with its standard library only |

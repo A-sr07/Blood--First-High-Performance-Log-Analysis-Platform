@@ -22,7 +22,7 @@
 | 10 | Dashboard | Met, in Chromium | 20 browser tests at four widths. Firefox and Safari were not tried |
 | 11 | Live monitoring | Met | Tests with rotation, restart and lost connections; the browser test of the live page |
 | 12 | Exports | Met | JSON, JSON Lines, CSV, text and HTML, in `cli/`, `server/` and the browser test |
-| 13 | Automated tests pass | Met here | See below. GitHub Actions is set up; its result is shown on the pull request |
+| 13 | Automated tests pass | Met | See below. GitHub Actions passed the same tests |
 | 14 | Benchmarks can be repeated | Met | `benchmarks/run.py`, raw data in `benchmarks/results/` |
 | 15 | The documents match the program | Met | Every guide was read against the program for this version, and differences were corrected |
 
@@ -102,5 +102,5 @@ A mistake that breaks a rule of Blood while the program runs still ends the whol
 
 ## Not done yet
 
-- **The release itself.** After the pull requests are merged, pushing the tag `v1.0.0-experimental` builds a draft, which a person publishes.
+- **The release itself.** Pushing the tag `v1.0.0-experimental` builds a draft, which a person publishes.
 - **The workflow for releases has not run**, because it needs that tag.

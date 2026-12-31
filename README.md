@@ -4,7 +4,7 @@ Finds out what went wrong in a log: which errors, how often, since when, and in 
 
 It is written in [Blood](https://github.com/anomalyco/blood), a young systems language: the engine, the database access, the HTTP server and the command line. The dashboard is plain HTML, CSS and JavaScript inside the same program.
 
-[![CI](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform/actions/workflows/ci.yml)
+[![CI](https://github.com/A-sr07/logforge/actions/workflows/ci.yml/badge.svg)](https://github.com/A-sr07/logforge/actions/workflows/ci.yml)
 
 ![A tour of the dashboard: the overview, the search, a group of errors and the live view](docs/images/demo.gif)
 
@@ -29,7 +29,7 @@ On Ubuntu 24.04 or another Linux with an x86-64 processor:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y clang git curl
-git clone https://github.com/a-sr07/blood-first-high-performance-log-analysis-platform.git logforge
+git clone https://github.com/A-sr07/logforge.git logforge
 cd logforge
 tools/install_blood.sh                      # Blood 0.0.26, checked against its checksum
 export PATH="$HOME/.blood/bin:$PATH"
